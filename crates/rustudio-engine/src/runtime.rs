@@ -6085,7 +6085,13 @@ local function require_impl(m, script)
         error("Requested module experienced an error while loading", 0)
     end
     loading[m] = running()
-    local f = rs_load_module(m)
+    local ok_load, f = pcall(rs_load_module, m)
+    if not ok_load then
+        loading[m] = nil
+        loaded[m] = FAILED
+        rs_output("module_error", tostring(f), nil)
+        error("Requested module experienced an error while loading", 0)
+    end
     local memoryCategory = __ac_scene_mem_begin(m)
     local mod_tb = nil
     local res = table.pack(xpcall(f, function(err)
@@ -6104,7 +6110,7 @@ local function require_impl(m, script)
     end
     -- One value, which may be nil (a types-only module ends `return nil`);
     -- no return at all, or two values, is the error.
-    if res.n ~= 2 then error("Module code did not return exactly one value", 0) end
+    if res.n ~= 2 then loaded[m] = FAILED; error("Module code did not return exactly one value", 0) end
     loaded[m] = if r == nil then NIL_RESULT else r
     return r
 end

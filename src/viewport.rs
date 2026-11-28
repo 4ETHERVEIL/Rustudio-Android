@@ -701,7 +701,7 @@ impl Editor {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !context_menu_open && !over_selector && !ui_pointer && resp.hovered() && notches != 0.0 {
+        } else if !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -727,7 +727,7 @@ impl Editor {
             if resp.dragged_by(PointerButton::Middle) {
                 self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
-            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() {
+            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !self.plugins.active_plugin_exclusive_mouse() {
                 self.game.cam.orbit(delta.x, delta.y);
             }
         }
@@ -931,7 +931,7 @@ impl Editor {
             // it, and its fingers are the chrome's (a finger that moves
             // scrolls its page, as a ScrollingFrame; a tap clicks), not the
             // view's right-button look.
-            let (stick, jump) = if driving && !game && !menu_open { rustudio_engine::touch_input::play_zones(rect) } else { (None, None) };
+            let (stick, jump) = if driving && !game && !menu_open && !rustudio_engine::touch_input::kbm_active() { rustudio_engine::touch_input::play_zones(rect) } else { (None, None) };
             // The editor's widgets over the view are this frame's: game_viewport
             // (the top bar's buttons, the hotbar, the chat box) and the Stop
             // button of a filled screen (app.rs play_stop_button) add theirs

@@ -975,7 +975,7 @@ impl Touch {
     /// corner, the stick's base and knob while a finger holds it.
     pub fn paint(&self, painter: &egui::Painter) {
         use egui::{Color32, Stroke, StrokeKind};
-        if !self.zones.playing || self.zones.game {
+        if !self.zones.playing || self.zones.game || kbm_active() {
             return;
         }
         let dim = Color32::from_rgba_unmultiplied(255, 255, 255, 40);

@@ -510,7 +510,7 @@ impl Editor {
         // spacing so row i sits exactly at i * ROW_H.
         ui.spacing_mut().item_spacing.y = 0.0;
         let dragging = egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx());
-        let mut scroll = egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .scroll_source(egui::scroll_area::ScrollSource { drag: if cfg!(target_os = "android") { egui::scroll_area::DragScroll::Never } else { egui::scroll_area::DragScroll::OnTouch }, ..Default::default() })
             .id_salt("explorer_scroll");
@@ -541,10 +541,20 @@ impl Editor {
                     }
                 }
             }
+            let avail_w = ui.available_width();
+            let mut row_w = avail_w;
+            for i in range.clone() {
+                let (r, depth) = rows[i];
+                let name_len = self.game.doc.dom.get_by_ref(r).map(|inst| inst.name.len()).unwrap_or(8);
+                let needed = 16.0 + depth as f32 * INDENT + 44.0 + name_len as f32 * 7.6 + 40.0;
+                if needed > row_w {
+                    row_w = needed;
+                }
+            }
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, &mut actions);
+                self.explorer_row(ui, r, depth, row_w, &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + ROW_H))));
                 self.hud.explorer_rows += 1;
             }
@@ -648,7 +658,7 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_w: f32, actions: &mut Vec<RowAction>) {
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
         };
@@ -664,7 +674,7 @@ impl Editor {
         let selected = self.game.doc.selection.contains(&r);
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click_and_drag());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, ROW_H), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         // Drag over this row: above / into / below by the pointer's height.
         let drop_at = |y: f32| {

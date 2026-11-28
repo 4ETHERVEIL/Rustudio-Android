@@ -1025,6 +1025,14 @@ pub(crate) fn activate(lua: &Lua, this: Ref, exclusive: bool) -> mlua::Result<()
         let mut v = vm::vm(lua).ok_or_else(|| rt_err("This Plugin is not loaded"))?;
         let id = v.by_root(this).map(|p| p.id).ok_or_else(|| rt_err("This Plugin is not loaded"))?;
         if v.active == Some(id) {
+            if exclusive {
+                if let Some(p) = v.plugins.iter_mut().find(|p| p.id == id) {
+                    if !p.exclusive_mouse {
+                        p.exclusive_mouse = true;
+                        v.activation_seq += 1;
+                    }
+                }
+            }
             return Ok(());
         }
         let prev = v.active.and_then(|a| v.by_id(a).map(|p| p.root));

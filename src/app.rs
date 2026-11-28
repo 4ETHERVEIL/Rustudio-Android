@@ -436,11 +436,15 @@ pub fn default_dock() -> DockState<Tab> {
 pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolChoices) -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let none = HashMap::new();
-    for t in [Tab::Explorer, Tab::Properties, Tab::Output] {
-        crate::panels::place(&mut dock, t, &none);
-    }
+    crate::panels::place(&mut dock, Tab::Explorer, &none);
     if choices.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
         crate::panels::place(&mut dock, Tab::Toolbox, &none);
+    }
+    for t in [Tab::Properties, Tab::Output] {
+        crate::panels::place(&mut dock, t, &none);
+    }
+    if let Some(at) = dock.find_tab(&Tab::Explorer) {
+        let _ = dock.set_active_tab(at);
     }
     dock
 }
@@ -2961,6 +2965,35 @@ impl Editor {
         }
     }
 
+    fn play_starting_modal(&mut self, ctx: &egui::Context) {
+        let Some(mode) = self.game.starting_play_mode() else {
+            return;
+        };
+        let title = match mode {
+            crate::play::RunMode::Play => "Opening Play Test…",
+            crate::play::RunMode::Run => "Opening Run…",
+        };
+        let mut cancel = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .max_width(300.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Preparing scripts, physics, and character…");
+                });
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        if cancel {
+            self.stop_play();
+        }
+    }
+
     fn studio_content_offline_modal(&mut self, ctx: &egui::Context) {
         use rustudio_core::studio_content::{self, DownloadUiStatus};
         static DISMISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3933,7 +3966,7 @@ impl RustudioApp {
         if !self.play_fills_screen() {
             let ed = &mut self.ed;
             if ctx.input(|i| i.viewport().visible() != Some(false)) {
-                if !std::mem::take(&mut self.plugins_ticked_between_frames) {
+                if !std::mem::take(&mut self.plugins_ticked_between_frames) || !ed.plugin_ui.queue.is_empty() {
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
                 }
@@ -4652,6 +4685,7 @@ impl RustudioApp {
         ed.asset_picker_ui(&ctx);
         ed.autosave_recovery_modal(&ctx);
         ed.studio_content_offline_modal(&ctx);
+        ed.play_starting_modal(&ctx);
         ed.import_3d_settings_modal(&ctx);
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);

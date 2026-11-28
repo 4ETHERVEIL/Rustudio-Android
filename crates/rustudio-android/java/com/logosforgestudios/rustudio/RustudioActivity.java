@@ -49,6 +49,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.hardware.input.InputManager;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -86,6 +87,8 @@ public class RustudioActivity extends NativeActivity {
     private View captureView = null;
     private boolean pointerCaptureListenerInstalled = false;
     private boolean hardwareMouseActive = false;
+    private InputManager inputManager = null;
+    private InputManager.InputDeviceListener inputDeviceListener = null;
     private boolean imeOpen = false;
     private static final String PREF_LAST_EXIT_TS = "last_exit_info_ts_v1";
     private float lastUncapturedMouseX = Float.NaN;
@@ -314,6 +317,7 @@ public class RustudioActivity extends NativeActivity {
             return;
         }
         installCapturedPointerListenerIfNeeded(captureView);
+        registerInputDeviceListener();
         if (hasWindowFocus() && !captureView.hasPointerCapture()) {
             try {
                 if (!captureView.hasFocus()) {
@@ -633,6 +637,59 @@ public class RustudioActivity extends NativeActivity {
         captureView.setClickable(false);
         addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
         installCapturedPointerListenerIfNeeded(captureView);
+    }
+
+    private boolean hasAnyPhysicalHardwareMouse() {
+        try {
+            int[] ids = InputDevice.getDeviceIds();
+            if (ids == null) {
+                return false;
+            }
+            for (int id : ids) {
+                InputDevice dev = InputDevice.getDevice(id);
+                if (dev == null || dev.isVirtual()) {
+                    continue;
+                }
+                int src = dev.getSources();
+                if ((src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                        || (src & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
+                        || (src & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private void registerInputDeviceListener() {
+        try {
+            inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+            if (inputManager == null) {
+                return;
+            }
+            inputDeviceListener = new InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int deviceId) {
+                }
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                    if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
+                        releaseHardwareMouseCapture(true);
+                    }
+                }
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {
+                    if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
+                        releaseHardwareMouseCapture(true);
+                    }
+                }
+            };
+            inputManager.registerInputDeviceListener(inputDeviceListener, new Handler(Looper.getMainLooper()));
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -1008,6 +1065,13 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        if (inputManager != null && inputDeviceListener != null) {
+            try {
+                inputManager.unregisterInputDeviceListener(inputDeviceListener);
+            } catch (Throwable ignored) {
+            }
+            inputDeviceListener = null;
+        }
         if (installReceiver != null) {
             try {
                 unregisterReceiver(installReceiver);

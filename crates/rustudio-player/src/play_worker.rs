@@ -948,6 +948,10 @@ impl Game {
         self.play_starting.is_some()
     }
 
+    pub fn starting_play_mode(&self) -> Option<RunMode> {
+        self.play_starting.as_ref().map(|p| p.mode)
+    }
+
     pub fn poll_pending_play_start(&mut self, host: &mut dyn GameHost) -> bool {
         let Some(pending) = self.play_starting.take() else {
             return false;

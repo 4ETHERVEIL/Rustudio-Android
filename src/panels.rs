@@ -94,9 +94,9 @@ pub const PLACEMENTS: &[Placement] = &[
     row("viewport", "Viewport", Center, &[], 0.0),
     row("script", "Script", Center, &[], 0.0),
     row("object_browser", "Object Browser", Center, &[], 0.0),
-    // Right: Explorer above Properties, two groups (not tabbed together).
-    row("explorer", "Explorer", Right, &[Above("properties", 0.54)], 0.24),
-    row("properties", "Properties", Right, &[Below("explorer", 0.46)], 0.24),
+    // Left: Explorer with Toolbox tabbed right beside it; Right: Properties.
+    row("explorer", "Explorer", Left, &[], 0.24),
+    row("properties", "Properties", Right, &[], 0.24),
     row("file_sync", "File Sync", Right, &[TabWith("properties")], 0.24),
     row("tag_editor", "Tag Editor", Right, &[], 0.2),
     row("collision_groups", "Collision Groups", Right, &[], 0.24),
@@ -104,7 +104,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("controller_emulator", "Controller Emulator", Right, &[], 0.2),
     row("style_editor", "Style Editor", Right, &[], 0.24),
     // Left.
-    row("toolbox", "Toolbox", Left, &[], 0.2),
+    row("toolbox", "Toolbox", Left, &[TabWith("explorer")], 0.24),
     row("terrain_editor", "Terrain Editor", Left, &[TabWith("toolbox")], 0.29),
     row("find_in_place", "Find in Place", Left, &[], 0.2),
     row("align", "Align", Left, &[], 0.18),
@@ -914,9 +914,8 @@ mod tests {
         let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
         let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
         let (out, _) = t.find_tab(&Tab::Output).unwrap();
-        // Explorer above Properties, same column.
-        assert_eq!(ex.parent(), pr.parent());
-        assert!(ex.is_left());
+        // Explorer on the left (tabbed with Toolbox), Properties on the right.
+        assert_ne!(ex.parent(), pr.parent());
         // Output under the 3D view.
         assert_eq!(vp.parent(), out.parent());
         assert!(matches!(t[vp.parent().unwrap()], Node::Vertical(_)));

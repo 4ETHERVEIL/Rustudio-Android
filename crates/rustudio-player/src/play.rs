@@ -5186,6 +5186,13 @@ fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts
     let t0 = std::time::Instant::now();
     let (installed, cached) =
         rustudio_core::core_scripts::install_cached(cdoc, &path).map_err(|e| format!("CoreScripts: {e}"))?;
+    #[cfg(target_os = "android")]
+    {
+        // Release the 49k-module PATCH_CACHE (~80-120 MB) immediately after cloning into the Play
+        // DataModel so it doesn't stay dual-resident in unified RAM for the entire Play session.
+        rustudio_core::core_scripts::clear_patch_cache();
+        rustudio_core::heap::trim();
+    }
     let note = format!(
         "CoreScripts: {} modules and {} CoreScripts from {} ({} ms, {})",
         installed.modules.len(),

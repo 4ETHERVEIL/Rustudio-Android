@@ -2845,7 +2845,7 @@ impl Game {
 
         // Touch screens: the movement stick and the jump button
         // (src/touch_input.rs holds the keys they stand for).
-        if ctx.input(|i| i.has_touch_screen()) {
+        if ctx.input(|i| i.has_touch_screen()) && !rustudio_engine::touch_input::kbm_active() {
             self.touch.paint(&painter);
         }
 

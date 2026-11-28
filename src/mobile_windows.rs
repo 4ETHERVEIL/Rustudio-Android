@@ -422,7 +422,7 @@ pub fn default_placement_for(
     let (pref_pos, pref_size) = match tab_key {
         "explorer" => {
             let size = Vec2::new(right_col_w, right_top_h);
-            let pos = Pos2::new(bounds.max.x - PLACEMENT_MARGIN - size.x, bounds.min.y + PLACEMENT_MARGIN);
+            let pos = Pos2::new(bounds.min.x + PLACEMENT_MARGIN, bounds.min.y + PLACEMENT_MARGIN);
             (pos, size)
         }
         "properties" | "file_sync" => {

@@ -1285,6 +1285,7 @@ impl Editor {
                     // Quick tap queued both Button1Down and Button1Up in the same
                     // frame: defer Button1Up by 1 frame so stateful RenderStepped/
                     // Heartbeat brush/stamp plugins observe Button1Down active.
+                    self.plugin_ui.view_buttons[0] = true;
                     self.plugin_ui.next_frame_queue.push(In::Mouse(ev, None));
                     defer_b1_up = true;
                     ctx.request_repaint();
@@ -1293,6 +1294,7 @@ impl Editor {
                         saw_b1_down = true;
                     }
                     self.plugin_ui.queue.push(In::Mouse(ev, None));
+                    ctx.request_repaint();
                 }
                 // exclusive mouse: the editor's selection tool leaves it
                 took = true;

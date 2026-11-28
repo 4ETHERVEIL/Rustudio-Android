@@ -630,12 +630,15 @@ impl Editor {
                 if !seen_classes.insert(other_class.clone()) {
                     continue;
                 }
-                let other_cats = self
-                    .props
-                    .cache
-                    .entry((other_class.clone(), can_collide))
-                    .or_insert_with(|| crate::props_layout::rows(&other_class, can_collide))
-                    .clone();
+                let other_cats = if api_ready {
+                    self.props
+                        .cache
+                        .entry((other_class.clone(), can_collide))
+                        .or_insert_with(|| crate::props_layout::rows(&other_class, can_collide))
+                        .clone()
+                } else {
+                    crate::props_layout::rows(&other_class, can_collide)
+                };
                 let mut other_props: HashMap<String, bool> = HashMap::new();
                 let mut other_frames: Vec<(&'static str, Frame)> = Vec::new();
                 for oc in &other_cats {
