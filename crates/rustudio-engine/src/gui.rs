@@ -1147,6 +1147,16 @@ fn fill_rounded_aa_mesh(
 
 /// Anti-aliased closed stroke around `rect` (outside by `thickness`, matching Roblox's
 /// `UIStroke` Border mode) with concentric rounded corners and zero miter spikes.
+fn stroke_rounded_aa_mesh(
+    rect: Rect,
+    corner: Option<f32>,
+    thickness: f32,
+    feather: f32,
+    col: &dyn Fn(Pos2) -> Color32,
+) -> Mesh {
+    stroke_rounded_aa_mesh_at(rect, corner, thickness, thickness * 0.5, feather, col)
+}
+
 fn stroke_rounded_aa_mesh_at(
     rect: Rect,
     corner: Option<f32>,
