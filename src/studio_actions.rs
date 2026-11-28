@@ -477,9 +477,12 @@ impl Editor {
         }) {
             return existing;
         }
-        self.game
-            .doc
-            .insert(sg, rbx_dom_weak::InstanceBuilder::new("ScreenGui").with_name("ScreenGui"))
+        self.game.doc.insert(
+            sg,
+            rbx_dom_weak::InstanceBuilder::new("ScreenGui")
+                .with_name("ScreenGui")
+                .with_property("ZIndexBehavior", rbx_dom_weak::types::Enum::from_u32(1)),
+        )
     }
 
     /// All currently selected instances that inherit from `GuiObject`.

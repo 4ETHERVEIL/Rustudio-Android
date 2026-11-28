@@ -164,6 +164,12 @@ impl Gui {
 /// A rounded rectangle's outline with `n` segments per corner whatever
 /// the radius (so two outlines of different radii pair up point by point).
 fn rounded_n(rect: Rect, radius: f32, n: usize) -> Vec<Pos2> {
+    let rect = if rect.width() < 0.0 || rect.height() < 0.0 {
+        let c = rect.center();
+        Rect::from_center_size(c, egui::vec2(rect.width().max(0.0), rect.height().max(0.0)))
+    } else {
+        rect
+    };
     let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
     let mut pts = Vec::with_capacity(4 * (n + 1));
     for (c, start) in [
@@ -368,7 +374,7 @@ impl Walk<'_, '_> {
         let mut shadows: Vec<Ref> = children(d, host)
             .into_iter()
             .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && !boolp(d, *c, "Inset", false))
+            .filter(|c| boolp(d, *c, "Enabled", true))
             .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 0)
             .collect();
         if shadows.is_empty() {
@@ -393,40 +399,41 @@ impl Walk<'_, '_> {
             if base.width() <= 0.0 || base.height() <= 0.0 {
                 continue;
             }
-            let show_behind = boolp(d, sh, "ShowBehindParent", true);
-            // The edge: full inside base shrunk by half the blur, gone at
-            // base grown by it, a smooth step between (a Gaussian's shape).
-            let half = blur * 0.5;
-            let fade = |e: f32| -> f32 {
-                if half <= 0.0 {
-                    return if e <= 0.0 { 1.0 } else { 0.0 };
+            let inset = boolp(d, sh, "Inset", false);
+            let grad = child_of_class(d, sh, "UIGradient")
+                .filter(|g| boolp(d, *g, "Enabled", true))
+                .map(|g| GradLut::new(d, g, base));
+            let color_at = |p: Pos2, alpha: f32| -> Color32 {
+                let base_c = rgba(ct, alpha);
+                match &grad {
+                    Some(gl) => gl.tint(p, base_c),
+                    None => base_c,
                 }
-                let t = ((e + half) / (2.0 * half)).clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
             };
-            // From the solid inside (or the box's own outline, which hides
-            // what's behind it) out to where the shadow ends.
-            let start = if show_behind { -half } else { (-spread.x.min(spread.y)).max(-half) };
-            let end = half.max(start);
-            let ring = |e: f32| rounded_n(base.expand(e), (corner + spread.x.min(spread.y) + e).max(0.0), 6);
-            let with_alpha = |e: f32| rgba(ct, a * fade(e));
+            let half = blur * 0.5;
             let mut mesh = Mesh::default();
-            if show_behind {
-                mesh.append(fill_mesh(&ring(start), &|_| with_alpha(start)));
-            }
-            if end > start {
-                let steps = 6;
-                let polys: Vec<(Vec<Pos2>, Color32)> = (0..=steps)
+            if inset {
+                // Inner shadow: fades inward from rect's perimeter by blur + spread.
+                let depth = (blur + spread.x.max(spread.y).max(0.0)).max(1.0);
+                let steps = 6usize;
+                let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
                     .map(|k| {
-                        let e = start + (end - start) * k as f32 / steps as f32;
-                        (ring(e), with_alpha(e))
+                        let t = k as f32 / steps as f32;
+                        let inset_d = depth * t;
+                        let r_in = rect.shrink(inset_d);
+                        let alpha = a * (1.0 - t) * (1.0 - t);
+                        (rounded_n(r_in, (corner - inset_d).max(0.0), 6), alpha)
                     })
                     .collect();
                 let n = polys[0].0.len() as u32;
                 let v0 = mesh.vertices.len() as u32;
-                for (pts, c) in &polys {
+                for (pts, alpha) in &polys {
                     for p in pts {
-                        mesh.vertices.push(Vertex { pos: *p, uv: egui::epaint::WHITE_UV, color: *c });
+                        mesh.vertices.push(Vertex {
+                            pos: *p,
+                            uv: egui::epaint::WHITE_UV,
+                            color: color_at(*p, *alpha),
+                        });
                     }
                 }
                 for k in 0..steps as u32 {
@@ -434,6 +441,55 @@ impl Walk<'_, '_> {
                     for i in 0..n {
                         let j = (i + 1) % n;
                         mesh.indices.extend_from_slice(&[ia + i, ib + i, ib + j, ia + i, ib + j, ia + j]);
+                    }
+                }
+            } else {
+                let show_behind = boolp(d, sh, "ShowBehindParent", true);
+                let fade = |e: f32| -> f32 {
+                    if half <= 0.0 {
+                        return if e <= 0.0 { 1.0 } else { 0.0 };
+                    }
+                    let t = ((e + half) / (2.0 * half)).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                };
+                // Clamp inward shrink so small boxes with large BlurRadius never invert geometry.
+                let min_shrink = -(base.width().min(base.height()) * 0.5);
+                let start = if show_behind {
+                    (-half).max(min_shrink)
+                } else {
+                    (-spread.x.min(spread.y)).max(-half).max(min_shrink)
+                };
+                let end = half.max(start);
+                let ring = |e: f32| rounded_n(base.expand(e), (corner + spread.x.min(spread.y) + e).max(0.0), 6);
+                if show_behind {
+                    let alpha_s = a * fade(start);
+                    mesh.append(fill_mesh(&ring(start), &|p| color_at(p, alpha_s)));
+                }
+                if end > start {
+                    let steps = 6;
+                    let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
+                        .map(|k| {
+                            let e = start + (end - start) * k as f32 / steps as f32;
+                            (ring(e), a * fade(e))
+                        })
+                        .collect();
+                    let n = polys[0].0.len() as u32;
+                    let v0 = mesh.vertices.len() as u32;
+                    for (pts, alpha) in &polys {
+                        for p in pts {
+                            mesh.vertices.push(Vertex {
+                                pos: *p,
+                                uv: egui::epaint::WHITE_UV,
+                                color: color_at(*p, *alpha),
+                            });
+                        }
+                    }
+                    for k in 0..steps as u32 {
+                        let (ia, ib) = (v0 + k * n, v0 + (k + 1) * n);
+                        for i in 0..n {
+                            let j = (i + 1) % n;
+                            mesh.indices.extend_from_slice(&[ia + i, ib + i, ib + j, ia + i, ib + j, ia + j]);
+                        }
                     }
                 }
             }

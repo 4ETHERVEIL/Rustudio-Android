@@ -401,6 +401,9 @@ pub struct RustudioApp {
     pub panels: crate::panels::Panels,
     /// Touch-friendly in-viewport draggable/resizable/collapsible floating windows.
     pub mobile_windows: crate::mobile_windows::MobileWindowManager,
+    /// Roblox Studio-style pre-launch bootstrapper (update + first-launch asset setup).
+    #[cfg(target_os = "android")]
+    bootstrapper: crate::android::bootstrapper::Bootstrapper,
     /// Room for the soft keyboard (src/android/keyboard.rs).
     #[cfg(target_os = "android")]
     keyboard: crate::android::keyboard::Keyboard,
@@ -758,6 +761,8 @@ impl RustudioApp {
             layout,
             panels,
             mobile_windows,
+            #[cfg(target_os = "android")]
+            bootstrapper: crate::android::bootstrapper::Bootstrapper::new(),
             #[cfg(target_os = "android")]
             keyboard: Default::default(),
             #[cfg(target_os = "android")]
@@ -2300,6 +2305,7 @@ impl Editor {
         let handle = self.drag.clone();
         self.finish_part_drag();
         self.finish_drag();
+        self.finish_gui_2d_drag();
         let roots: Vec<_> = self.game.doc.top_level(&sel).into_iter()
             .filter(|r| self.game.doc.can_edit_structure(*r)).collect();
         let refs = self.game.doc.duplicate(&sel);
@@ -3577,7 +3583,8 @@ impl eframe::App for RustudioApp {
             // cards that are taps, long presses for menus): the finger
             // layer is for the editor's chrome and 3D view, once a place
             // is open.
-            let start_page = self.ed.start.visible && self.ed.game.doc.id == self.ed.start.doc_id;
+            let start_page = (self.ed.start.visible && self.ed.game.doc.id == self.ed.start.doc_id)
+                || self.bootstrapper.is_active();
             self.ed.game.touch.set_enabled(!start_page, raw);
             self.ed.game.touch.filter(ctx, raw, self.ed.game.frame_no);
             // (the clipboard first: it swaps egui-winit's pastes, Ctrl+V,
@@ -3903,8 +3910,14 @@ impl RustudioApp {
         let ed = &mut self.ed;
         ed.poll_file_dialogs();
         self.crash_dialog.show(&ctx);
-        if let crate::update::Action::Restart = self.updater.show(&ctx) {
-            ed.request(PendingAction::Restart);
+        #[cfg(target_os = "android")]
+        let bootstrapper_active = self.bootstrapper.is_active();
+        #[cfg(not(target_os = "android"))]
+        let bootstrapper_active = false;
+        if !bootstrapper_active {
+            if let crate::update::Action::Restart = self.updater.show(&ctx) {
+                ed.request(PendingAction::Restart);
+            }
         }
         ed.game.frame_no += 1;
         if ed.game.frame_no >= 4 {
@@ -4120,6 +4133,12 @@ impl RustudioApp {
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
             ctx.set_zoom_factor(ed.ui.zoom);
         }
+        #[cfg(target_os = "android")]
+        if self.bootstrapper.is_active() {
+            self.bootstrapper.show(&ctx, ui, &mut self.updater);
+            self.watchdog.complete();
+            return;
+        }
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
             ed.sync_orientation(false);
@@ -4181,6 +4200,8 @@ impl RustudioApp {
                 .show(ui, |ui| {
                     self.ed.maximized_script_ui(ui);
                 });
+            self.ed.mcp_windows(&ctx);
+            self.ed.mcp_tick(&ctx);
             self.ed.game.touch.zones.viewport = egui::Rect::NOTHING;
             self.ed.game.touch.zones.frame = self.ed.game.frame_no;
             #[cfg(target_os = "android")]
@@ -4684,6 +4705,11 @@ impl RustudioApp {
         ed.cloud_windows(&ctx);
         ed.asset_picker_ui(&ctx);
         ed.autosave_recovery_modal(&ctx);
+        #[cfg(target_os = "android")]
+        if !self.bootstrapper.continued_offline() {
+            ed.studio_content_offline_modal(&ctx);
+        }
+        #[cfg(not(target_os = "android"))]
         ed.studio_content_offline_modal(&ctx);
         ed.play_starting_modal(&ctx);
         ed.import_3d_settings_modal(&ctx);
@@ -4864,6 +4890,7 @@ impl RustudioApp {
         ed.confirm_ui(ctx);
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
+        ed.mcp_windows(ctx);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
         // The soft keyboard over a game's TextBox (the chat), as in `frame`.

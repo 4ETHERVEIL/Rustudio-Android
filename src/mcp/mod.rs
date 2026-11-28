@@ -521,6 +521,9 @@ impl crate::app::Editor {
 
     pub(crate) fn mcp_mode(&self) -> &'static str {
         use rustudio_engine::runtime::RunMode;
+        if self.game.is_starting_play() {
+            return "starting";
+        }
         match self.game.play.as_ref().map(|p| p.mode) {
             None => "edit",
             Some(RunMode::Run) => "run",

@@ -1230,7 +1230,9 @@ impl Editor {
     /// while renaming.
     fn template_card(&mut self, ui: &mut egui::Ui, e: &Entry, todo: &mut Vec<Do>) {
         let key = e.key();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click_and_drag());
+        let allow_dnd = !cfg!(target_os = "android") || rustudio_engine::touch_input::kbm_active();
+        let sense = if allow_dnd { Sense::click_and_drag() } else { Sense::click() };
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), sense);
         let thumb = match e {
             Entry::Roblox(t) => self.start.icons.get(&t.universe_id).map(|x| x.id()),
             Entry::Custom(c) => c.thumb.clone().or(c.preview.clone()).and_then(|p| self.template_thumb(ui.ctx(), &p)),
@@ -1240,7 +1242,7 @@ impl Editor {
             Entry::Custom(c) => format!("My Template  ·  {}", c.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
         };
         let renaming = self.start.tpl_rename.as_ref().is_some_and(|(k, _)| *k == key);
-        let dragging = resp.dragged();
+        let dragging = allow_dnd && resp.dragged();
         // Over the card or its overlay buttons, nothing being carried.
         let carrying = egui::DragAndDrop::has_any_payload(ui.ctx());
         let hov = ui.rect_contains_pointer(r) && !dragging && !carrying;
@@ -1266,7 +1268,7 @@ impl Editor {
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        {
+        if allow_dnd {
             resp.dnd_set_drag_payload(TplDrag(key.clone()));
             if let Some(d) = resp.dnd_hover_payload::<TplDrag>().filter(|d| d.0 != key) {
                 let after = ui.ctx().pointer_interact_pos().is_some_and(|q| q.x > r.center().x);

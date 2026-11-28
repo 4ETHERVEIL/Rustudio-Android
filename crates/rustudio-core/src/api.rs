@@ -71,10 +71,16 @@ fn dump_path() -> std::path::PathBuf {
         .unwrap_or_else(|| crate::paths::resource("api-dump.json"))
 }
 
+static API: OnceLock<Api> = OnceLock::new();
+
+/// True once the reflection API dump has finished parsing.
+pub fn is_loaded() -> bool {
+    API.get().is_some()
+}
+
 /// The dump, parsed once when available. Never permanently latches `None` if
 /// called before Android finishes unpacking `assets/api-dump.json`.
 pub fn get() -> Option<&'static Api> {
-    static API: OnceLock<Api> = OnceLock::new();
     static INIT_LOCK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     if let Some(api) = API.get() {
         return Some(api);
@@ -247,6 +253,16 @@ fn build_api(raw: RawDump) -> Option<Api> {
             }
         }
     }
+    // Newer Studio Camera enums referenced by Roblox's PlayerModule (ZoomController/Popper)
+    // that may be absent from older api-dump.json snapshots.
+    api.enums.entry("ProjectionType".into()).or_insert_with(|| vec![
+        ("Perspective".into(), 0),
+        ("Orthographic".into(), 1),
+    ]);
+    api.enums.entry("OrthographicMode".into()).or_insert_with(|| vec![
+        ("Vertical".into(), 0),
+        ("Horizontal".into(), 1),
+    ]);
     Some(api)
 }
 

@@ -164,7 +164,7 @@ impl Editor {
         }
         self.plugins.playtest = Some((args, completion));
         self.start_play(mode);
-        if !self.game.is_playing() {
+        if !self.game.is_playing() && !self.game.is_starting_play() {
             if let Some((_, completion)) = self.plugins.playtest.take() {
                 let _ = completion.set(Err("Could not start the playtest".into()));
             }
@@ -172,7 +172,7 @@ impl Editor {
     }
 
     fn finish_stopped_plugin_playtest(&mut self) {
-        if !self.game.is_playing() {
+        if !self.game.is_playing() && !self.game.is_starting_play() {
             if let Some((_, completion)) = self.plugins.playtest.take() {
                 let _ = completion.set(Ok("null".into()));
             }

@@ -41,9 +41,13 @@ struct GuiDragState {
     start_pointer: Pos2,
     orig_pos: rbx_dom_weak::types::UDim2,
     orig_size: rbx_dom_weak::types::UDim2,
-    parent_size: Vec2,
+    parent_rect: Rect,
+    ui_scale: f32,
     anchor: Vec2,
     orig_rect: Rect,
+    moved: bool,
+    snap_x: Option<f32>,
+    snap_y: Option<f32>,
 }
 
 thread_local! {
@@ -71,11 +75,12 @@ fn gui_handle_hit_radius() -> f32 {
     if cfg!(target_os = "android") { 18.0 } else { 9.0 }
 }
 
-fn apply_udim_delta(orig: rbx_dom_weak::types::UDim, delta_px: f32, parent_px: f32) -> rbx_dom_weak::types::UDim {
+fn apply_udim_delta(orig: rbx_dom_weak::types::UDim, delta_px: f32, parent_px: f32, ui_scale: f32) -> rbx_dom_weak::types::UDim {
     if orig.scale.abs() > 1e-4 && orig.offset == 0 && parent_px > 1.0 {
         rbx_dom_weak::types::UDim::new(orig.scale + delta_px / parent_px, 0)
     } else {
-        rbx_dom_weak::types::UDim::new(orig.scale, orig.offset + delta_px.round() as i32)
+        let local_px = delta_px / ui_scale.max(1e-3);
+        rbx_dom_weak::types::UDim::new(orig.scale, orig.offset + local_px.round() as i32)
     }
 }
 
@@ -2952,6 +2957,7 @@ impl Editor {
                         _ => Vec2::ZERO,
                     };
                     let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, viewport);
+                    let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
                     GUI_DRAG.with(|g| {
                         *g.borrow_mut() = Some(GuiDragState {
                             r,
@@ -2959,12 +2965,32 @@ impl Editor {
                             start_pointer: p,
                             orig_pos,
                             orig_size,
-                            parent_size: parent_rect.size(),
+                            parent_rect,
+                            ui_scale,
                             anchor,
                             orig_rect: gui_rect,
+                            moved: false,
+                            snap_x: None,
+                            snap_y: None,
                         });
                     });
                     return true;
+                }
+            }
+        }
+
+        // Hover resize cursors on desktop / HW mouse.
+        if !down && !gui_drag_active() {
+            if let Some(p) = pointer {
+                if let Some(h) = self.gui_overlay_handle_at(viewport, p) {
+                    let icon = match h {
+                        GuiHandle::TL | GuiHandle::BR => egui::CursorIcon::ResizeNwSe,
+                        GuiHandle::TR | GuiHandle::BL => egui::CursorIcon::ResizeNeSw,
+                        GuiHandle::T | GuiHandle::B => egui::CursorIcon::ResizeVertical,
+                        GuiHandle::L | GuiHandle::R => egui::CursorIcon::ResizeHorizontal,
+                        GuiHandle::Move => egui::CursorIcon::Grab,
+                    };
+                    ctx.set_cursor_icon(icon);
                 }
             }
         }
@@ -2977,13 +3003,47 @@ impl Editor {
             }
             if down {
                 if let Some(p) = ctx.input(|i| i.pointer.interact_pos()).or(pointer) {
-                    let d = p - st.start_pointer;
-                    if d.length_sq() > 0.25 {
+                    let mut d = p - st.start_pointer;
+                    let threshold = if st.handle == GuiHandle::Move { mech::DRAG_SELECT_MIN_PX } else { 1.0 };
+                    if st.moved || d.length() >= threshold {
+                        let parent_size = st.parent_rect.size();
+                        let snap_on = !ctx.input(|i| i.modifiers.alt);
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        let mut snap_x: Option<f32> = None;
+                        let mut snap_y: Option<f32> = None;
+                        const SNAP_PX: f32 = 5.0;
                         match st.handle {
                             GuiHandle::Move => {
+                                if snap_on {
+                                    let moved_r = st.orig_rect.translate(d);
+                                    let pr = st.parent_rect;
+                                    // Snap left, center, or right to parent left, center, right.
+                                    for (edge, target) in [
+                                        (moved_r.center().x, pr.center().x),
+                                        (moved_r.left(), pr.left()),
+                                        (moved_r.right(), pr.right()),
+                                    ] {
+                                        if (edge - target).abs() <= SNAP_PX {
+                                            d.x += target - edge;
+                                            snap_x = Some(target);
+                                            break;
+                                        }
+                                    }
+                                    for (edge, target) in [
+                                        (moved_r.center().y, pr.center().y),
+                                        (moved_r.top(), pr.top()),
+                                        (moved_r.bottom(), pr.bottom()),
+                                    ] {
+                                        if (edge - target).abs() <= SNAP_PX {
+                                            d.y += target - edge;
+                                            snap_y = Some(target);
+                                            break;
+                                        }
+                                    }
+                                }
                                 let new_pos = rbx_dom_weak::types::UDim2::new(
-                                    apply_udim_delta(st.orig_pos.x, d.x, st.parent_size.x),
-                                    apply_udim_delta(st.orig_pos.y, d.y, st.parent_size.y),
+                                    apply_udim_delta(st.orig_pos.x, d.x, parent_size.x, st.ui_scale),
+                                    apply_udim_delta(st.orig_pos.y, d.y, parent_size.y, st.ui_scale),
                                 );
                                 self.game.doc.set_prop_live(r, ustr("Position"), Variant::UDim2(new_pos));
                             }
@@ -3011,6 +3071,21 @@ impl Editor {
                                     }
                                     _ => {}
                                 }
+                                // Shift locks aspect ratio on corner resize handles.
+                                if shift_held
+                                    && matches!(h, GuiHandle::TL | GuiHandle::TR | GuiHandle::BL | GuiHandle::BR)
+                                    && st.orig_rect.width() > 1.0
+                                    && st.orig_rect.height() > 1.0
+                                {
+                                    let aspect = st.orig_rect.width() / st.orig_rect.height();
+                                    let rw = (max_x - min_x).max(MIN_SZ);
+                                    let rh = (rw / aspect).max(MIN_SZ);
+                                    match h {
+                                        GuiHandle::TL | GuiHandle::TR => min_y = max_y - rh,
+                                        GuiHandle::BL | GuiHandle::BR => max_y = min_y + rh,
+                                        _ => {}
+                                    }
+                                }
                                 let new_w = max_x - min_x;
                                 let new_h = max_y - min_y;
                                 let dw = new_w - st.orig_rect.width();
@@ -3023,30 +3098,39 @@ impl Editor {
                                 );
                                 let dp = new_anchor_pt - orig_anchor_pt;
                                 let new_size = rbx_dom_weak::types::UDim2::new(
-                                    apply_udim_delta(st.orig_size.x, dw, st.parent_size.x),
-                                    apply_udim_delta(st.orig_size.y, dh, st.parent_size.y),
+                                    apply_udim_delta(st.orig_size.x, dw, parent_size.x, st.ui_scale),
+                                    apply_udim_delta(st.orig_size.y, dh, parent_size.y, st.ui_scale),
                                 );
                                 let new_pos = rbx_dom_weak::types::UDim2::new(
-                                    apply_udim_delta(st.orig_pos.x, dp.x, st.parent_size.x),
-                                    apply_udim_delta(st.orig_pos.y, dp.y, st.parent_size.y),
+                                    apply_udim_delta(st.orig_pos.x, dp.x, parent_size.x, st.ui_scale),
+                                    apply_udim_delta(st.orig_pos.y, dp.y, parent_size.y, st.ui_scale),
                                 );
                                 self.game.doc.set_prop_live(r, ustr("Size"), Variant::UDim2(new_size));
                                 self.game.doc.set_prop_live(r, ustr("Position"), Variant::UDim2(new_pos));
                             }
                         }
+                        GUI_DRAG.with(|g| {
+                            if let Some(cur) = g.borrow_mut().as_mut() {
+                                cur.moved = true;
+                                cur.snap_x = snap_x;
+                                cur.snap_y = snap_y;
+                            }
+                        });
                         ctx.request_repaint();
                     }
                 }
                 return true;
             } else {
+                let was_moved = st.moved;
                 self.finish_gui_2d_drag();
-                return true;
+                // If released without dragging past threshold, let click-select pick nested children/siblings.
+                return was_moved;
             }
         }
         false
     }
 
-    fn finish_gui_2d_drag(&mut self) {
+    pub(crate) fn finish_gui_2d_drag(&mut self) {
         let Some(st) = GUI_DRAG.with(|g| g.borrow_mut().take()) else {
             return;
         };
@@ -3071,19 +3155,70 @@ impl Editor {
         }
     }
 
-    /// Draws Roblox Studio's 2D blue selection box and 8 white touch-friendly
-    /// resize handles around the selected `GuiObject`.
+    /// Draws Roblox Studio's 2D blue selection box, 8 white touch-friendly
+    /// resize handles, AnchorPoint indicator, smart snap guides, and live Pos/Size readout.
     fn draw_gui_selection_overlay(&self, painter: &egui::Painter, viewport: Rect) {
-        let Some((_, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
+        let Some((r, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
             return;
         };
         let blue = Color32::from_rgb(0, 162, 255);
+        // Smart alignment guide lines while dragging.
+        GUI_DRAG.with(|g| {
+            if let Some(st) = g.borrow().as_ref() {
+                if st.r == r && st.moved {
+                    let guide_col = Color32::from_rgb(255, 64, 160);
+                    if let Some(sx) = st.snap_x {
+                        painter.line_segment(
+                            [Pos2::new(sx, st.parent_rect.top()), Pos2::new(sx, st.parent_rect.bottom())],
+                            Stroke::new(1.0, guide_col),
+                        );
+                    }
+                    if let Some(sy) = st.snap_y {
+                        painter.line_segment(
+                            [Pos2::new(st.parent_rect.left(), sy), Pos2::new(st.parent_rect.right(), sy)],
+                            Stroke::new(1.0, guide_col),
+                        );
+                    }
+                }
+            }
+        });
         painter.rect_stroke(gui_rect, 0.0, Stroke::new(2.0, blue), egui::StrokeKind::Outside);
         let handle_sz = if cfg!(target_os = "android") { 12.0 } else { 8.0 };
         for (_, c) in gui_handle_centers(gui_rect) {
             let hr = Rect::from_center_size(c, Vec2::splat(handle_sz));
             painter.rect_filled(hr, 1.5, Color32::WHITE);
             painter.rect_stroke(hr, 1.5, Stroke::new(1.5, blue), egui::StrokeKind::Outside);
+        }
+        // AnchorPoint crosshair diamond marker.
+        let anchor = match self.game.doc.prop(r, "AnchorPoint") {
+            Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
+            _ => Vec2::ZERO,
+        };
+        let ap = gui_rect.min + Vec2::new(gui_rect.width() * anchor.x, gui_rect.height() * anchor.y);
+        let d = 5.0;
+        painter.line_segment([ap + Vec2::new(-d, 0.0), ap + Vec2::new(d, 0.0)], Stroke::new(1.5, blue));
+        painter.line_segment([ap + Vec2::new(0.0, -d), ap + Vec2::new(0.0, d)], Stroke::new(1.5, blue));
+        painter.circle_filled(ap, 2.5, Color32::WHITE);
+        painter.circle_stroke(ap, 2.5, Stroke::new(1.5, blue));
+        // Live Pos / Size readout pill while dragging or resizing.
+        let show_readout = GUI_DRAG.with(|g| g.borrow().as_ref().is_some_and(|st| st.r == r && st.moved));
+        if show_readout {
+            let label = format!(
+                "{} × {} px",
+                gui_rect.width().round() as i32,
+                gui_rect.height().round() as i32
+            );
+            let font = egui::FontId::monospace(11.0);
+            let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+            let pill_sz = galley.size() + Vec2::new(10.0, 4.0);
+            let pill_pos = Pos2::new(
+                (gui_rect.center().x - pill_sz.x * 0.5).clamp(viewport.left() + 4.0, (viewport.right() - pill_sz.x - 4.0).max(viewport.left() + 4.0)),
+                (gui_rect.top() - pill_sz.y - 6.0).max(viewport.top() + 4.0),
+            );
+            let pill = Rect::from_min_size(pill_pos, pill_sz);
+            painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(20, 24, 30, 230));
+            painter.rect_stroke(pill, 4.0, Stroke::new(1.0, blue), egui::StrokeKind::Inside);
+            painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
         }
     }
 }

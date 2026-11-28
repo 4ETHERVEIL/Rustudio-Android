@@ -25,7 +25,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// (package, folder it unpacks into, relative to the Studio root).
@@ -94,8 +94,63 @@ pub enum DownloadUiStatus {
     OfflineError(String),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DownloadProgress {
+    pub stage: String,
+    pub packages_done: u32,
+    pub packages_total: u32,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
 static DOWNLOAD_STATUS: Mutex<DownloadUiStatus> = Mutex::new(DownloadUiStatus::Idle);
 static INSTALL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PACKAGES_DONE: AtomicU32 = AtomicU32::new(0);
+static PACKAGES_TOTAL: AtomicU32 = AtomicU32::new(0);
+static BYTES_DONE: AtomicU64 = AtomicU64::new(0);
+static BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of live Studio content download progress for splash/bootstrapper UI.
+pub fn download_progress() -> DownloadProgress {
+    let stage = match download_ui_status() {
+        DownloadUiStatus::Downloading(s) => s,
+        DownloadUiStatus::Ready => "Studio assets ready".into(),
+        DownloadUiStatus::OfflineError(e) => e,
+        DownloadUiStatus::Idle => String::new(),
+    };
+    DownloadProgress {
+        stage,
+        packages_done: PACKAGES_DONE.load(Ordering::Relaxed),
+        packages_total: PACKAGES_TOTAL.load(Ordering::Relaxed),
+        bytes_done: BYTES_DONE.load(Ordering::Relaxed),
+        bytes_total: BYTES_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+/// True when Roblox Studio's built-in content (all packages & ReflectionMetadata.xml)
+/// is already cached locally so the app can run offline with zero downloads.
+pub fn is_fully_cached() -> bool {
+    let Some(root) = crate::default_scripts::studio_dir() else {
+        return false;
+    };
+    if root != install_dir() {
+        return true;
+    }
+    if !root.join(MARKER).is_file() {
+        return false;
+    }
+    if !missing_packages(&root).is_empty() {
+        return false;
+    }
+    SINGLE_FILES.iter().all(|(_, f)| root.join(f).is_file())
+}
+
+fn reset_progress(total_pkgs: u32) {
+    PACKAGES_DONE.store(0, Ordering::Relaxed);
+    PACKAGES_TOTAL.store(total_pkgs, Ordering::Relaxed);
+    BYTES_DONE.store(0, Ordering::Relaxed);
+    BYTES_TOTAL.store(0, Ordering::Relaxed);
+}
 
 /// Monotonic generation bumped whenever Studio content finishes installing or upgrading.
 pub fn install_generation() -> u64 {
@@ -335,11 +390,29 @@ fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<
     if range.is_some() && resp.status().as_u16() != 206 {
         return Err(format!("{url}: no range support (HTTP {})", resp.status()));
     }
-    resp.body_mut()
-        .with_config()
-        .limit(1 << 30)
-        .read_to_vec()
-        .map_err(|e| format!("{url}: {e}"))
+    if let Some(len) = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        BYTES_TOTAL.fetch_add(len, Ordering::Relaxed);
+    }
+    let mut reader = resp.body_mut().as_reader();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        BYTES_DONE.fetch_add(n as u64, Ordering::Relaxed);
+        if out.len() > (1 << 30) {
+            return Err(format!("{url}: response exceeded 1 GiB limit"));
+        }
+    }
+    Ok(out)
 }
 
 fn content_length(agent: &ureq::Agent, url: &str) -> Result<u64, String> {
@@ -545,6 +618,7 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     // 18 MB, so three in flight stay well within memory).
     let result = (|| -> Result<(), String> {
         let total = PACKAGES.len();
+        reset_progress(total as u32);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed: Mutex<Option<String>> = Mutex::new(None);
         std::thread::scope(|scope| {
@@ -557,6 +631,7 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
                     }
                     let done = partial.join(format!(".done-{pkg}"));
                     if done.is_file() {
+                        PACKAGES_DONE.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     progress(&format!("downloading {pkg} ({}/{total})", n + 1));
@@ -566,6 +641,7 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
                         }
                         return;
                     }
+                    PACKAGES_DONE.fetch_add(1, Ordering::Relaxed);
                 });
             }
         });

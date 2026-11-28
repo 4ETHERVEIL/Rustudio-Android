@@ -1147,10 +1147,11 @@ fn fill_rounded_aa_mesh(
 
 /// Anti-aliased closed stroke around `rect` (outside by `thickness`, matching Roblox's
 /// `UIStroke` Border mode) with concentric rounded corners and zero miter spikes.
-fn stroke_rounded_aa_mesh(
+fn stroke_rounded_aa_mesh_at(
     rect: Rect,
     corner: Option<f32>,
     thickness: f32,
+    pos_offset: f32,
     feather: f32,
     col: &dyn Fn(Pos2) -> Color32,
 ) -> Mesh {
@@ -1161,8 +1162,11 @@ fn stroke_rounded_aa_mesh(
     let clamped_r = corner
         .map(|c| c.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0))
         .unwrap_or(0.0);
-    let mid_rect = rect.expand(thickness * 0.5);
-    let mid_r = if clamped_r >= 0.5 { clamped_r + thickness * 0.5 } else { 0.0 };
+    let mid_rect = rect.expand(pos_offset);
+    if mid_rect.width() <= 0.0 || mid_rect.height() <= 0.0 {
+        return m;
+    }
+    let mid_r = if clamped_r >= 0.5 { (clamped_r + pos_offset).max(0.0) } else { 0.0 };
     let path = rounded_path(mid_rect, mid_r);
     let n = path.len();
     if n < 3 {
@@ -2398,6 +2402,32 @@ impl Gui {
             break;
         }
         viewport
+    }
+
+    /// Accumulated `UIScale` multiplier from `r` and all its ancestors.
+    pub fn ancestor_ui_scale(&self, d: &Document, r: Ref) -> f32 {
+        let mut scale = 1.0f32;
+        let mut cur = Some(r);
+        let mut guard = 0;
+        while let Some(node) = cur {
+            let Some(inst) = d.dom.get_by_ref(node) else {
+                break;
+            };
+            for &ch in inst.children() {
+                if d.class_of(ch).as_deref() == Some("UIScale") {
+                    let s = num(d, ch, "Scale", 1.0);
+                    if s > 0.0 {
+                        scale *= s;
+                    }
+                }
+            }
+            cur = Some(inst.parent());
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        scale.max(1e-3)
     }
 
     /// What each ViewportFrame drawn this frame shows, read now: its size

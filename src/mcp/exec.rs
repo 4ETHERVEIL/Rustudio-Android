@@ -68,7 +68,22 @@ impl Editor {
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
-            "screenshot" => Ok(Step::Wait(Op::Shot { save: s(a, "path").map(PathBuf::from), requested: false, settled: false, asked: Instant::now() }, Duration::from_secs(40))),
+            "clear_output" => {
+                self.game.log.clear();
+                self.mcp.output.lines.clear();
+                Ok(ToolResult::text("Output cleared").into())
+            }
+            "get_selection" => Ok(self.mcp_get_selection().into()),
+            "set_selection" => self.mcp_set_selection(a).map(Into::into),
+            "get_camera" => Ok(self.mcp_get_camera().into()),
+            "screenshot" => {
+                let save = s(a, "path").map(PathBuf::from);
+                if save.is_some() && !self.mcp.settings.allow.edit {
+                    Err("Saving a screenshot to disk (`path`) requires the Edit tool group to be enabled.".into())
+                } else {
+                    Ok(Step::Wait(Op::Shot { save, requested: false, settled: false, asked: Instant::now() }, Duration::from_secs(40)))
+                }
+            }
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => Ok(ToolResult::json(&self.mcp_live_status()).into()),
             "run_luau" => self.mcp_run_luau(a),
@@ -106,8 +121,8 @@ impl Editor {
 
     /// Edit-DataModel writes need edit mode.
     fn mcp_writable(&self) -> R<()> {
-        if self.game.play.is_some() {
-            return Err("Play is running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
+        if self.game.play.is_some() || self.game.is_starting_play() {
+            return Err("Play is starting or running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
         }
         if self.place_loading() {
             return Err("A place is still loading; try again when it has opened.".into());
@@ -343,8 +358,8 @@ impl Editor {
         };
         let done = match side {
             None => {
-                if self.game.play.is_some() {
-                    return Err("Play is running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
+                if self.game.play.is_some() || self.game.is_starting_play() {
+                    return Err("Play is starting or running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
                 }
                 if self.place_loading() {
                     return Err("A place is still loading; try again when it has opened.".into());
@@ -662,8 +677,8 @@ impl Editor {
 
     fn mcp_play(&mut self, a: &J) -> R<Step> {
         use crate::studio_ui::RunType;
-        if self.game.play.is_some() {
-            return Err(format!("Already running ({}); call stop first", self.mcp_mode()));
+        if self.game.play.is_some() || self.game.is_starting_play() {
+            return Err(format!("Already running or starting ({}); call stop first", self.mcp_mode()));
         }
         let t = match s(a, "mode").unwrap_or("play") {
             "play" => RunType::Test,
@@ -675,7 +690,7 @@ impl Editor {
     }
 
     fn mcp_stop(&mut self) -> R<Step> {
-        if self.game.play.is_none() {
+        if self.game.play.is_none() && !self.game.is_starting_play() {
             return Ok(Step::Done(ToolResult::text("Not playing")));
         }
         self.stop_play();
@@ -748,6 +763,38 @@ impl Editor {
         Ok(ToolResult::text("Camera moved"))
     }
 
+    fn mcp_get_selection(&self) -> ToolResult {
+        let paths: Vec<String> = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .map(|&r| tree::path(&self.game.doc, r))
+            .collect();
+        ToolResult::json(&json!({ "paths": paths }))
+    }
+
+    fn mcp_set_selection(&mut self, a: &J) -> R<ToolResult> {
+        let arr = a.get("paths").and_then(|v| v.as_array()).ok_or("paths: array of instance paths")?;
+        let mut refs = Vec::with_capacity(arr.len());
+        for v in arr {
+            let p = v.as_str().ok_or("each path must be a string")?;
+            refs.push(self.mcp_resolve(p)?);
+        }
+        self.select(refs);
+        Ok(self.mcp_get_selection())
+    }
+
+    fn mcp_get_camera(&self) -> ToolResult {
+        let cam = &self.game.cam;
+        ToolResult::json(&json!({
+            "position": [cam.pos.x, cam.pos.y, cam.pos.z],
+            "yaw": cam.yaw.to_degrees(),
+            "pitch": cam.pitch.to_degrees(),
+            "fov": cam.fov_deg,
+        }))
+    }
+
     // ---------------------------------------------------------------- places
 
     fn mcp_may_replace(&self, a: &J) -> R<()> {
@@ -811,8 +858,8 @@ impl Editor {
 
     fn mcp_save_place(&mut self, a: &J) -> R<ToolResult> {
         let file = path_arg(a, "file")?;
-        if self.game.play.is_some() {
-            return Err("Play is running: stop first (the edit DataModel is put away while Play runs)".into());
+        if self.game.play.is_some() || self.game.is_starting_play() {
+            return Err("Play is starting or running: stop first (the edit DataModel is put away while Play runs)".into());
         }
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let xml = match ext.as_str() {

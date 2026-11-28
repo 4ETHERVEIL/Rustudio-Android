@@ -257,8 +257,20 @@ fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, 
 
 fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let path = req.path.split('?').next().unwrap_or("");
-    if !origin_allowed(req.header("origin")) {
+    let origin = req.header("origin").map(String::from);
+    if !origin_allowed(origin.as_deref()) {
         return respond(out, "403 Forbidden", &[], b"Origin not allowed");
+    }
+    if req.method == "OPTIONS" {
+        let mut cors = vec![
+            ("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS".to_string()),
+            ("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id".to_string()),
+            ("Access-Control-Expose-Headers", "Mcp-Session-Id".to_string()),
+        ];
+        if let Some(o) = origin {
+            cors.push(("Access-Control-Allow-Origin", o));
+        }
+        return respond(out, "204 No Content", &cors, b"");
     }
     let (token, require) = {
         let s = shared.lock().unwrap();
@@ -304,7 +316,13 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
             let info = shared.lock().unwrap().info.clone();
             let mut call = |tool: &str, args: J| call_editor(tx, shared, tool, args, &client);
             let reply = handle_message(&msg, &info, &mut call);
-            let mut headers = vec![("Content-Type", "application/json".to_string())];
+            let mut headers = vec![
+                ("Content-Type", "application/json".to_string()),
+                ("Access-Control-Expose-Headers", "Mcp-Session-Id".to_string()),
+            ];
+            if let Some(o) = origin {
+                headers.push(("Access-Control-Allow-Origin", o));
+            }
             if let Some(name) = reply.initialized {
                 let id = super::settings::new_token();
                 shared.lock().unwrap().clients.insert(id.clone(), ClientInfo { name, last_seen: Instant::now() });
@@ -320,6 +338,10 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
 }
 
 fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: J, client: &str) -> ToolResult {
+    #[cfg(target_os = "android")]
+    if crate::android::lifecycle::is_backgrounded() {
+        return ToolResult::error("Rustudio is backgrounded on Android; bring it to the foreground before calling MCP tools.");
+    }
     let (reply, rx) = channel();
     if tx.send(Job { tool: tool.to_string(), args, client: client.to_string(), reply }).is_err() {
         return ToolResult::error("rustudio's MCP server stopped");

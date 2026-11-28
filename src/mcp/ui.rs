@@ -115,13 +115,17 @@ impl Editor {
         // Drops down from the button, its right edge on the button's.
         let at = self.ui_rects.get("mcp.button").map(|r| egui::pos2(r.max.x + 120.0, r.max.y + 6.0)).unwrap_or(egui::pos2(ctx.content_rect().right() - 12.0, 60.0));
         let at = egui::pos2(at.x.min(ctx.content_rect().right() - 8.0), at.y);
+        let max_w = (ctx.content_rect().width() - 16.0).clamp(280.0, 560.0);
+        let max_h = (ctx.content_rect().height() - 68.0).clamp(240.0, 760.0);
         egui::Window::new("MCP Server")
             .id(egui::Id::new("mcp_panel"))
             .open(&mut open)
             .pivot(egui::Align2::RIGHT_TOP)
             .default_pos(at)
-            .default_width(560.0)
-            .default_height(760.0)
+            .default_width(max_w)
+            .default_height(max_h)
+            .max_width(max_w)
+            .max_height(max_h)
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| self.mcp_panel(ui));
@@ -272,6 +276,27 @@ impl Editor {
             let mut t = text.to_string();
             ui.add(egui::TextEdit::multiline(&mut t).font(egui::TextStyle::Monospace).desired_rows(1).desired_width(f32::INFINITY));
         };
+        #[cfg(target_os = "android")]
+        {
+            let adb_cmd = format!("adb forward tcp:{port} tcp:{port}");
+            copy_row(
+                ui,
+                "Connect from PC via USB / ADB",
+                "Run this on your computer first, then connect any HTTP MCP client to the URL below.",
+                &adb_cmd,
+            );
+            ui.add_space(4.0);
+            copy_row(
+                ui,
+                "Streamable HTTP Endpoint",
+                "Use with Termux, local Android AI clients, or from PC after adb forward.",
+                &url,
+            );
+            ui.add_space(4.0);
+            copy_row(ui, "MCP Client HTTP JSON", "", &sn.json_http);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         copy_row(ui, "claude CLI, any open window (recommended)", "A stdio bridge: finds the rustudio windows with MCP on and talks to the newest (rustudio_use_window picks another).", &sn.claude_stdio);
         ui.horizontal(|ui| {
             if ui.button("Add to the claude CLI").on_hover_text(&sn.claude_stdio).clicked() {

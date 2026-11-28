@@ -7,7 +7,11 @@ impl Editor {
         if self.game.is_playing() { return; }
         if response.clicked_by(PointerButton::Secondary) {
             if let Some(p) = response.interact_pointer_pos() {
-                let hit = self.pick(response.rect, p, ui.input(|i| i.modifiers.alt));
+                let hit = self
+                    .game
+                    .gui
+                    .object_at(p)
+                    .or_else(|| self.pick(response.rect, p, ui.input(|i| i.modifiers.alt)));
                 match hit {
                     Some(r) if !self.game.doc.selection.contains(&r) => self.select(vec![r]),
                     None => self.select(Vec::new()),

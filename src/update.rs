@@ -76,6 +76,25 @@ pub fn installed_exe() -> Option<PathBuf> {
     INSTALLED_EXE.lock().ok()?.clone()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStageKind {
+    Checking,
+    Current,
+    Available,
+    Downloading,
+    Installed,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateSnapshot {
+    pub stage: UpdateStageKind,
+    pub version: Option<String>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub error: Option<String>,
+}
+
 pub enum Action {
     None,
     Restart,
@@ -254,6 +273,47 @@ impl Updater {
             }
         }
         action
+    }
+
+    pub fn is_snoozed(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stage = self.stage.lock().unwrap().clone();
+        let bytes_done = self.progress.done.load(Relaxed);
+        let bytes_total = self.progress.total.load(Relaxed);
+        match stage {
+            Stage::Checking => UpdateSnapshot { stage: UpdateStageKind::Checking, version: None, bytes_done, bytes_total, error: None },
+            Stage::Current => UpdateSnapshot { stage: UpdateStageKind::Current, version: None, bytes_done, bytes_total, error: None },
+            Stage::Available(r) => UpdateSnapshot { stage: UpdateStageKind::Available, version: Some(r.version), bytes_done, bytes_total, error: None },
+            Stage::Downloading(r) => UpdateSnapshot { stage: UpdateStageKind::Downloading, version: Some(r.version), bytes_done, bytes_total, error: None },
+            Stage::Installed(r) => UpdateSnapshot { stage: UpdateStageKind::Installed, version: Some(r.version), bytes_done, bytes_total, error: None },
+            Stage::Failed(r, err) => UpdateSnapshot { stage: UpdateStageKind::Failed, version: Some(r.version), bytes_done, bytes_total, error: Some(err) },
+        }
+    }
+
+    pub fn start_install(&mut self) {
+        let rel = match self.stage.lock().unwrap().clone() {
+            Stage::Available(r) | Stage::Failed(r, _) => Some(r),
+            _ => None,
+        };
+        if let Some(r) = rel {
+            self.install(r);
+        }
+    }
+
+    pub fn skip_update(&mut self) {
+        self.hidden = true;
+        snooze();
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn retry_install_prompt(&mut self) {
+        if let Some(apk) = installed_exe() {
+            let _ = crate::android::jni::install_apk(&apk);
+        }
     }
 
     fn install(&self, r: Release) {

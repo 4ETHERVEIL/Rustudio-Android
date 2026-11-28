@@ -34,6 +34,7 @@
 //!   wgpu starts ([`turnip`]).
 
 mod assets;
+pub mod bootstrapper;
 pub mod clipboard;
 pub mod crash_export;
 pub mod intent;
@@ -217,9 +218,11 @@ pub fn run(app: AndroidApp) {
     // some vendors' and regions' — while the internet works, and the
     // download must not be given up on those.) Without a network, the
     // download starts when one comes, rather than at the next launch.
-    if jni::network_available().unwrap_or(true) {
-        rustudio_core::studio_content::spawn_background_install_if_missing();
-    } else {
+    // The Roblox Studio-style pre-launch bootstrapper drives the initial Studio
+    // content download (with live progress bar) after checking for updates. If
+    // the device starts offline, keep the background network waiter so assets
+    // still fetch automatically once connectivity returns.
+    if !jni::network_available().unwrap_or(true) {
         log::warn!("no network yet: Studio content download waits for one");
         if rustudio_core::studio_content::installed().is_none() {
             rustudio_core::studio_content::set_offline_error(

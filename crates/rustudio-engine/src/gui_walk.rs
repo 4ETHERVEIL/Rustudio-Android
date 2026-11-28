@@ -2251,16 +2251,26 @@ impl Walk<'_, '_> {
             bg_t = 1.0;
         }
         let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
-        // UIStroke: around the box (Border), or around the text (Contextual, on text objects).
-        let stroke = child_of_class(d, r, "UIStroke").filter(|s| boolp(d, *s, "Enabled", true));
-        let stroke_on_text = stroke.is_some_and(|s| {
-            text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0
-        });
-        let border_stroke = stroke.filter(|_| !stroke_on_text).and_then(|s| {
-            let th = num(d, s, "Thickness", 1.0) * me.scale;
-            let st = num(d, s, "Transparency", 0.0);
-            (th > 0.0 && st < 1.0).then_some((s, th, st))
-        });
+        // Collect all enabled UIStroke children so a text object can have both a Border and a Contextual UIStroke.
+        let mut text_stroke: Option<Ref> = None;
+        let mut border_stroke: Option<(Ref, f32, f32)> = None;
+        for s in children(d, r) {
+            if d.class_of(s).as_deref() != Some("UIStroke") || !boolp(d, s, "Enabled", true) {
+                continue;
+            }
+            let is_contextual_text = text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0;
+            if is_contextual_text {
+                if text_stroke.is_none() {
+                    text_stroke = Some(s);
+                }
+            } else if border_stroke.is_none() {
+                let th = num(d, s, "Thickness", 1.0) * me.scale;
+                let st = num(d, s, "Transparency", 0.0);
+                if th > 0.0 && st < 1.0 {
+                    border_stroke = Some((s, th, st));
+                }
+            }
+        }
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c >= 0.5);
         if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -2382,13 +2392,21 @@ impl Walk<'_, '_> {
                 [scol[0] * me.tint[0], scol[1] * me.tint[1], scol[2] * me.tint[2]],
                 (1.0 - st) * me.alpha,
             );
+            // BorderStrokePosition: 0 = Outer, 1 = Center, 2 = Inner (Roblox Studio enum).
+            let bo = udim(d, s, "BorderOffset");
+            let border_off = bo[0] * rect.width().min(rect.height()) + bo[1] * me.scale;
+            let pos_offset = match enum_u32(d.prop(s, "BorderStrokePosition")).unwrap_or(0) {
+                1 => border_off,
+                2 => -th * 0.5 + border_off,
+                _ => th * 0.5 + border_off,
+            };
             let stroke_feather = if has_corner || !me.aff.is_id() || th < 1.0 { feather } else { 0.0 };
             let mesh = match child_of_class(d, s, "UIGradient").filter(|g| boolp(d, *g, "Enabled", true)) {
                 Some(g) => {
                     let gl = GradLut::new(d, g, rect);
-                    stroke_rounded_aa_mesh(rect, corner, th, stroke_feather, &|p| gl.tint(p, c))
+                    stroke_rounded_aa_mesh_at(rect, corner, th, pos_offset, stroke_feather, &|p| gl.tint(p, c))
                 }
-                None => stroke_rounded_aa_mesh(rect, corner, th, stroke_feather, &|_| c),
+                None => stroke_rounded_aa_mesh_at(rect, corner, th, pos_offset, stroke_feather, &|_| c),
             };
             self.push(Shape::Mesh(mesh.into()), &me);
         }
@@ -2410,7 +2428,7 @@ impl Walk<'_, '_> {
             // object's box (its Contextual UIStroke keeps its own colour,
             // or its own UIGradient's).
             let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
-            let (tb, fits) = self.text(r, &class, text_rect, &me, stroke.filter(|_| stroke_on_text), fill_grad, rect);
+            let (tb, fits) = self.text(r, &class, text_rect, &me, text_stroke, fill_grad, rect);
             gb.text = tb;
             gb.text_fits = fits;
         }
@@ -2882,10 +2900,13 @@ impl Walk<'_, '_> {
         match scale_type {
             1 => {
                 let sc = match d.prop(r, "SliceCenter") {
-                    Some(Variant::Rect(rc)) => Rect::from_min_max(
-                        Pos2::new(rc.min.x, rc.min.y),
-                        Pos2::new(rc.max.x, rc.max.y),
-                    ),
+                    Some(Variant::Rect(rc)) if (rc.max.x - rc.min.x) > 0.0 && (rc.max.y - rc.min.y) > 0.0 => {
+                        let x0 = rc.min.x.clamp(0.0, src.width());
+                        let y0 = rc.min.y.clamp(0.0, src.height());
+                        let x1 = rc.max.x.clamp(x0, src.width());
+                        let y1 = rc.max.y.clamp(y0, src.height());
+                        Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
+                    }
                     _ => Rect::from_min_size(Pos2::ZERO, src.size()),
                 };
                 let k = num(d, r, "SliceScale", 1.0) * me.scale;
@@ -3417,7 +3438,8 @@ impl Walk<'_, '_> {
         let mut outline_grad: Option<GradLut> = None;
         let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
         if stroke_t < 1.0 {
-            base_stroke_rgb = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
+            let raw_ts = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
+            base_stroke_rgb = [raw_ts[0] * me.tint[0], raw_ts[1] * me.tint[1], raw_ts[2] * me.tint[2]];
             base_stroke_st = stroke_t;
             outline = Some((
                 me.scale.max(1.0),
@@ -3583,19 +3605,47 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
+            // De-compound alpha across overlapping ring taps so semi-transparent text strokes don't stack to solid black.
+            let tap_c = if c.a() < 255 && c.a() > 0 {
+                let a_norm = c.a() as f32 / 255.0;
+                let per_tap = 1.0 - (1.0 - a_norm).powf(1.0 / 3.0);
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (per_tap * 255.0).round().clamp(1.0, 255.0) as u8)
+            } else {
+                c
+            };
             for k in 0..8 {
                 let a = std::f32::consts::TAU * k as f32 / 8.0;
                 let at = pos + egui::vec2(a.cos(), a.sin()) * th;
                 let ts = match &tinted {
-                    Some(g) => TextShape::new(at, g.clone(), c),
+                    Some(g) => TextShape::new(at, g.clone(), tap_c),
                     None => {
-                        let mut ts = TextShape::new(at, galley.clone(), c);
-                        ts.override_text_color = Some(c);
+                        let mut ts = TextShape::new(at, galley.clone(), tap_c);
+                        ts.override_text_color = Some(tap_c);
                         ts
                     }
                 };
                 self.push(Shape::Text(ts), &text_down);
             }
+        }
+        // UIShadow with Mode = Text (enum 1): drop shadow behind the text galley.
+        for sh in children(d, r) {
+            if d.class_of(sh).as_deref() != Some("UIShadow")
+                || !boolp(d, sh, "Enabled", true)
+                || enum_u32(d.prop(sh, "Mode")).unwrap_or(0) != 1
+            {
+                continue;
+            }
+            let sh_a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * (1.0 - tt) * me.alpha;
+            if sh_a <= 0.0 {
+                continue;
+            }
+            let sc = color(d, sh, "Color", [0.0, 0.0, 0.0]);
+            let sh_c = rgba([sc[0] * me.tint[0], sc[1] * me.tint[1], sc[2] * me.tint[2]], sh_a);
+            let o = udim2(d, sh, "Offset");
+            let off = egui::vec2(o[0] * box_rect.width() + o[1] * me.scale, o[2] * box_rect.height() + o[3] * me.scale);
+            let mut ts = TextShape::new(pos + off, galley.clone(), sh_c);
+            ts.override_text_color = Some(sh_c);
+            self.push(Shape::Text(ts), &text_down);
         }
         let fill = match &fill_grad {
             Some(gl) => recolor_galley(&galley, pos, None, |p, c| gl.tint(p, c)),
