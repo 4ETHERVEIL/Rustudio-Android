@@ -242,6 +242,10 @@ impl Game {
             return None;
         }
         grab.frames += 1;
+        let d = raw_delta.unwrap_or(pointer_delta);
+        if d.length_sq() > 0.0 {
+            grab.moving += 1;
+        }
         // A locked cursor never moves. If it still does after a couple of
         // frames, locking isn't supported here: confine it instead.
         if !grab.confined && grab.frames > 3 && rustudio_engine::mouse_lock::may_fall_back(rustudio_engine::mouse_lock::platform_locks()) {
@@ -257,10 +261,6 @@ impl Game {
                     "grab:confined-fallback",
                 );
             }
-        }
-        let d = raw_delta.unwrap_or(pointer_delta);
-        if d.length_sq() > 0.0 {
-            grab.moving += 1;
         }
         Some(d)
     }
