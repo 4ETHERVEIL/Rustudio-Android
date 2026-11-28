@@ -698,7 +698,7 @@ pub fn is_creatable(class: &str) -> bool {
         Some(c) => !c.tags.contains(&ClassTag::Deprecated),
         None => crate::api::get()
             .and_then(|a| a.classes.get(class))
-            .is_some_and(|c| c.creatable && !c.service && !c.deprecated),
+            .is_some_and(|c| c.creatable && !c.service),
     }
 }
 
