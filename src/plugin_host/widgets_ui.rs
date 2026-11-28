@@ -457,6 +457,8 @@ pub struct PluginUi {
 }
 
 impl PluginUi {
+    pub fn has_queued_input(&self) -> bool { !self.queue.is_empty() || !self.next_frame_queue.is_empty() }
+
     /// A plugin GUI's TextBox has the keyboard (the editor's shortcuts and
     /// camera keys leave it alone).
     pub fn has_text_focus(&self) -> bool {

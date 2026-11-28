@@ -2970,8 +2970,8 @@ impl Editor {
             return;
         };
         let title = match mode {
-            crate::play::RunMode::Play => "Opening Play Test…",
-            crate::play::RunMode::Run => "Opening Run…",
+            rustudio_engine::runtime::RunMode::Run => "Opening Run…",
+            _ => "Opening Play Test…",
         };
         let mut cancel = false;
         egui::Window::new(title)
@@ -3966,7 +3966,7 @@ impl RustudioApp {
         if !self.play_fills_screen() {
             let ed = &mut self.ed;
             if ctx.input(|i| i.viewport().visible() != Some(false)) {
-                if !std::mem::take(&mut self.plugins_ticked_between_frames) || !ed.plugin_ui.queue.is_empty() {
+                if !std::mem::take(&mut self.plugins_ticked_between_frames) || ed.plugin_ui.has_queued_input() {
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
                 }
