@@ -186,7 +186,16 @@ impl Game {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
         let secondary_down = ctx.input(|i| i.pointer.secondary_down());
-        if resp.drag_started_by(PointerButton::Secondary) && self.look_grab.is_none() {
+        let raw_delta = raw_mouse_delta(ctx);
+        // When Android hardware-mouse RMB locks cursor position and emits only
+        // Event::MouseMoved(delta), egui would otherwise wait 0.8s (max_click_duration)
+        // before firing drag_started_by. Start look_grab immediately on first motion.
+        let raw_drag_started = secondary_down
+            && raw_delta.is_some_and(|d| d.length_sq() > 0.0)
+            && ctx
+                .input(|i| i.pointer.press_origin())
+                .is_some_and(|p| resp.rect.contains(p));
+        if (resp.drag_started_by(PointerButton::Secondary) || raw_drag_started) && self.look_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.press_origin())
                 .or(resp.hover_pos())
@@ -218,8 +227,11 @@ impl Game {
             return None;
         };
         if !secondary_down {
-            let (start, confined) = (grab.start, grab.confined);
+            let (start, confined, moved) = (grab.start, grab.confined, grab.moving > 0);
             self.look_grab = None;
+            if moved {
+                self.look_ended_frame = self.frame_no;
+            }
             // (a Locked cursor never moved; a Confined one goes back after
             // the release: mouse_lock::release)
             self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
@@ -246,7 +258,11 @@ impl Game {
                 );
             }
         }
-        Some(raw_mouse_delta(ctx).unwrap_or(pointer_delta))
+        let d = raw_delta.unwrap_or(pointer_delta);
+        if d.length_sq() > 0.0 {
+            grab.moving += 1;
+        }
+        Some(d)
     }
 
     /// Mouse over the game view while playing: motion and wheel go to the

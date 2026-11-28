@@ -67,6 +67,9 @@ pub struct Game {
     pub game_grab: Option<crate::game_view::LookGrab>,
     /// Active right-drag camera look with the cursor grabbed.
     pub look_grab: Option<crate::game_view::LookGrab>,
+    /// Frame number on which a right-mouse camera drag ended after moving,
+    /// used to suppress the context menu when RMB is locked at press origin.
+    pub look_ended_frame: u64,
     /// Locked grab failed once (e.g. X11): use Confined from then on.
     pub grab_use_confined: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
@@ -203,6 +206,7 @@ impl Game {
             gui: Default::default(),
             game_grab: None,
             look_grab: None,
+            look_ended_frame: 0,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             render_state,
             renderer,

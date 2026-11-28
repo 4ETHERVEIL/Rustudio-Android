@@ -1258,7 +1258,9 @@ impl Editor {
             }
         }
 
-        self.viewport_context_menu(ui, &resp);
+        if self.game.look_ended_frame != self.game.frame_no {
+            self.viewport_context_menu(ui, &resp);
+        }
 
         // ------------------------------------------------------- overlays
         self.game.scene.sync(&mut self.game.doc);

@@ -120,11 +120,11 @@ impl Bootstrapper {
             .show(ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 let card_w = (avail.width() - 32.0).clamp(280.0, 460.0);
-                let card_h = match &self.phase {
-                    Phase::UpdatePrompt | Phase::UpdateFailed | Phase::AssetsOffline(_) => 290.0,
-                    _ => 232.0,
-                }
-                .min((avail.height() - 24.0).max(190.0));
+                let card_h: f32 = match &self.phase {
+                    Phase::UpdatePrompt | Phase::UpdateFailed | Phase::AssetsOffline(_) => 290.0f32,
+                    _ => 232.0f32,
+                };
+                let card_h = card_h.min((avail.height() - 24.0).max(190.0));
                 let card_rect = Rect::from_center_size(avail.center(), Vec2::new(card_w, card_h));
 
                 let painter = ui.painter();
