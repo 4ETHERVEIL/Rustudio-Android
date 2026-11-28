@@ -101,7 +101,7 @@ pub(super) struct CacheWith {
 
 /// What a GUI root is drawn onto.
 #[derive(Clone, Copy)]
-enum Target {
+pub(crate) enum Target {
     /// Screen: canvas (0,0) at this point.
     Screen(Pos2),
     /// A part's face: canvas corners top-left, top-right, bottom-left (world).
@@ -862,22 +862,100 @@ impl Gui {
         }
     }
 
-    fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32) -> (Target, [f32; 2], [f32; 2]) {
-        if insets == Some(3) {
-            let bar = self.topbar_inset.unwrap_or_else(|| {
-                crate::gui::fallback_topbar_inset(rect.width(), self.topbar_chat.unwrap_or(true))
-            });
-            return (
-                Target::Screen(rect.min + egui::vec2(bar.min.x, bar.min.y)),
-                (bar.max - bar.min).to_array(),
-                [bar.min.x, bar.min.y - mech::GUI_TOP_INSET],
-            );
+    pub(crate) fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32) -> (Target, [f32; 2], [f32; 2]) {
+        let [sl, st, sr, sb] = crate::runtime::domains::gui_input::device_safe_insets();
+        match insets {
+            Some(0) => (
+                Target::Screen(rect.min),
+                [rect.width(), rect.height()],
+                [0.0, -mech::GUI_TOP_INSET],
+            ),
+            Some(1) => {
+                let w = (rect.width() - sl - sr).max(0.0);
+                let h = (rect.height() - st - sb).max(0.0);
+                (
+                    Target::Screen(Pos2::new(rect.left() + sl, rect.top() + st)),
+                    [w, h],
+                    [sl, st - mech::GUI_TOP_INSET],
+                )
+            }
+            Some(3) => {
+                let bar = self.topbar_inset.unwrap_or_else(|| {
+                    crate::gui::fallback_topbar_inset(rect.width(), self.topbar_chat.unwrap_or(true))
+                });
+                let min_x = bar.min.x.max(sl);
+                let max_x = bar.max.x.min(rect.width() - sr).max(min_x);
+                let min_y = bar.min.y.max(st);
+                let max_y = bar.max.y.max(min_y);
+                (
+                    Target::Screen(rect.min + egui::vec2(min_x, min_y)),
+                    [max_x - min_x, max_y - min_y],
+                    [min_x, min_y - mech::GUI_TOP_INSET],
+                )
+            }
+            _ => {
+                let top = inset.max(st);
+                let w = (rect.width() - sl - sr).max(0.0);
+                let h = (rect.height() - top - sb).max(0.0);
+                (
+                    Target::Screen(Pos2::new(rect.left() + sl, rect.top() + top)),
+                    [w, h],
+                    [sl, top - mech::GUI_TOP_INSET],
+                )
+            }
         }
-        (
-            Target::Screen(Pos2::new(rect.left(), rect.top() + inset)),
-            [rect.width(), rect.height() - inset],
-            [0.0, inset - mech::GUI_TOP_INSET],
-        )
+    }
+
+    /// Screen-space bounding rects of painted StarterGui objects for Edit-mode
+    /// single-gesture touch select-and-drag.
+    pub fn edit_selectable_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for h in &self.hits {
+            if !h.painted || h.scrollbar.is_some() {
+                continue;
+            }
+            let mut r = Rect::NOTHING;
+            for &p in &h.quad {
+                r.extend_with(p);
+            }
+            if let Some(c) = h.clip {
+                let mut cr = Rect::NOTHING;
+                for &p in &c {
+                    cr.extend_with(p);
+                }
+                r = r.intersect(cr);
+            }
+            r = r.intersect(clip_rect);
+            if r.is_positive() {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Unique painted `GuiObject` refs whose screen-space bounds intersect `area` (for 2D marquee selection).
+    pub fn objects_in_rect(&self, area: Rect) -> Vec<Ref> {
+        let mut out = Vec::new();
+        for h in &self.hits {
+            if !h.painted || h.scrollbar.is_some() {
+                continue;
+            }
+            let mut r = Rect::NOTHING;
+            for &p in &h.quad {
+                r.extend_with(p);
+            }
+            if let Some(c) = h.clip {
+                let mut cr = Rect::NOTHING;
+                for &p in &c {
+                    cr.extend_with(p);
+                }
+                r = r.intersect(cr);
+            }
+            if r.intersects(area) && !out.contains(&h.r) {
+                out.push(h.r);
+            }
+        }
+        out
     }
 
     /// Draws every GUI in view and remembers what can be clicked.
@@ -1206,8 +1284,8 @@ impl Gui {
                 let class = d.class_of(g).unwrap_or_default();
                 let class = class.as_str();
                 RootProps {
-                    // ZIndexBehavior: Global 0, Sibling 1.
-                    global_z: enum_u32(d.prop(g, "ZIndexBehavior")).unwrap_or(0) == 0,
+                    // ZIndexBehavior: Global 0, Sibling 1 (Roblox Studio defaults ScreenGui to Sibling).
+                    global_z: enum_u32(d.prop(g, "ZIndexBehavior")).unwrap_or(if class == "ScreenGui" { 1 } else { 0 }) == 0,
                     screen_gui: class == "ScreenGui",
                     clips: doc::is_a(class, "PluginGui")
                         || boolp(d, g, "ClipsDescendants", class == "SurfaceGui"),

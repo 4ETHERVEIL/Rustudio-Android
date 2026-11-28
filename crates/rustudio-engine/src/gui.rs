@@ -840,24 +840,60 @@ struct GradLut {
     rect: Rect,
     dir: egui::Vec2,
     offset: [f32; 2],
+    grad_type: u32,
+    scale: f32,
+    tile_mode: u32,
 }
 
 impl GradLut {
     const STEPS: usize = 256;
     fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
+        let raw_scale = num(d, g, "Scale", 1.0);
+        let scale = if raw_scale.is_finite() && raw_scale > 1e-3 { raw_scale } else { 1.0 };
         GradLut {
             lut: Arc::new((0..Self::STEPS).map(|i| sample_gradient(d, g, i as f32 / (Self::STEPS - 1) as f32)).collect()),
             rect,
             dir: egui::vec2(rot.cos(), rot.sin()),
             offset: vec2(d, g, "Offset", [0.0, 0.0]),
+            grad_type: enum_u32(d.prop(g, "Type")).unwrap_or(0),
+            scale,
+            tile_mode: enum_u32(d.prop(g, "TileMode")).unwrap_or(0),
         }
     }
     fn at(&self, p: Pos2) -> ([f32; 3], f32) {
         let u = (p.x - self.rect.center().x) / self.rect.width().max(1e-3) - self.offset[0];
         let v = (p.y - self.rect.center().y) / self.rect.height().max(1e-3) - self.offset[1];
-        let t = (u * self.dir.x + v * self.dir.y + 0.5).clamp(0.0, 1.0);
-        self.lut[(t * (Self::STEPS - 1) as f32).round() as usize]
+        let raw_t = match self.grad_type {
+            // Radial (1): circular distance from center in shortest-axis units
+            1 => {
+                let w = self.rect.width().max(1e-3);
+                let h = self.rect.height().max(1e-3);
+                let short = w.min(h);
+                let dx = u * w / short;
+                let dy = v * h / short;
+                (dx * dx + dy * dy).sqrt() * 2.0 / self.scale
+            }
+            // Elliptical (2): normalized distance from center
+            2 => (u * u + v * v).sqrt() * 2.0 / self.scale,
+            // Conical (3): sweep angle around center
+            3 => {
+                let ru = u * self.dir.x + v * self.dir.y;
+                let rv = -u * self.dir.y + v * self.dir.x;
+                (rv.atan2(ru).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU) / self.scale
+            }
+            // Linear (0)
+            _ => (u * self.dir.x + v * self.dir.y) / self.scale + 0.5,
+        };
+        let t = match self.tile_mode {
+            1 => raw_t.rem_euclid(1.0),
+            2 => {
+                let m = raw_t.rem_euclid(2.0);
+                if m <= 1.0 { m } else { 2.0 - m }
+            }
+            _ => raw_t.clamp(0.0, 1.0),
+        };
+        self.lut[(t * (Self::STEPS - 1) as f32).round().clamp(0.0, (Self::STEPS - 1) as f32) as usize]
     }
     /// A premultiplied colour times the gradient at p.
     fn tint(&self, p: Pos2, c: Color32) -> Color32 {
@@ -2392,8 +2428,29 @@ impl Gui {
         Some(Rect::from_min_size(min, egui::vec2(b.size[0], b.size[1])))
     }
 
-    /// Screen-space bounding rect of `r`'s enclosing `GuiObject` parent (skipping
-    /// `Folder`s), or `viewport` when directly under a `LayerCollector`.
+    /// Oriented screen-space box of `r` (preserves unrotated width/height and rotation).
+    pub fn oriented_rect_of(&self, r: Ref, viewport: Rect) -> Option<(Pos2, egui::Vec2, f32, [Pos2; 4])> {
+        if let Some(h) = self.hits.iter().rev().find(|h| h.r == r && h.scrollbar.is_none()) {
+            let c = Pos2::new(
+                (h.quad[0].x + h.quad[1].x + h.quad[2].x + h.quad[3].x) * 0.25,
+                (h.quad[0].y + h.quad[1].y + h.quad[2].y + h.quad[3].y) * 0.25,
+            );
+            let w = (h.quad[1] - h.quad[0]).length();
+            let ht = (h.quad[3] - h.quad[0]).length();
+            let rot = self.layout.get(&r).map_or(0.0, |b| b.rot);
+            return Some((c, egui::vec2(w, ht), rot, h.quad));
+        }
+        let b = self.layout.get(&r)?;
+        let rect = Rect::from_min_size(
+            Pos2::new(viewport.left() + b.pos[0], viewport.top() + b.pos[1]),
+            egui::vec2(b.size[0], b.size[1]),
+        );
+        let quad = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+        Some((rect.center(), rect.size(), b.rot, quad))
+    }
+
+    /// Screen-space content rect of `r`'s enclosing `GuiObject` or `ScreenGui` parent
+    /// (including `UIPadding` and `ScreenGui` safe insets).
     pub fn parent_rect_of(&self, d: &Document, r: Ref, viewport: Rect) -> Rect {
         let mut cur = d.dom.get_by_ref(r).map(|i| i.parent());
         while let Some(parent) = cur {
@@ -2405,9 +2462,27 @@ impl Gui {
                 continue;
             }
             if doc::is_a(inst.class.as_str(), "GuiObject") {
-                if let Some(pr) = self.rect_of(parent, viewport) {
-                    return pr;
-                }
+                let base = if let Some(b) = self.layout.get(&parent) {
+                    let aabb = self.rect_of(parent, viewport).unwrap_or(viewport);
+                    Rect::from_center_size(aabb.center(), egui::vec2(b.size[0], b.size[1]))
+                } else {
+                    self.rect_of(parent, viewport).unwrap_or(viewport)
+                };
+                let scale = self.ancestor_ui_scale(d, parent);
+                return walk::padded(d, parent, base, scale);
+            }
+            if inst.class == "ScreenGui" {
+                let si = enum_u32(d.prop(parent, "ScreenInsets"));
+                let ignore = matches!(si, Some(0) | Some(1));
+                let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
+                let (target, canvas, _) = self.screen_root(viewport, si, inset);
+                let origin = match target {
+                    input::Target::Screen(o) => o,
+                    _ => viewport.min,
+                };
+                let base = Rect::from_min_size(origin, egui::vec2(canvas[0], canvas[1]));
+                let scale = self.ancestor_ui_scale(d, parent);
+                return walk::padded(d, parent, base, scale);
             }
             break;
         }
@@ -3488,7 +3563,11 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let mut ts = num(d, r, "TextSize", 14.0) * ui_scale * legacy_scale;
     if !scaled {
         if let Some(c) = tsc {
-            ts = ts.clamp(num(d, c, "MinTextSize", 1.0) * ui_scale, num(d, c, "MaxTextSize", 100.0) * ui_scale);
+            ts = walk::constrain_font_size(
+                ts,
+                num(d, c, "MinTextSize", 1.0) * ui_scale,
+                num(d, c, "MaxTextSize", 100.0) * ui_scale,
+            );
         }
     }
     if text.is_empty() || (rich && content_text(&text).is_empty()) {
@@ -3503,7 +3582,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
         (ctx.fonts_mut(|fo| fo.layout_job(job)), has_custom_size)
     };
     if scaled {
-        let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(1.0);
+        let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(0.0);
         let mut lo = 1i32;
         let mut hi = (max.floor().max(1.0) as i32) + 1;
         while lo + 1 < hi {
@@ -3569,7 +3648,8 @@ impl walk::AutoText for FaceText {
         let legacy_scale = legacy_text_scale(&font);
         let mut size = num(d, r, "TextSize", 14.0) * scale * legacy_scale;
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
-            size = size.clamp(
+            size = walk::constrain_font_size(
+                size,
                 num(d, c, "MinTextSize", 1.0) * scale,
                 num(d, c, "MaxTextSize", 100.0) * scale,
             );

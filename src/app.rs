@@ -2447,13 +2447,67 @@ impl Editor {
             b = b.with_property("Source", src.to_string());
         }
         match class {
-            "TextLabel" | "TextButton" | "TextBox" => {
-                use rbx_dom_weak::types::{UDim, UDim2};
-                b = b.with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 50)));
+            "ScreenGui" => {
+                b = b.with_property("ZIndexBehavior", rbx_dom_weak::types::Enum::from_u32(1));
             }
-            "Frame" | "ImageLabel" | "ImageButton" | "ScrollingFrame" | "ViewportFrame" | "CanvasGroup" => {
+            "BillboardGui" => {
+                use rbx_dom_weak::types::{Enum, UDim, UDim2};
+                b = b
+                    .with_property("ZIndexBehavior", Enum::from_u32(1))
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 50)));
+            }
+            "SurfaceGui" => {
+                b = b.with_property("ZIndexBehavior", rbx_dom_weak::types::Enum::from_u32(1));
+            }
+            "TextLabel" | "TextButton" | "TextBox" => {
+                use rbx_dom_weak::types::{Color3, UDim, UDim2};
+                let label = match class {
+                    "TextLabel" => "Label",
+                    "TextButton" => "Button",
+                    _ => "",
+                };
+                b = b
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 50)))
+                    .with_property("BorderSizePixel", 0i32)
+                    .with_property("BackgroundColor3", Color3::new(1.0, 1.0, 1.0))
+                    .with_property("TextColor3", Color3::new(0.0, 0.0, 0.0))
+                    .with_property("TextSize", 14.0f32)
+                    .with_property("Text", label.to_string());
+            }
+            "Frame" | "ImageLabel" | "ImageButton" | "ScrollingFrame" | "ViewportFrame" | "CanvasGroup" | "VideoFrame" => {
+                use rbx_dom_weak::types::{Color3, UDim, UDim2};
+                b = b
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                    .with_property("BorderSizePixel", 0i32)
+                    .with_property("BackgroundColor3", Color3::new(1.0, 1.0, 1.0));
+            }
+            "UIShadow" => {
                 use rbx_dom_weak::types::{UDim, UDim2};
-                b = b.with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)));
+                b = b
+                    .with_property("Enabled", true)
+                    .with_property("ShowBehindParent", true)
+                    .with_property("BlurRadius", UDim::new(0.0, 8))
+                    .with_property("Offset", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 4)))
+                    .with_property("Transparency", 0.5f32);
+            }
+            "UIStroke" => {
+                b = b
+                    .with_property("Enabled", true)
+                    .with_property("Thickness", 1.0f32);
+            }
+            "UICorner" => {
+                b = b.with_property("CornerRadius", rbx_dom_weak::types::UDim::new(0.0, 8));
+            }
+            "UIBlur" => {
+                b = b.with_property("Enabled", true);
+            }
+            "UIDragDetector" => {
+                b = b.with_property("Enabled", true);
+            }
+            "Path2D" => {
+                b = b
+                    .with_property("Visible", true)
+                    .with_property("Thickness", 1.0f32);
             }
             _ => {}
         }

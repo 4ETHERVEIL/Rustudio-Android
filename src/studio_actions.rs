@@ -251,9 +251,14 @@ impl Editor {
             ),
             "style_editor" => {
                 if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("StyleEditor", Some("StyleEditor"), Some("StyleEditorToolbarButton"))
+                    let st = self.builtin_button_state("StyleEditor", Some("StyleEditor"), Some("StyleEditorToolbarButton"));
+                    if st.0 {
+                        st
+                    } else {
+                        (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::StyleEditor)))
+                    }
                 } else {
-                    (false, None)
+                    (true, Some(self.is_tool_panel_open(crate::studio_panels::studio_tools_panels::ToolPanel::StyleEditor)))
                 }
             }
             "localization_tools" => {
@@ -421,7 +426,7 @@ impl Editor {
                     (edit && self.selected_parts_shared().len() >= 2, None)
                 }
             }
-            "ui_frame" | "ui_label" | "ui_button" | "ui_input" => (edit, None),
+            "ui_frame" | "ui_label" | "ui_button" | "ui_input" | "ui_styling" => (edit, None),
             "ui_appearance" | "ui_layout" | "ui_constraint" => {
                 (edit && self.gui_target().is_some(), None)
             }
@@ -438,13 +443,32 @@ impl Editor {
             .all(|r| matches!(self.game.doc.prop(*r, prop), Some(Variant::Bool(true))))
     }
 
-    /// Where a UI-tab insert goes: the first selected LayerCollector or GuiObject.
+    /// Where a UI-tab insert goes: the first selected LayerCollector or GuiObject,
+    /// walking up ancestors when a child UI modifier (UIStroke, UICorner, UIShadow, etc.) is selected.
     pub fn gui_target(&self) -> Option<Ref> {
-        self.game.doc.selection.iter().copied().find(|r| {
-            self.game.doc
-                .class_of(*r)
-                .is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject") || rustudio_core::doc::is_a(&c, "LayerCollector"))
-        })
+        for &r in &self.game.doc.selection {
+            let mut cur = Some(r);
+            let mut guard = 0;
+            while let Some(node) = cur {
+                if node.is_none() || guard > 32 {
+                    break;
+                }
+                if self.game.doc.class_of(node).is_some_and(|c| {
+                    rustudio_core::doc::is_a(&c, "GuiObject") || rustudio_core::doc::is_a(&c, "LayerCollector")
+                }) {
+                    return Some(node);
+                }
+                // Only walk up from UIBase children (modifiers/layouts/constraints/styles).
+                if node == r
+                    && !self.game.doc.class_of(node).is_some_and(|c| rustudio_core::doc::is_a(&c, "UIBase"))
+                {
+                    break;
+                }
+                cur = self.game.doc.dom.get_by_ref(node).map(|i| i.parent());
+                guard += 1;
+            }
+        }
+        None
     }
 
     /// Returns the selected `LayerCollector`/`GuiObject` (or GUI ancestor of a selected
@@ -501,18 +525,110 @@ impl Editor {
             .collect()
     }
 
-    /// Sets `AnchorPoint` on all selected `GuiObject`s with undo history.
+    /// Sets `AnchorPoint` on all selected `GuiObject`s while compensating `Position`
+    /// so elements stay visually in place (matching Roblox Studio).
     pub(crate) fn set_gui_anchor_point(&mut self, ax: f32, ay: f32) {
         let objs = self.selected_gui_objects();
         if objs.is_empty() {
             return;
         }
         let val = Variant::Vector2(rbx_dom_weak::types::Vector2::new(ax, ay));
-        let edits = objs
-            .into_iter()
-            .map(|r| (r, rbx_dom_weak::ustr("AnchorPoint"), val.clone()))
-            .collect();
+        let mut edits = Vec::with_capacity(objs.len() * 2);
+        for r in objs {
+            let old_anchor = match self.game.doc.prop(r, "AnchorPoint") {
+                Some(Variant::Vector2(v)) => (v.x, v.y),
+                _ => (0.0, 0.0),
+            };
+            edits.push((r, rbx_dom_weak::ustr("AnchorPoint"), val.clone()));
+            if let Some(gr) = self.game.gui.rect_of(r, self.game.viewport_rect) {
+                let pr = self.game.gui.parent_rect_of(&self.game.doc, r, self.game.viewport_rect);
+                let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
+                let dx = (ax - old_anchor.0) * gr.width();
+                let dy = (ay - old_anchor.1) * gr.height();
+                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                    let orig_pos = match self.game.doc.prop(r, "Position") {
+                        Some(Variant::UDim2(u)) => u,
+                        _ => rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(0.0, 0),
+                            rbx_dom_weak::types::UDim::new(0.0, 0),
+                        ),
+                    };
+                    let adj = |u: rbx_dom_weak::types::UDim, dpx: f32, ppx: f32| {
+                        if u.scale.abs() > 1e-4 && u.offset == 0 && ppx > 1.0 {
+                            rbx_dom_weak::types::UDim::new(u.scale + dpx / ppx, 0)
+                        } else {
+                            rbx_dom_weak::types::UDim::new(u.scale, u.offset + (dpx / ui_scale.max(1e-3)).round() as i32)
+                        }
+                    };
+                    let new_pos = rbx_dom_weak::types::UDim2::new(
+                        adj(orig_pos.x, dx, pr.width()),
+                        adj(orig_pos.y, dy, pr.height()),
+                    );
+                    edits.push((r, rbx_dom_weak::ustr("Position"), Variant::UDim2(new_pos)));
+                }
+            }
+        }
         self.game.doc.set_props("Set AnchorPoint", edits, None);
+    }
+
+    /// Converts Position and Size of selected `GuiObject`s between Scale and Offset.
+    pub(crate) fn convert_gui_scale_offset(&mut self, to_scale: bool) {
+        let objs = self.selected_gui_objects();
+        if objs.is_empty() {
+            return;
+        }
+        let mut edits = Vec::with_capacity(objs.len() * 2);
+        for r in objs {
+            let pr = self.game.gui.parent_rect_of(&self.game.doc, r, self.game.viewport_rect);
+            let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r).max(1e-3);
+            let pw = pr.width().max(1.0);
+            let ph = pr.height().max(1.0);
+            let conv = |u: rbx_dom_weak::types::UDim, parent_px: f32| {
+                if to_scale {
+                    let s = u.scale + (u.offset as f32 * ui_scale) / parent_px;
+                    rbx_dom_weak::types::UDim::new((s * 10000.0).round() / 10000.0, 0)
+                } else {
+                    let px = (u.scale * parent_px) / ui_scale + u.offset as f32;
+                    rbx_dom_weak::types::UDim::new(0.0, px.round() as i32)
+                }
+            };
+            if let Some(Variant::UDim2(pos)) = self.game.doc.prop(r, "Position") {
+                edits.push((
+                    r,
+                    rbx_dom_weak::ustr("Position"),
+                    Variant::UDim2(rbx_dom_weak::types::UDim2::new(conv(pos.x, pw), conv(pos.y, ph))),
+                ));
+            }
+            if let Some(Variant::UDim2(sz)) = self.game.doc.prop(r, "Size") {
+                edits.push((
+                    r,
+                    rbx_dom_weak::ustr("Size"),
+                    Variant::UDim2(rbx_dom_weak::types::UDim2::new(conv(sz.x, pw), conv(sz.y, ph))),
+                ));
+            }
+        }
+        if !edits.is_empty() {
+            let label = if to_scale { "Convert GUI to Scale" } else { "Convert GUI to Offset" };
+            self.game.doc.set_props(label, edits, None);
+        }
+    }
+
+    /// Adjusts `ZIndex` on all selected `GuiObject`s by `delta`.
+    pub(crate) fn bump_gui_zindex(&mut self, delta: i32) {
+        let objs = self.selected_gui_objects();
+        if objs.is_empty() {
+            return;
+        }
+        let mut edits = Vec::with_capacity(objs.len());
+        for r in objs {
+            let cur = match self.game.doc.prop(r, "ZIndex") {
+                Some(Variant::Int32(n)) => n,
+                Some(Variant::Float32(f)) => f as i32,
+                _ => 1,
+            };
+            edits.push((r, rbx_dom_weak::ustr("ZIndex"), Variant::Int32(cur.saturating_add(delta))));
+        }
+        self.game.doc.set_props("Adjust ZIndex", edits, None);
     }
 
     /// Centers all selected `GuiObject`s inside their parent with undo history.
@@ -892,7 +1008,16 @@ impl Editor {
                 self.toggle_avatar_tool_panel(crate::studio_panels::anim_editor::AvatarToolPanel::UgcValidation);
             }
             "style_editor" => {
-                self.trigger_builtin_plugin_button("StyleEditor", Some("StyleEditor"), Some("StyleEditorToolbarButton"));
+                let st = if self.builtin_tools.plugins_enabled {
+                    self.builtin_button_state("StyleEditor", Some("StyleEditor"), Some("StyleEditorToolbarButton"))
+                } else {
+                    (false, None)
+                };
+                if st.0 {
+                    self.trigger_builtin_plugin_button("StyleEditor", Some("StyleEditor"), Some("StyleEditorToolbarButton"));
+                } else {
+                    self.toggle_tool_panel(crate::studio_panels::studio_tools_panels::ToolPanel::StyleEditor);
+                }
             }
             "localization_tools" => {
                 self.trigger_builtin_plugin_button("LocalizationTools", Some("Localization"), Some("Tools"));

@@ -373,12 +373,21 @@ impl Editor {
                     }
                     let q = pop.query.to_lowercase();
                     let meta = class_meta();
+                    let mut seen = std::collections::HashSet::new();
                     let mut classes: Vec<&str> = rustudio_core::doc::db()
                         .classes
                         .keys()
                         .copied()
-                        .filter(|c| rustudio_core::doc::is_creatable(c) && c.to_lowercase().contains(&q))
+                        .filter(|c| rustudio_core::doc::is_creatable(c) && c.to_lowercase().contains(&q) && seen.insert(*c))
                         .collect();
+                    if let Some(api) = rustudio_core::api::get() {
+                        for c in api.classes.keys() {
+                            let s = c.as_str();
+                            if rustudio_core::doc::is_creatable(s) && s.to_lowercase().contains(&q) && seen.insert(s) {
+                                classes.push(s);
+                            }
+                        }
+                    }
                     let cat = |c: &str| {
                         meta.get(c)
                             .map(|m| m.category.clone())

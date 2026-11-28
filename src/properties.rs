@@ -1295,11 +1295,16 @@ impl Editor {
                 };
                 let items: Vec<(String, u32)> = ty
                     .as_deref()
-                    .and_then(|t| doc::db().enums.get(t))
-                    .map(|e| {
-                        let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-                        v.sort_by_key(|(_, n)| *n);
-                        v
+                    .and_then(|t| {
+                        if let Some(e) = doc::db().enums.get(t) {
+                            let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                            v.sort_by_key(|(_, n)| *n);
+                            Some(v)
+                        } else {
+                            let mut v = rustudio_core::api::get()?.enums.get(t)?.clone();
+                            v.sort_by_key(|(_, n)| *n);
+                            Some(v)
+                        }
                     })
                     .unwrap_or_default();
                 let cur_name = if mixed {

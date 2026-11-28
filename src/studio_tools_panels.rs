@@ -49,6 +49,7 @@ pub enum ToolPanel {
     TaskScheduler,
     CollisionGroups,
     AlignmentTool,
+    StyleEditor,
 }
 
 impl ToolPanel {
@@ -67,6 +68,7 @@ impl ToolPanel {
             ToolPanel::TaskScheduler => "Task Scheduler",
             ToolPanel::CollisionGroups => "Collision Groups",
             ToolPanel::AlignmentTool => "Alignment Tool",
+            ToolPanel::StyleEditor => "Style Editor",
         }
     }
 
@@ -85,6 +87,7 @@ impl ToolPanel {
             ToolPanel::TaskScheduler => "task_scheduler",
             ToolPanel::CollisionGroups => "collision_groups",
             ToolPanel::AlignmentTool => "align_tool",
+            ToolPanel::StyleEditor => "style_editor",
         }
     }
 
@@ -103,6 +106,7 @@ impl ToolPanel {
             ToolPanel::TaskScheduler => Vec2::new(400.0, 380.0),
             ToolPanel::CollisionGroups => Vec2::new(540.0, 420.0),
             ToolPanel::AlignmentTool => Vec2::new(280.0, 300.0),
+            ToolPanel::StyleEditor => Vec2::new(360.0, 440.0),
         }
     }
 }
@@ -188,6 +192,8 @@ pub struct StudioToolsState {
     pub task_scheduler_open: bool,
     pub collision_groups_open: bool,
     pub align_tool_open: bool,
+    pub style_editor_open: bool,
+    pub style_new_selector: String,
     focus_next: Option<ToolPanel>,
 
     // Shared Luau eval state
@@ -382,6 +388,7 @@ impl StudioToolsState {
             ToolPanel::TaskScheduler => self.task_scheduler_open,
             ToolPanel::CollisionGroups => self.collision_groups_open,
             ToolPanel::AlignmentTool => self.align_tool_open,
+            ToolPanel::StyleEditor => self.style_editor_open,
         }
     }
 
@@ -400,6 +407,7 @@ impl StudioToolsState {
             ToolPanel::TaskScheduler => &mut self.task_scheduler_open,
             ToolPanel::CollisionGroups => &mut self.collision_groups_open,
             ToolPanel::AlignmentTool => &mut self.align_tool_open,
+            ToolPanel::StyleEditor => &mut self.style_editor_open,
         }
     }
 
@@ -449,9 +457,11 @@ const INSERT_CATEGORIES: &[(&str, &[&str])] = &[
         &[
             "ScreenGui", "BillboardGui", "SurfaceGui", "Frame", "ScrollingFrame",
             "CanvasGroup", "TextLabel", "TextButton", "TextBox", "ImageLabel",
-            "ImageButton", "ViewportFrame", "UIListLayout", "UIGridLayout",
-            "UIPageLayout", "UIPadding", "UICorner", "UIStroke", "UIGradient",
-            "UIAspectRatioConstraint", "UISizeConstraint", "UIScale",
+            "ImageButton", "ViewportFrame", "VideoFrame", "Path2D", "UIDragDetector",
+            "UIListLayout", "UIGridLayout", "UITableLayout", "UIPageLayout", "UIFlexItem",
+            "UIPadding", "UICorner", "UIStroke", "UIShadow", "UIBlur", "UIGradient",
+            "UIAspectRatioConstraint", "UISizeConstraint", "UITextSizeConstraint", "UIScale",
+            "StyleSheet", "StyleRule", "StyleLink", "StyleDerive", "StyleQuery",
         ],
     ),
     (
@@ -506,6 +516,7 @@ impl Editor {
             ToolPanel::TaskScheduler,
             ToolPanel::CollisionGroups,
             ToolPanel::AlignmentTool,
+            ToolPanel::StyleEditor,
         ];
 
         for panel in ALL {
@@ -544,6 +555,7 @@ impl Editor {
                 ToolPanel::TaskScheduler => self.task_scheduler_panel_ui(ui),
                 ToolPanel::CollisionGroups => self.collision_groups_panel_ui(ui),
                 ToolPanel::AlignmentTool => self.align_tool_panel_ui(ui),
+                ToolPanel::StyleEditor => self.style_editor_panel_ui(ui),
             });
             if focus {
                 if let Some(r) = resp {
@@ -3194,4 +3206,131 @@ fn part_world_aabb(
         .sum::<f32>();
     let half = glam::Vec3::new(hx, hy, hz);
     Some((xf.pos - half, xf.pos + half))
+}
+
+impl Editor {
+    fn style_editor_panel_ui(&mut self, ui: &mut egui::Ui) {
+        use rbx_dom_weak::types::{Ref, Variant};
+        use rbx_dom_weak::{InstanceBuilder, ustr};
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Design Sheets & Rules").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("+ StyleSheet").clicked() {
+                    let parent = self.service("ReplicatedStorage");
+                    let r = self.game.doc.insert(parent, InstanceBuilder::new("StyleSheet").with_name("StyleSheet"));
+                    self.select(vec![r]);
+                }
+            });
+        });
+        ui.separator();
+
+        // Collect all StyleSheets in the place.
+        let mut sheets: Vec<(Ref, String)> = Vec::new();
+        let mut stack = vec![self.game.doc.dom.root_ref()];
+        while let Some(r) = stack.pop() {
+            if let Some(inst) = self.game.doc.dom.get_by_ref(r) {
+                if inst.class == "StyleSheet" {
+                    sheets.push((r, inst.name.clone()));
+                }
+                for &c in inst.children() {
+                    stack.push(c);
+                }
+            }
+        }
+
+        if sheets.is_empty() {
+            ui.label(egui::RichText::new("No StyleSheets in this place yet. Click "+ StyleSheet" to create one in ReplicatedStorage.").color(theme::TEXT_DIM));
+            return;
+        }
+
+        // Quick-attach StyleLink to selected ScreenGui / GuiObject.
+        let gui_target = self.gui_target();
+        if let Some(target) = gui_target {
+            let tname = self.game.doc.dom.get_by_ref(target).map(|i| i.name.clone()).unwrap_or_default();
+            ui.label(egui::RichText::new(format!("Target GUI: {tname}")).small().color(theme::TEXT_DIM));
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (sheet_ref, sheet_name) in sheets {
+                egui::CollapsingHeader::new(egui::RichText::new(&sheet_name).strong())
+                    .id_salt(("style_sheet_hdr", sheet_ref))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Select").clicked() {
+                                self.select(vec![sheet_ref]);
+                            }
+                            if ui.small_button("+ Rule").clicked() {
+                                let sel_txt = if self.ui.tools.style_new_selector.trim().is_empty() {
+                                    "TextButton".to_string()
+                                } else {
+                                    self.ui.tools.style_new_selector.trim().to_string()
+                                };
+                                let r = self.game.doc.insert(
+                                    sheet_ref,
+                                    InstanceBuilder::new("StyleRule")
+                                        .with_name(&sel_txt)
+                                        .with_property("Selector", Variant::String(sel_txt)),
+                                );
+                                self.select(vec![r]);
+                            }
+                            if ui.small_button("+ Query").clicked() {
+                                let r = self.game.doc.insert(
+                                    sheet_ref,
+                                    InstanceBuilder::new("StyleQuery").with_name("StyleQuery"),
+                                );
+                                self.select(vec![r]);
+                            }
+                            if let Some(target) = gui_target {
+                                if ui.small_button("Link to GUI").clicked() {
+                                    let r = self.game.doc.insert(
+                                        target,
+                                        InstanceBuilder::new("StyleLink")
+                                            .with_name("StyleLink")
+                                            .with_property("StyleSheet", Variant::Ref(sheet_ref)),
+                                    );
+                                    self.select(vec![r]);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Selector:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ui.tools.style_new_selector)
+                                    .hint_text("e.g. TextButton, .Primary, #Title, :hover")
+                                    .desired_width(180.0),
+                            );
+                        });
+                        // List StyleRule / StyleQuery / StyleDerive children.
+                        let children: Vec<Ref> = self
+                            .game
+                            .doc
+                            .dom
+                            .get_by_ref(sheet_ref)
+                            .map(|i| i.children().to_vec())
+                            .unwrap_or_default();
+                        for ch in children {
+                            let Some(inst) = self.game.doc.dom.get_by_ref(ch) else { continue };
+                            let cls = inst.class.as_str();
+                            if !matches!(cls, "StyleRule" | "StyleQuery" | "StyleDerive") {
+                                continue;
+                            }
+                            let detail = match cls {
+                                "StyleRule" => match inst.properties.get(&ustr("Selector")) {
+                                    Some(Variant::String(s)) if !s.is_empty() => format!("Rule: {s}"),
+                                    _ => format!("Rule: {}", inst.name),
+                                },
+                                "StyleQuery" => format!("Query: {}", inst.name),
+                                _ => format!("Derive: {}", inst.name),
+                            };
+                            let selected = self.game.doc.selection.contains(&ch);
+                            if ui.selectable_label(selected, detail).clicked() {
+                                self.select(vec![ch]);
+                            }
+                        }
+                    });
+            }
+        });
+    }
 }

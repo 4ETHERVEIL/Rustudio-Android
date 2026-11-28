@@ -388,16 +388,15 @@ pub(crate) fn padded(d: &Document, r: Ref, rect: Rect, scale: f32) -> Rect {
     let rr = udim(d, p, "PaddingRight");
     let t = udim(d, p, "PaddingTop");
     let b = udim(d, p, "PaddingBottom");
-    Rect::from_two_pos(
-        Pos2::new(
-            rect.left() + l[0] * rect.width() + l[1] * scale,
-            rect.top() + t[0] * rect.height() + t[1] * scale,
-        ),
-        Pos2::new(
-            rect.right() - rr[0] * rect.width() - rr[1] * scale,
-            rect.bottom() - b[0] * rect.height() - b[1] * scale,
-        ),
-    )
+    let min = Pos2::new(
+        rect.left() + l[0] * rect.width() + l[1] * scale,
+        rect.top() + t[0] * rect.height() + t[1] * scale,
+    );
+    let max = Pos2::new(
+        (rect.right() - rr[0] * rect.width() - rr[1] * scale).max(min.x),
+        (rect.bottom() - b[0] * rect.height() - b[1] * scale).max(min.y),
+    );
+    Rect::from_min_max(min, max)
 }
 
 /// Roblox multiline text height: `LineHeight` scales the spacing between lines
@@ -750,7 +749,7 @@ impl Walk<'_, '_> {
             }
             let halign = enum_u32(d.prop(lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
             let valign = enum_u32(d.prop(lay, "VerticalAlignment")).unwrap_or(1); // Center 0, Top 1, Bottom 2
-            let default_dir = if Some(lay) == page_layout { 0 } else { 1 };
+            let default_dir = if Some(lay) == list_layout { 1 } else { 0 };
             let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(default_dir) == 1;
             if Some(lay) == grid_layout {
                 let cell = udim2(d, lay, "CellSize");
@@ -821,7 +820,7 @@ impl Walk<'_, '_> {
                 let lay_box = GuiBox {
                     size: if n > 0 { [total_w, total_h] } else { [0.0, 0.0] },
                     canvas: Some(if n > 0 { [cols as f32, rows as f32] } else { [0.0, 0.0] }),
-                    window: Some([cw / scale.max(1e-6), ch / scale.max(1e-6)]),
+                    window: Some([cw, ch]),
                     ..Default::default()
                 };
                 self.gui.layout.insert(lay, lay_box);
@@ -872,20 +871,26 @@ impl Walk<'_, '_> {
                             rh[ci] = rh[ci].max(sz.y);
                         }
                     }
-                    if fill_rows && n_strips > 0 {
+                    if fill_cols && n_strips > 0 {
                         let avail = content.width() - pad_x * n_strips.saturating_sub(1) as f32;
                         let sum: f32 = cw.iter().sum();
                         if sum > 0.0 && sum < avail {
                             let f = avail / sum;
                             for w in &mut cw { *w *= f; }
+                        } else if sum == 0.0 && avail > 0.0 {
+                            let each = avail / n_strips as f32;
+                            for w in &mut cw { *w = each; }
                         }
                     }
-                    if fill_cols && max_minor > 0 {
+                    if fill_rows && max_minor > 0 {
                         let avail = content.height() - pad_y * max_minor.saturating_sub(1) as f32;
                         let sum: f32 = rh.iter().sum();
                         if sum > 0.0 && sum < avail {
                             let f = avail / sum;
                             for h in &mut rh { *h *= f; }
+                        } else if sum == 0.0 && avail > 0.0 {
+                            let each = avail / max_minor as f32;
+                            for h in &mut rh { *h = each; }
                         }
                     }
                     (cw, rh)
@@ -1626,7 +1631,7 @@ impl<M: AutoText> Sizer<'_, M> {
         } else if let Some(lay) = child_of_class(d, r, "UIGridLayout") {
             // A grid holds its cells (CellSize, not the children's Size), in
             // as many lines as the fill axis fits (as `children` places them).
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
+            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(0) == 1;
             let cell = udim2(d, lay, "CellSize");
             let cp = udim2(d, lay, "CellPadding");
             let (cw, ch) = apply_cell_constraints(
@@ -1826,14 +1831,8 @@ impl<M: AutoText> Sizer<'_, M> {
                 } else {
                     size.y = size.x / ratio;
                 }
-                if parent.width() > 0.0 && parent_auto & 1 == 0 && size.x > parent.width() {
-                    size.x = parent.width();
-                    size.y = size.x / ratio;
-                }
-                if parent.height() > 0.0 && parent_auto & 2 == 0 && size.y > parent.height() {
-                    size.y = parent.height();
-                    size.x = size.y * ratio;
-                }
+                // Per Roblox Studio ScaleWithParentSize: non-dominant axis derives from DominantAxis
+                // and is allowed to exceed parent bounds without clamping.
             } else if auto_gy && !auto_gx {
                 size.y = size.x / ratio;
             } else if auto_gx && !auto_gy {
@@ -2251,9 +2250,9 @@ impl Walk<'_, '_> {
             bg_t = 1.0;
         }
         let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
-        // Collect all enabled UIStroke children so a text object can have both a Border and a Contextual UIStroke.
+        // Collect all enabled UIStroke children sorted by ZIndex (supports multiple stacked strokes).
         let mut text_stroke: Option<Ref> = None;
-        let mut border_stroke: Option<(Ref, f32, f32)> = None;
+        let mut border_strokes: Vec<(Ref, f32, f32, i32)> = Vec::new();
         for s in children(d, r) {
             if d.class_of(s).as_deref() != Some("UIStroke") || !boolp(d, s, "Enabled", true) {
                 continue;
@@ -2263,14 +2262,24 @@ impl Walk<'_, '_> {
                 if text_stroke.is_none() {
                     text_stroke = Some(s);
                 }
-            } else if border_stroke.is_none() {
-                let th = num(d, s, "Thickness", 1.0) * me.scale;
+            } else {
+                // StrokeSizingMode: FixedSize (0) = px * scale, ScaledSize (1) = fraction of min(w, h).
+                let sizing = enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0);
+                let raw_th = num(d, s, "Thickness", 1.0);
+                let th = if sizing == 1 {
+                    raw_th * rect.width().min(rect.height())
+                } else {
+                    raw_th * me.scale
+                };
                 let st = num(d, s, "Transparency", 0.0);
+                let zi = num(d, s, "ZIndex", 1.0) as i32;
                 if th > 0.0 && st < 1.0 {
-                    border_stroke = Some((s, th, st));
+                    border_strokes.push((s, th, st, zi));
                 }
             }
         }
+        border_strokes.sort_by_key(|&(_, _, _, zi)| zi);
+        let border_stroke = border_strokes.first().map(|&(s, th, st, _)| (s, th, st));
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c >= 0.5);
         if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -2386,7 +2395,7 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        if let Some((s, th, st)) = border_stroke {
+        for &(s, th, st, _) in &border_strokes {
             let scol = color(d, s, "Color", [0.0, 0.0, 0.0]);
             let c = rgba(
                 [scol[0] * me.tint[0], scol[1] * me.tint[1], scol[2] * me.tint[2]],
@@ -2410,6 +2419,8 @@ impl Walk<'_, '_> {
             };
             self.push(Shape::Mesh(mesh.into()), &me);
         }
+        // Inset UIShadow children render on top of the host's background/borders and inside its bounds.
+        self.shadow_inset(r, rect, corner.unwrap_or(0.0), &me);
         if matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &me, gradient, corner);
         }
@@ -2487,7 +2498,7 @@ impl Walk<'_, '_> {
         if chat_style {
             content = content.shrink(17.0 * me.scale);
         }
-        if (boolp(d, r, "ClipsDescendants", false) || scrolling || class == "CanvasGroup") && me.aff.is_id() {
+        if (boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup") && me.aff.is_id() {
             me.clip = me.clip.intersect(rect);
         }
         if scrolling {
@@ -2900,7 +2911,7 @@ impl Walk<'_, '_> {
         match scale_type {
             1 => {
                 let sc = match d.prop(r, "SliceCenter") {
-                    Some(Variant::Rect(rc)) if (rc.max.x - rc.min.x) > 0.0 && (rc.max.y - rc.min.y) > 0.0 => {
+                    Some(Variant::Rect(rc)) if rc.max.x > 0.0 || rc.max.y > 0.0 || rc.min.x > 0.0 || rc.min.y > 0.0 => {
                         let x0 = rc.min.x.clamp(0.0, src.width());
                         let y0 = rc.min.y.clamp(0.0, src.height());
                         let x1 = rc.max.x.clamp(x0, src.width());
@@ -2965,7 +2976,10 @@ impl Walk<'_, '_> {
                 }
             }
             2 => {
-                let ts = udim2(d, r, "TileSize");
+                let ts = match d.prop(r, "TileSize") {
+                    Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
+                    _ => [1.0, 0.0, 1.0, 0.0],
+                };
                 let tsz = egui::vec2(
                     (ts[0] * rect.width() + ts[1] * me.scale).max(1.0),
                     (ts[2] * rect.height() + ts[3] * me.scale).max(1.0),
@@ -3050,13 +3064,14 @@ impl Walk<'_, '_> {
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
-        let bold_face = font.1 >= 600;
+        let bold_face = font.1 >= 700;
         let rich = boolp(d, r, "RichText", false) && !(is_textbox && focused);
         let wrapped = boolp(d, r, "TextWrapped", false);
         let scaled = boolp(d, r, "TextScaled", false);
         let line_height = num(d, r, "LineHeight", 1.0);
         let tsc = child_of_class(d, r, "UITextSizeConstraint");
-        let truncate = enum_u32(d.prop(r, "TextTruncate")).unwrap_or(0) != 0;
+        let truncate_mode = if scaled { 0 } else { enum_u32(d.prop(r, "TextTruncate")).unwrap_or(0) };
+        let truncate = truncate_mode != 0;
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
         let xa = enum_u32(d.prop(r, "TextXAlignment")).unwrap_or(2);
         let ya = enum_u32(d.prop(r, "TextYAlignment")).unwrap_or(1);
@@ -3192,10 +3207,11 @@ impl Walk<'_, '_> {
             if truncate {
                 if !wrap {
                     job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
+                    job.wrap.break_anywhere = truncate_mode == 2 || true;
                 } else {
                     let row_h = (size * line_height).max(1.0);
                     job.wrap.max_rows = ((rect.height() / row_h).floor() as usize).max(1);
+                    job.wrap.break_anywhere = truncate_mode == 2;
                 }
                 job.wrap.overflow_character = Some('…');
             }
@@ -3450,17 +3466,20 @@ impl Walk<'_, '_> {
             ));
         }
         if let Some(s) = ui_stroke {
-            let th = num(d, s, "Thickness", 1.0) * me.scale;
+            let sizing = enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0);
+            let raw_th = num(d, s, "Thickness", 1.0);
+            let th = if sizing == 1 { raw_th * size } else { raw_th * me.scale };
             let st = num(d, s, "Transparency", 0.0);
             if th > 0.0 && st < 1.0 {
                 let raw_sc = color(d, s, "Color", [0.0, 0.0, 0.0]);
                 base_stroke_rgb = [raw_sc[0] * me.tint[0], raw_sc[1] * me.tint[1], raw_sc[2] * me.tint[2]];
                 base_stroke_st = st;
+                // Per Roblox docs, UIStroke.Transparency is independent of TextTransparency.
                 outline = Some((
                     th,
                     rgba(
                         base_stroke_rgb,
-                        (1.0 - st) * (1.0 - tt) * me.alpha,
+                        (1.0 - st) * me.alpha,
                     ),
                 ));
                 outline_grad = child_of_class(d, s, "UIGradient")
@@ -3605,7 +3624,11 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
-            // De-compound alpha across overlapping ring taps so semi-transparent text strokes don't stack to solid black.
+            // Compensate for glyph atlas AA bloom so thin text strokes (e.g. Thickness=1 on 14pt Android text)
+            // stay crisp instead of fusing letters into a solid blob.
+            let ppp = self.ctx.pixels_per_point().max(1.0);
+            let eff_th = (th - 0.35 / ppp).max(0.25 / ppp);
+            let tap_count: usize = if th <= 0.85 { 4 } else if th <= 1.75 { 8 } else { 12 };
             let tap_c = if c.a() < 255 && c.a() > 0 {
                 let a_norm = c.a() as f32 / 255.0;
                 let per_tap = 1.0 - (1.0 - a_norm).powf(1.0 / 3.0);
@@ -3613,29 +3636,36 @@ impl Walk<'_, '_> {
             } else {
                 c
             };
-            for k in 0..8 {
-                let a = std::f32::consts::TAU * k as f32 / 8.0;
-                let at = pos + egui::vec2(a.cos(), a.sin()) * th;
-                let ts = match &tinted {
-                    Some(g) => TextShape::new(at, g.clone(), tap_c),
-                    None => {
-                        let mut ts = TextShape::new(at, galley.clone(), tap_c);
-                        ts.override_text_color = Some(tap_c);
-                        ts
-                    }
-                };
-                self.push(Shape::Text(ts), &text_down);
+            let rings: usize = if th > 1.75 { 2 } else { 1 };
+            for ring in 1..=rings {
+                let r_rad = eff_th * (ring as f32 / rings as f32);
+                for k in 0..tap_count {
+                    let a = std::f32::consts::TAU * k as f32 / tap_count as f32;
+                    let at = pos + egui::vec2(a.cos(), a.sin()) * r_rad;
+                    let ts = match &tinted {
+                        Some(g) => TextShape::new(at, g.clone(), tap_c),
+                        None => {
+                            let mut ts = TextShape::new(at, galley.clone(), tap_c);
+                            ts.override_text_color = Some(tap_c);
+                            ts
+                        }
+                    };
+                    self.push(Shape::Text(ts), &text_down);
+                }
             }
         }
-        // UIShadow with Mode = Text (enum 1): drop shadow behind the text galley.
-        for sh in children(d, r) {
-            if d.class_of(sh).as_deref() != Some("UIShadow")
-                || !boolp(d, sh, "Enabled", true)
-                || enum_u32(d.prop(sh, "Mode")).unwrap_or(0) != 1
-            {
-                continue;
-            }
-            let sh_a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * (1.0 - tt) * me.alpha;
+        // UIShadow with Mode = Text (enum 1): sorted by ZIndex, with Offset + BlurRadius.
+        let mut text_shadows: Vec<Ref> = children(d, r)
+            .into_iter()
+            .filter(|sh| {
+                d.class_of(*sh).as_deref() == Some("UIShadow")
+                    && boolp(d, *sh, "Enabled", true)
+                    && enum_u32(d.prop(*sh, "Mode")).unwrap_or(0) == 1
+            })
+            .collect();
+        text_shadows.sort_by_key(|sh| num(d, *sh, "ZIndex", 0.0) as i32);
+        for sh in text_shadows {
+            let sh_a = (1.0 - num(d, sh, "Transparency", 0.5)).clamp(0.0, 1.0) * (1.0 - tt) * me.alpha;
             if sh_a <= 0.0 {
                 continue;
             }
@@ -3643,9 +3673,23 @@ impl Walk<'_, '_> {
             let sh_c = rgba([sc[0] * me.tint[0], sc[1] * me.tint[1], sc[2] * me.tint[2]], sh_a);
             let o = udim2(d, sh, "Offset");
             let off = egui::vec2(o[0] * box_rect.width() + o[1] * me.scale, o[2] * box_rect.height() + o[3] * me.scale);
-            let mut ts = TextShape::new(pos + off, galley.clone(), sh_c);
-            ts.override_text_color = Some(sh_c);
-            self.push(Shape::Text(ts), &text_down);
+            let br = udim(d, sh, "BlurRadius");
+            let blur = (br[0] * box_rect.width().min(box_rect.height()) + br[1] * me.scale).max(0.0);
+            if blur > 0.75 {
+                let per_a = (sh_a * 0.28).clamp(0.01, 1.0);
+                let bc = rgba([sc[0] * me.tint[0], sc[1] * me.tint[1], sc[2] * me.tint[2]], per_a);
+                let rad = (blur * 0.35).min(6.0);
+                for k in 0..6 {
+                    let a = std::f32::consts::TAU * k as f32 / 6.0;
+                    let mut ts = TextShape::new(pos + off + egui::vec2(a.cos(), a.sin()) * rad, galley.clone(), bc);
+                    ts.override_text_color = Some(bc);
+                    self.push(Shape::Text(ts), &text_down);
+                }
+            } else {
+                let mut ts = TextShape::new(pos + off, galley.clone(), sh_c);
+                ts.override_text_color = Some(sh_c);
+                self.push(Shape::Text(ts), &text_down);
+            }
         }
         let fill = match &fill_grad {
             Some(gl) => recolor_galley(&galley, pos, None, |p, c| gl.tint(p, c)),

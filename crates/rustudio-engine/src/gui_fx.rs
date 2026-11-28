@@ -367,6 +367,16 @@ impl Walk<'_, '_> {
     /// the box (its own outline, Offset ignored). Not drawn: Inset, Text
     /// mode, a UIGradient under the shadow.
     pub(super) fn shadow(&mut self, host: Ref, rect: Rect, corner: f32, me: &Down) {
+        self.shadow_pass(host, rect, corner, me, false);
+    }
+
+    /// Inset `UIShadow` children (`Inset = true`, `Mode = Shape`): drawn on top of
+    /// the host's background/image and inside its box, honoring Offset and Spread.
+    pub(super) fn shadow_inset(&mut self, host: Ref, rect: Rect, corner: f32, me: &Down) {
+        self.shadow_pass(host, rect, corner, me, true);
+    }
+
+    fn shadow_pass(&mut self, host: Ref, rect: Rect, corner: f32, me: &Down, want_inset: bool) {
         let d = self.input.doc;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
@@ -374,7 +384,7 @@ impl Walk<'_, '_> {
         let mut shadows: Vec<Ref> = children(d, host)
             .into_iter()
             .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true))
+            .filter(|c| boolp(d, *c, "Enabled", true) && boolp(d, *c, "Inset", false) == want_inset)
             .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 0)
             .collect();
         if shadows.is_empty() {
@@ -413,14 +423,17 @@ impl Walk<'_, '_> {
             let half = blur * 0.5;
             let mut mesh = Mesh::default();
             if inset {
-                // Inner shadow: fades inward from rect's perimeter by blur + spread.
+                // Inner shadow: fades inward from rect's perimeter toward an offset/spread inner cutout.
                 let depth = (blur + spread.x.max(spread.y).max(0.0)).max(1.0);
                 let steps = 6usize;
                 let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
                     .map(|k| {
                         let t = k as f32 / steps as f32;
                         let inset_d = depth * t;
-                        let r_in = rect.shrink(inset_d);
+                        let r_in = rect
+                            .shrink(inset_d)
+                            .translate(offset * t)
+                            .intersect(rect);
                         let alpha = a * (1.0 - t) * (1.0 - t);
                         (rounded_n(r_in, (corner - inset_d).max(0.0), 6), alpha)
                     })

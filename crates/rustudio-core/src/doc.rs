@@ -691,7 +691,15 @@ pub fn is_service(class: &str) -> bool {
 }
 
 pub fn is_creatable(class: &str) -> bool {
-    is_script_creatable(class) && db().classes.get(class).is_some_and(|c| !c.tags.contains(&ClassTag::Deprecated))
+    if !is_script_creatable(class) {
+        return false;
+    }
+    match db().classes.get(class) {
+        Some(c) => !c.tags.contains(&ClassTag::Deprecated),
+        None => crate::api::get()
+            .and_then(|a| a.classes.get(class))
+            .is_some_and(|c| c.creatable && !c.service && !c.deprecated),
+    }
 }
 
 /// What `Instance.new` accepts: Studio creates deprecated classes too

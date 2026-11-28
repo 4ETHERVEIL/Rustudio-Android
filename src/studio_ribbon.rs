@@ -432,12 +432,14 @@ impl Editor {
                     let inputs = ["TextBox", "UIDragDetector", "Path2D"];
                     self.class_split_button(ui, "forms", "Input", "ui_input", "TextBox", &inputs, a);
                     divider(ui);
-                    let ap = ["UICorner", "UIStroke", "UIGradient", "UIPadding", "UIScale"];
+                    let ap = ["UICorner", "UIStroke", "UIShadow", "UIGradient", "UIPadding", "UIScale", "UIBlur"];
                     self.class_menu_button(ui, "border-corner-rounded", "Appearance", "ui_appearance", &ap, a);
                     let la = ["UIListLayout", "UIGridLayout", "UIPageLayout", "UITableLayout", "UIFlexItem"];
                     self.class_menu_button(ui, "layout-list", "Layout", "ui_layout", &la, a);
                     let co = ["UIAspectRatioConstraint", "UISizeConstraint", "UITextSizeConstraint"];
                     self.class_menu_button(ui, "aspect-ratio", "Constraint", "ui_constraint", &co, a);
+                    let st = ["StyleSheet", "StyleRule", "StyleLink", "StyleDerive", "StyleQuery"];
+                    self.class_menu_button(ui, "palette", "Styling", "ui_styling", &st, a);
                     divider(ui);
                     self.ui_anchor_button(ui);
                     divider(ui);
@@ -989,6 +991,10 @@ impl Editor {
     fn class_menu_button(&mut self, ui: &mut egui::Ui, icon: &str, label: &str, action: &str, classes: &[&str], act: &mut Option<String>) {
         let (enabled, _) = self.action_state(action);
         let resp = ribbon_button(ui, icon, label, false, enabled);
+        // Draw small dropdown chevron on the right edge so users see it opens a menu.
+        let chev_col = if enabled { theme::TEXT_DIM } else { theme::TEXT_MUTED };
+        let chev = Rect::from_center_size(Pos2::new(resp.rect.right() - 7.0, resp.rect.bottom() - 10.0), Vec2::splat(9.0));
+        rustudio_engine::ti::paint(ui.painter(), chev, "chevron-down", chev_col);
         if !enabled {
             resp.on_hover_text(format!("{label}: select where it goes first"));
             return;
