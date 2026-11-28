@@ -78,7 +78,7 @@ impl Editor {
             "get_camera" => Ok(self.mcp_get_camera().into()),
             "screenshot" => {
                 let save = s(a, "path").map(PathBuf::from);
-                if save.is_some() && !self.mcp.settings.allow.edit {
+                if save.is_some() && !self.mcp.settings.groups.edit {
                     Err("Saving a screenshot to disk (`path`) requires the Edit tool group to be enabled.".into())
                 } else {
                     Ok(Step::Wait(Op::Shot { save, requested: false, settled: false, asked: Instant::now() }, Duration::from_secs(40)))
