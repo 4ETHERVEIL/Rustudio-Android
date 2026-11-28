@@ -20,7 +20,7 @@ fn safe_font_size(size: f32) -> f32 {
     }
 }
 
-fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
+pub(super) fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
     let min = safe_font_size(min);
     size.clamp(min, safe_font_size(max).max(min))
 }
