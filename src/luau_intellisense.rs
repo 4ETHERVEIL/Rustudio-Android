@@ -1484,7 +1484,7 @@ fn resolve_require_path(doc: &Document, script_ref: Ref, expr: &str) -> Option<R
                 if let Some(arg) = tail
                     .split_once('(')
                     .and_then(|(_, a)| a.strip_suffix(')'))
-                    .map(|a| a.trim_matches(['"', ''']))
+                    .map(|a| a.trim_matches(['"', '\'']))
                 {
                     cur = doc.find_child(cur, arg)?;
                 }

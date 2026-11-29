@@ -3085,7 +3085,7 @@ impl Editor {
                     let mut extras = Vec::new();
                     if handle == GuiHandle::Move {
                         for &sel_r in &self.game.doc.selection {
-                            if sel_r == r || !self.game.doc.is_a(sel_r, "GuiObject") {
+                            if sel_r == r || !self.game.doc.class_of(sel_r).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject")) {
                                 continue;
                             }
                             if self.gui_layout_locks(sel_r).0 {
@@ -3095,7 +3095,7 @@ impl Editor {
                             let mut anc = self.game.doc.dom.get_by_ref(sel_r).map(|i| i.parent()).unwrap_or(Ref::none());
                             let mut covered = false;
                             while anc.is_some() {
-                                if self.game.doc.selection.contains(&anc) && self.game.doc.is_a(anc, "GuiObject") {
+                                if self.game.doc.selection.contains(&anc) && self.game.doc.class_of(anc).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject")) {
                                     covered = true;
                                     break;
                                 }
@@ -3229,7 +3229,7 @@ impl Editor {
                                                 if sib == r || self.game.doc.selection.contains(&sib) {
                                                     continue;
                                                 }
-                                                if let Some(sr) = self.game.gui.rect_of(sib) {
+                                                if let Some(sr) = self.game.gui.rect_of(sib, viewport) {
                                                     xs.push(sr.left());
                                                     xs.push(sr.center().x);
                                                     xs.push(sr.right());
