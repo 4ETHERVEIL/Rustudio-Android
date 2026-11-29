@@ -105,4 +105,4 @@ This repository doesn't redistribute Roblox Studio or its content. Studio's buil
 
 ## License
 
-MIT OR Apache-2.0, at your option. Vendored crates in `vendor/` keep their own licences.
+MIT License (see [LICENSE-MIT](LICENSE-MIT)). Vendored crates in `vendor/` keep their own licenses.
