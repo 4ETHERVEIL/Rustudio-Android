@@ -436,27 +436,6 @@ impl Bootstrapper {
     }
 }
 
-fn draw_studio_emblem(painter: &egui::Painter, center: Pos2, radius: f32) {
-    let angle = -0.22f32;
-    let (s, c) = angle.sin_cos();
-    let rot = |v: Vec2| Pos2::new(center.x + v.x * c - v.y * s, center.y + v.x * s + v.y * c);
-    let outer = [
-        rot(Vec2::new(-radius, -radius)),
-        rot(Vec2::new(radius, -radius)),
-        rot(Vec2::new(radius, radius)),
-        rot(Vec2::new(-radius, radius)),
-    ];
-    painter.add(egui::Shape::convex_polygon(outer.to_vec(), STUDIO_BLUE, Stroke::NONE));
-    let ir = radius * 0.34;
-    let inner = [
-        rot(Vec2::new(-ir, -ir)),
-        rot(Vec2::new(ir, -ir)),
-        rot(Vec2::new(ir, ir)),
-        rot(Vec2::new(-ir, ir)),
-    ];
-    painter.add(egui::Shape::convex_polygon(inner.to_vec(), CARD_BG, Stroke::NONE));
-}
-
 fn draw_progress_bar(ui: &mut egui::Ui, fraction: Option<f32>, time_secs: f32) {
     let w = ui.available_width().max(180.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), egui::Sense::hover());

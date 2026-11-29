@@ -259,6 +259,7 @@ fn find_clips(doc: &Document, rig: Option<Ref>) -> Vec<(Ref, String)> {
 #[derive(Clone)]
 struct RigJointInfo {
     motor: Ref,
+    part1: Ref,
     motor_name: String,
     part0_name: String,
     part1_name: String,
@@ -280,6 +281,7 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             .unwrap_or_else(|| j.name.clone());
         out.push(RigJointInfo {
             motor: j.motor,
+            part1: j.part1,
             motor_name: j.name.clone(),
             part0_name: p0,
             part1_name: p1,
@@ -293,12 +295,18 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                     Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default(),
                     _ => String::new(),
                 };
-                let p1 = match doc.prop(inst.referent(), "Part1") {
-                    Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_else(|| inst.name.clone()),
-                    _ => inst.name.clone(),
+                let p1_ref = match doc.prop(inst.referent(), "Part1") {
+                    Some(Variant::Ref(r)) => r,
+                    _ => Ref::none(),
                 };
+                let p1 = doc
+                    .dom
+                    .get_by_ref(p1_ref)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| inst.name.clone());
                 out.push(RigJointInfo {
                     motor: inst.referent(),
+                    part1: p1_ref,
                     motor_name: inst.name.clone(),
                     part0_name: p0,
                     part1_name: p1,
