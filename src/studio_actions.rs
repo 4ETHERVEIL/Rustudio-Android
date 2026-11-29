@@ -679,7 +679,7 @@ impl Editor {
         self.game.doc.selection.first().copied().unwrap_or(self.game.doc.default_parent())
     }
 
-    fn service(&self, name: &str) -> Ref {
+    pub(crate) fn service(&self, name: &str) -> Ref {
         let root = self.game.doc.dom.root_ref();
         self.game.doc.find_child(root, name).unwrap_or(self.game.doc.default_parent())
     }

@@ -296,6 +296,8 @@ impl Default for StudioToolsState {
             task_scheduler_open: false,
             collision_groups_open: false,
             align_tool_open: false,
+            style_editor_open: false,
+            style_new_selector: String::new(),
             focus_next: None,
 
             next_eval_id: 900_000,
@@ -502,7 +504,7 @@ impl Editor {
         self.poll_tool_evals();
         self.poll_run_script_picker();
 
-        const ALL: [ToolPanel; 13] = [
+        const ALL: [ToolPanel; 14] = [
             ToolPanel::CommandBar,
             ToolPanel::InsertObject,
             ToolPanel::ActivityHistory,
@@ -3240,7 +3242,7 @@ impl Editor {
         }
 
         if sheets.is_empty() {
-            ui.label(egui::RichText::new("No StyleSheets in this place yet. Click "+ StyleSheet" to create one in ReplicatedStorage.").color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("No StyleSheets in this place yet. Click + StyleSheet to create one in ReplicatedStorage.").color(theme::TEXT_DIM));
             return;
         }
 

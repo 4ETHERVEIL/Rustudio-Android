@@ -992,8 +992,8 @@ impl Editor {
         let (enabled, _) = self.action_state(action);
         let resp = ribbon_button(ui, icon, label, false, enabled);
         // Draw small dropdown chevron on the right edge so users see it opens a menu.
-        let chev_col = if enabled { theme::TEXT_DIM } else { theme::TEXT_MUTED };
-        let chev = Rect::from_center_size(Pos2::new(resp.rect.right() - 7.0, resp.rect.bottom() - 10.0), Vec2::splat(9.0));
+        let chev_col = if enabled { theme::TEXT_DIM } else { theme::TEXT_DIM.gamma_multiply(0.5) };
+        let chev = Rect::from_center_size(egui::pos2(resp.rect.right() - 7.0, resp.rect.bottom() - 10.0), Vec2::splat(9.0));
         rustudio_engine::ti::paint(ui.painter(), chev, "chevron-down", chev_col);
         if !enabled {
             resp.on_hover_text(format!("{label}: select where it goes first"));
