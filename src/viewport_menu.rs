@@ -94,8 +94,8 @@ impl Editor {
                 "gui_center" => {
                     let targets = self.selected_gui_objects();
                     let mut changes = Vec::new();
-                    let pos_k = ustr::ustr("Position");
-                    let ap_k = ustr::ustr("AnchorPoint");
+                    let pos_k = rbx_dom_weak::ustr("Position");
+                    let ap_k = rbx_dom_weak::ustr("AnchorPoint");
                     for r in targets {
                         let old_ap = self.game.doc.prop(r, "AnchorPoint");
                         let old_pos = self.game.doc.prop(r, "Position");
@@ -116,9 +116,9 @@ impl Editor {
                 "gui_fill" => {
                     let targets = self.selected_gui_objects();
                     let mut changes = Vec::new();
-                    let pos_k = ustr::ustr("Position");
-                    let size_k = ustr::ustr("Size");
-                    let ap_k = ustr::ustr("AnchorPoint");
+                    let pos_k = rbx_dom_weak::ustr("Position");
+                    let size_k = rbx_dom_weak::ustr("Size");
+                    let ap_k = rbx_dom_weak::ustr("AnchorPoint");
                     for r in targets {
                         let old_ap = self.game.doc.prop(r, "AnchorPoint");
                         let old_pos = self.game.doc.prop(r, "Position");

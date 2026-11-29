@@ -1356,7 +1356,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(v) = raw else { return Ok(Value::Nil) };
             let attrs = match v {
                 Variant::Attributes(a) => Some(a),
-                Variant::BinaryString(b) => rbx_dom_weak::types::Attributes::from_reader(b.as_ref()).ok(),
+                Variant::BinaryString(b) => rbx_dom_weak::types::Attributes::from_reader(AsRef::<[u8]>::as_ref(&b)).ok(),
                 Variant::String(st) => rbx_dom_weak::types::Attributes::from_reader(st.as_bytes()).ok(),
                 _ => None,
             };

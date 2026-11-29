@@ -2689,7 +2689,7 @@ impl Editor {
             if let Some(cur) = state
                 .as_ref()
                 .and_then(|st| st.cursor.char_range())
-                .map(|cr| cr.primary.index)
+                .map(|cr| cr.primary.index.0)
             {
                 match crate::luau_intellisense::go_to_definition(&buf.text, cur, Some(&self.game.doc), Some(r)) {
                     Some(crate::luau_intellisense::GoToTarget::Line(target_line)) => {
