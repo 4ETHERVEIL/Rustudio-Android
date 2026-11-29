@@ -1467,10 +1467,10 @@ fn resolve_require_path(doc: &Document, script_ref: Ref, expr: &str) -> Option<R
         if seg == "Parent" {
             cur = doc.dom.get_by_ref(cur)?.parent();
         } else if let Some(inner) = seg
-            .strip_prefix("WaitForChild("")
-            .and_then(|s| s.strip_suffix("")"))
-            .or_else(|| seg.strip_prefix("FindFirstChild("").and_then(|s| s.strip_suffix("")")))
-            .or_else(|| seg.strip_prefix("GetService("").and_then(|s| s.strip_suffix("")")))
+            .strip_prefix(r#"WaitForChild(""#)
+            .and_then(|s| s.strip_suffix(r#"")"#))
+            .or_else(|| seg.strip_prefix(r#"FindFirstChild(""#).and_then(|s| s.strip_suffix(r#"")"#)))
+            .or_else(|| seg.strip_prefix(r#"GetService(""#).and_then(|s| s.strip_suffix(r#"")"#)))
         {
             cur = doc.find_child(cur, inner)?;
         } else {
