@@ -1298,7 +1298,19 @@ impl Document {
                 || trimmed.starts_with(b"<?xml")
                 || trimmed.starts_with(b"<!--"));
         if xml {
-            rbx_xml::from_reader_default(Cursor::new(trimmed)).map_err(|e| e.to_string())
+            match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
+                Ok(dom) => Ok(dom),
+                Err(first_err) => {
+                    // Fallback for Roblox Cloud / legacy XML places whose <CoordinateFrame> or
+                    // <CFrame> blocks omit zero off-diagonal tags or reorder <R00>..<R22>.
+                    if let Some(fixed) = normalize_cframe_xml(trimmed) {
+                        rbx_xml::from_reader_default(Cursor::new(fixed))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Err(first_err.to_string())
+                    }
+                }
+            }
         } else {
             rbx_binary::from_reader(Cursor::new(bytes)).map_err(|e| e.to_string())
         }
@@ -2622,6 +2634,122 @@ impl Document {
             .filter(|i| is_a(&i.class, base))
             .count()
     }
+}
+
+
+/// Rewrites `<CoordinateFrame ...>...</CoordinateFrame>` and `<CFrame ...>...</CFrame>` blocks
+/// so all 12 components (`X, Y, Z, R00..R22`) appear in the canonical order required by `rbx_xml`,
+/// filling any omitted components with `CFrame::identity()` defaults.
+fn normalize_cframe_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    const TAGS: [&str; 12] = [
+        "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22",
+    ];
+    const DEFAULTS: [&str; 12] = [
+        "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0", "1",
+    ];
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut changed = false;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let next_cf = rest.find("<CoordinateFrame");
+        let next_c = rest.find("<CFrame");
+        let (rel, tag_name) = match (next_cf, next_c) {
+            (Some(a), Some(b)) => if a <= b { (a, "CoordinateFrame") } else { (b, "CFrame") },
+            (Some(a), None) => (a, "CoordinateFrame"),
+            (None, Some(b)) => (b, "CFrame"),
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        let start = pos + rel;
+        out.push_str(&text[pos..start]);
+
+        let after_name = start + 1 + tag_name.len();
+        let next_ch = text[after_name..].chars().next();
+        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
+            out.push_str(&text[start..after_name]);
+            pos = after_name;
+            continue;
+        }
+        let Some(open_end_rel) = text[start..].find('>') else {
+            out.push_str(&text[start..]);
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        if text[..open_end].ends_with("/>") {
+            out.push_str(&text[start..open_end]);
+            pos = open_end;
+            continue;
+        }
+        let close_tag = format!("</{tag_name}>");
+        let Some(close_rel) = text[open_end..].find(&close_tag) else {
+            out.push_str(&text[start..]);
+            break;
+        };
+        let inner = &text[open_end..open_end + close_rel];
+        let close_end = open_end + close_rel + close_tag.len();
+
+        // Parse child tags inside this CoordinateFrame / CFrame block.
+        let mut vals: [Option<&str>; 12] = [None; 12];
+        let mut ip = 0;
+        let mut ok = true;
+        let mut found_any = false;
+        while ip < inner.len() {
+            let trimmed = inner[ip..].trim_start();
+            ip = inner.len() - trimmed.len();
+            if ip >= inner.len() {
+                break;
+            }
+            if !inner[ip..].starts_with('<') {
+                ok = false;
+                break;
+            }
+            let Some(gt) = inner[ip..].find('>') else {
+                ok = false;
+                break;
+            };
+            let child_name = inner[ip + 1..ip + gt].trim();
+            let Some(idx) = TAGS.iter().position(|t| t.eq_ignore_ascii_case(child_name)) else {
+                ok = false;
+                break;
+            };
+            let val_start = ip + gt + 1;
+            let child_close = format!("</{child_name}>");
+            let Some(cend) = inner[val_start..].find(&child_close) else {
+                ok = false;
+                break;
+            };
+            vals[idx] = Some(inner[val_start..val_start + cend].trim());
+            found_any = true;
+            ip = val_start + cend + child_close.len();
+        }
+
+        if ok && found_any {
+            out.push_str(&text[start..open_end]);
+            for i in 0..12 {
+                let v = vals[i].unwrap_or(DEFAULTS[i]);
+                out.push('<');
+                out.push_str(TAGS[i]);
+                out.push('>');
+                out.push_str(v);
+                out.push_str("</");
+                out.push_str(TAGS[i]);
+                out.push('>');
+            }
+            out.push_str(&close_tag);
+            changed = true;
+        } else {
+            out.push_str(&text[start..close_end]);
+        }
+        pos = close_end;
+    }
+
+    changed.then(|| out.into_bytes())
 }
 
 #[cfg(test)]
