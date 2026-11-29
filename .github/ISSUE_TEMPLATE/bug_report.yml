@@ -8,7 +8,6 @@ body:
       value: |
         Thank you for reporting an issue with **rustudio for Android**!
         
-        > **PC / Desktop Notice**: If you are encountering an issue on PC (Linux, Windows, or macOS), please report it upstream at **[rippelz/rustudio/issues](https://github.com/rippelz/rustudio/issues)** as the PC version is maintained there.
         
         Please read [CONTRIBUTING.md](https://github.com/GoyDevv/Rustudio-Android/blob/main/CONTRIBUTING.md) and [docs/ANDROID.md](https://github.com/GoyDevv/Rustudio-Android/blob/main/docs/ANDROID.md) before submitting.
   - type: textarea

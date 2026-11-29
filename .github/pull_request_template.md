@@ -18,7 +18,6 @@ Per AGENTS.md and CONTRIBUTING.md, state what this change is based on:
 - [ ] Android arm64-v8a (Device Model: `...`, GPU / SoC: `...`, Android Version: `...`)
 - [ ] Android x86_64 Emulator
 
-*(Note: If you have changes for the PC/desktop version, please submit them upstream to https://github.com/rippelz/rustudio)*
 
 ## Visual Verification
 

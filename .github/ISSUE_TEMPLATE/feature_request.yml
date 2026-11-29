@@ -8,7 +8,6 @@ body:
       value: |
         Thank you for helping improve **rustudio for Android**!
         
-        > **PC / Desktop Notice**: Feature requests for the PC/desktop version belong upstream at **[rippelz/rustudio/issues](https://github.com/rippelz/rustudio/issues)**.
         
         Please review [CONTRIBUTING.md](https://github.com/GoyDevv/Rustudio-Android/blob/main/CONTRIBUTING.md) to understand our mobile architecture and design philosophy.
   - type: textarea

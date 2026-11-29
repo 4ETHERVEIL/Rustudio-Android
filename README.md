@@ -6,17 +6,12 @@
 
 <p align="center">
   <a href="https://discord.gg/8EX6cpgsRx"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
-  <a href="https://discord.gg/3wAZfTq89t"><img src="https://img.shields.io/badge/Discord-PC%20VERSION-5865F2?logo=discord&logoColor=white" alt="Join the rustudio PC Version Discord"></a>
 </p>
 
 **A native Android Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters,
 touch controls, and GUIs, directly on your Android device.
 
-> [!NOTE]
-> **Credits & Upstream Notice:**
-> - Full credit to **[rippelz](https://github.com/rippelz/rustudio)** for creating rustudio and maintaining the upstream PC edition!
-> - The **PC / desktop version** (Linux, Windows, macOS) is handled and maintained upstream by **[rippelz/rustudio](https://github.com/rippelz/rustudio)**. This repository focuses specifically on the Android port.
 
 Rustudio is very much a beta/prototype on Android, but provides a portable Roblox Studio experience in your pocket.
 
@@ -24,7 +19,7 @@ Rustudio is very much a beta/prototype on Android, but provides a portable Roblo
 
 ![Playing a test place in rustudio](docs/images/play.png)
 
-> Contributions are super welcome — **please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing** so your PR follows our architecture, mobile rules, and test checklist. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/8EX6cpgsRx) (or the [PC Version Discord](https://discord.gg/3wAZfTq89t)).
+> Contributions are super welcome — **please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing** so your PR follows our architecture, mobile rules, and test checklist. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/8EX6cpgsRx).
 
 ## Features
 
@@ -52,7 +47,6 @@ Prebuilt APKs (`arm64-v8a` for physical devices, `x86_64` for emulators) are ava
   ```
 - For Android emulators on PC, install `rustudio-android-x86_64.apk`.
 
-> **Looking for the PC version?** Prebuilt desktop binaries for Linux, Windows, and macOS are maintained upstream by **[rippelz/rustudio](https://github.com/rippelz/rustudio/releases)**.
 
 ### Building from Source
 
@@ -77,7 +71,6 @@ Detailed instructions for Android NDK/SDK setup, touch input architecture, and d
 |---|---|---|---|
 | Android Physical Devices | `arm64-v8a` | Vulkan 1.1+ / OpenGL ES 3.0+ | Supported |
 | Android Emulator | `x86_64` | Vulkan / OpenGL ES 3.0+ | Supported |
-| PC (Linux, Windows, macOS) | `x86_64` / Apple Silicon | Vulkan / Metal / DX12 | Handled by [rippelz/rustudio](https://github.com/rippelz/rustudio) |
 
 ## Signing in
 
@@ -85,7 +78,6 @@ Everything works signed out. To open your cloud places or load private assets, s
 
 ## Credits & Acknowledgements
 
-- **[rippelz/rustudio](https://github.com/rippelz/rustudio)**: Creator of the original rustudio project, handling the PC/desktop edition.
 - See [CREDITS.md](CREDITS.md) for full asset attributions, licenses, and vendored crate references.
 
 ## Contributing
