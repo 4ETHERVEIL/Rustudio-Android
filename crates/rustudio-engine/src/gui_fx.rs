@@ -163,24 +163,24 @@ impl Gui {
 
 /// A rounded rectangle's outline with `n` segments per corner whatever
 /// the radius (so two outlines of different radii pair up point by point).
-fn rounded_n(rect: Rect, radius: f32, n: usize) -> Vec<Pos2> {
+fn rounded_n(rect: Rect, radii: [f32; 4], n: usize) -> Vec<Pos2> {
     let rect = if rect.width() < 0.0 || rect.height() < 0.0 {
         let c = rect.center();
         Rect::from_center_size(c, egui::vec2(rect.width().max(0.0), rect.height().max(0.0)))
     } else {
         rect
     };
-    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let r = clamp_radii(rect, radii);
     let mut pts = Vec::with_capacity(4 * (n + 1));
-    for (c, start) in [
-        (Pos2::new(rect.left() + r, rect.top() + r), 180.0f32),
-        (Pos2::new(rect.right() - r, rect.top() + r), 270.0),
-        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0),
-        (Pos2::new(rect.left() + r, rect.bottom() - r), 90.0),
+    for (c, rad, start) in [
+        (Pos2::new(rect.left() + r[0], rect.top() + r[0]), r[0], 180.0f32),
+        (Pos2::new(rect.right() - r[1], rect.top() + r[1]), r[1], 270.0),
+        (Pos2::new(rect.right() - r[2], rect.bottom() - r[2]), r[2], 0.0),
+        (Pos2::new(rect.left() + r[3], rect.bottom() - r[3]), r[3], 90.0),
     ] {
         for k in 0..=n {
             let a = (start + 90.0 * k as f32 / n as f32).to_radians();
-            pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+            pts.push(Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin()));
         }
     }
     pts
@@ -366,17 +366,17 @@ impl Walk<'_, '_> {
     /// 1 - Transparency. ShowBehindParent false leaves out the part under
     /// the box (its own outline, Offset ignored). Not drawn: Inset, Text
     /// mode, a UIGradient under the shadow.
-    pub(super) fn shadow(&mut self, host: Ref, rect: Rect, corner: f32, me: &Down) {
+    pub(super) fn shadow(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down) {
         self.shadow_pass(host, rect, corner, me, false);
     }
 
     /// Inset `UIShadow` children (`Inset = true`, `Mode = Shape`): drawn on top of
     /// the host's background/image and inside its box, honoring Offset and Spread.
-    pub(super) fn shadow_inset(&mut self, host: Ref, rect: Rect, corner: f32, me: &Down) {
+    pub(super) fn shadow_inset(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down) {
         self.shadow_pass(host, rect, corner, me, true);
     }
 
-    fn shadow_pass(&mut self, host: Ref, rect: Rect, corner: f32, me: &Down, want_inset: bool) {
+    fn shadow_pass(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down, want_inset: bool) {
         let d = self.input.doc;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
@@ -435,7 +435,7 @@ impl Walk<'_, '_> {
                             .translate(offset * t)
                             .intersect(rect);
                         let alpha = a * (1.0 - t) * (1.0 - t);
-                        (rounded_n(r_in, (corner - inset_d).max(0.0), 6), alpha)
+                        (rounded_n(r_in, corner.map(|cv| (cv - inset_d).max(0.0)), 6), alpha)
                     })
                     .collect();
                 let n = polys[0].0.len() as u32;
@@ -473,7 +473,7 @@ impl Walk<'_, '_> {
                     (-spread.x.min(spread.y)).max(-half).max(min_shrink)
                 };
                 let end = half.max(start);
-                let ring = |e: f32| rounded_n(base.expand(e), (corner + spread.x.min(spread.y) + e).max(0.0), 6);
+                let ring = |e: f32| rounded_n(base.expand(e), corner.map(|cv| (cv + spread.x.min(spread.y) + e).max(0.0)), 6);
                 if show_behind {
                     let alpha_s = a * fade(start);
                     mesh.append(fill_mesh(&ring(start), &|p| color_at(p, alpha_s)));

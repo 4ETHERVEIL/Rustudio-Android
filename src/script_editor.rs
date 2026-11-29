@@ -2282,6 +2282,63 @@ impl Editor {
             }
         }
 
+        let script_path = crate::mcp::tree::path(&self.game.doc, r);
+        let script_bps = rustudio_engine::debugger::breakpoints_for(&script_path);
+        let pause_snap = rustudio_engine::debugger::pause_snapshot();
+        let norm_this = rustudio_engine::debugger::normalize_source(&script_path);
+        let paused_line_here = pause_snap
+            .as_ref()
+            .filter(|snap| snap.source == norm_this || snap.source.ends_with(&norm_this) || norm_this.ends_with(&snap.source))
+            .map(|snap| snap.line);
+        let is_playing_now = self.game.is_playing();
+        if pause_snap.is_some() || (is_playing_now && rustudio_engine::debugger::has_any_breakpoints()) {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(ref snap) = pause_snap {
+                    ui.label(
+                        RichText::new(format!("⏸ Paused at {}:{}", snap.source, snap.line))
+                            .strong()
+                            .small()
+                            .color(Color32::from_rgb(255, 210, 80)),
+                    );
+                    if ui.small_button("▶ Continue").clicked() {
+                        rustudio_engine::debugger::resume(rustudio_engine::debugger::StepAction::Continue);
+                    }
+                    if ui.small_button("⤵ Step Over").clicked() {
+                        rustudio_engine::debugger::resume(rustudio_engine::debugger::StepAction::StepOver);
+                    }
+                    if ui.small_button("↓ Step Into").clicked() {
+                        rustudio_engine::debugger::resume(rustudio_engine::debugger::StepAction::StepInto);
+                    }
+                    if ui.small_button("↑ Step Out").clicked() {
+                        rustudio_engine::debugger::resume(rustudio_engine::debugger::StepAction::StepOut);
+                    }
+                    if !snap.locals.is_empty() {
+                        let summary: String = snap
+                            .locals
+                            .iter()
+                            .take(6)
+                            .map(|v| format!("{}={}", v.name, v.value))
+                            .collect::<Vec<_>>()
+                            .join("  ");
+                        ui.label(RichText::new(summary).monospace().small().color(theme::TEXT_DIM));
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format!("● Debugger armed ({} bp)", script_bps.len()))
+                            .small()
+                            .color(Color32::from_rgb(230, 95, 95)),
+                    );
+                    if ui.small_button("⏸ Pause").clicked() {
+                        rustudio_engine::debugger::request_pause_next();
+                    }
+                }
+            });
+            ui.separator();
+            if pause_snap.is_some() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
+
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .id_salt(("script_scroll", r))
@@ -2309,13 +2366,47 @@ impl Editor {
                         );
                     }
                     let galley = ui.fonts_mut(|f| f.layout_job(gutter));
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(galley.size().x + 10.0, galley.size().y.max(row_h)),
-                        egui::Sense::hover(),
+                    let bp_pad = 14.0;
+                    let (rect, gutter_resp) = ui.allocate_exact_size(
+                        egui::vec2(galley.size().x + 10.0 + bp_pad, galley.size().y.max(row_h)),
+                        egui::Sense::click(),
                     );
                     ui.painter().rect_filled(rect, 0.0, theme::PANEL_DARK);
+                    let line_h = (galley.size().y / lines as f32).max(row_h);
+                    if gutter_resp.clicked() {
+                        if let Some(pos) = gutter_resp.interact_pointer_pos() {
+                            let clicked_line = (((pos.y - rect.min.y - 2.0) / line_h).floor() as isize + 1)
+                                .clamp(1, lines as isize) as usize;
+                            rustudio_engine::debugger::toggle_breakpoint(&script_path, clicked_line);
+                        }
+                    }
+                    for &bp_line in &script_bps {
+                        if bp_line >= 1 && bp_line <= lines {
+                            let cy = rect.min.y + 2.0 + (bp_line as f32 - 0.5) * line_h;
+                            ui.painter().circle_filled(
+                                egui::pos2(rect.min.x + 8.0, cy),
+                                4.5,
+                                Color32::from_rgb(228, 66, 66),
+                            );
+                        }
+                    }
+                    if let Some(pl) = paused_line_here {
+                        if pl >= 1 && pl <= lines {
+                            let cy = rect.min.y + 2.0 + (pl as f32 - 0.5) * line_h;
+                            let tri = vec![
+                                egui::pos2(rect.min.x + 4.0, cy - 4.5),
+                                egui::pos2(rect.min.x + 13.0, cy),
+                                egui::pos2(rect.min.x + 4.0, cy + 4.5),
+                            ];
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                tri,
+                                Color32::from_rgb(255, 212, 64),
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                    }
                     ui.painter()
-                        .galley(rect.min + egui::vec2(4.0, 2.0), galley, theme::TEXT_DIM);
+                        .galley(rect.min + egui::vec2(4.0 + bp_pad, 2.0), galley, theme::TEXT_DIM);
 
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
@@ -2594,6 +2685,23 @@ impl Editor {
             }
         }
 
+        if focused && ui.ctx().input(|i| i.key_pressed(egui::Key::F12)) {
+            if let Some(cur) = state
+                .as_ref()
+                .and_then(|st| st.cursor.char_range())
+                .map(|cr| cr.primary.index)
+            {
+                match crate::luau_intellisense::go_to_definition(&buf.text, cur, Some(&self.game.doc), Some(r)) {
+                    Some(crate::luau_intellisense::GoToTarget::Line(target_line)) => {
+                        self.scripts.goto.insert(r, target_line);
+                    }
+                    Some(crate::luau_intellisense::GoToTarget::Script(target_ref)) => {
+                        self.open_script.push(target_ref);
+                    }
+                    None => {}
+                }
+            }
+        }
         if let (Some(line), Some(mut st)) = (goto, state.clone()) {
             // (the profiler's jump: the cursor at the line's start, focused)
             let at = crate::plugin_host::script_docs::index_of(&buf.text, line as i64, 1);

@@ -2028,37 +2028,17 @@ impl Editor {
                     _ => String::new(),
                 });
 
-            if let Some((line, msg)) = rustudio_engine::runtime::check_syntax(&src, &path) {
+            for d in crate::luau_intellisense::analyze_script(&src, &path, include_warnings) {
                 diags.push(AnalysisDiag {
                     script: r,
                     path: path.clone(),
-                    line: line.max(1),
-                    severity: DiagSeverity::Error,
-                    message: msg,
+                    line: d.line,
+                    severity: match d.severity {
+                        crate::luau_intellisense::ScriptDiagSeverity::Error => DiagSeverity::Error,
+                        crate::luau_intellisense::ScriptDiagSeverity::Warning => DiagSeverity::Warning,
+                    },
+                    message: format!("[{}] {}", d.code, d.message),
                 });
-            } else if include_warnings {
-                for (idx, line) in src.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("--") {
-                        continue;
-                    }
-                    for (legacy, modern) in [("wait(", "task.wait("), ("spawn(", "task.spawn("), ("delay(", "task.delay(")] {
-                        if let Some(pos) = trimmed.find(legacy) {
-                            let prev = pos.checked_sub(1).and_then(|p| trimmed.as_bytes().get(p)).copied();
-                            let boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.' && b != b':');
-                            if boundary {
-                                diags.push(AnalysisDiag {
-                                    script: r,
-                                    path: path.clone(),
-                                    line: idx + 1,
-                                    severity: DiagSeverity::Warning,
-                                    message: format!("Deprecated global `{legacy})` — consider `{modern})`"),
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         }
 

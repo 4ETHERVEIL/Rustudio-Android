@@ -5735,31 +5735,69 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         | "ClearCharacterAppearance"
         | "BindToClose" => none(),
         "SetCore" => {
-            if let Value::String(k) = arg(args, 1) {
-                if let Ok(ks) = k.to_str() {
-                    let ks = ks.to_string();
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
-                        world(lua)?.topbar_off = !on;
-                    }
-                    if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
-                        if f.call::<bool>((ks.clone(), arg(args, 2)))? {
-                            return none();
-                        }
-                    }
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
-                            let _ = f.call::<()>((ks, Value::Boolean(on)));
-                        }
-                    } else if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
-                            let _ = f.call::<()>((ks, arg(args, 2)));
-                        }
-                    }
+            if !world(lua)?.is_client() {
+                return Err(rt_err("StarterGui:SetCore must be called from a local script."));
+            }
+            let Value::String(k) = arg(args, 1) else {
+                return Err(rt_err("StarterGui:SetCore: parameterName string expected"));
+            };
+            let ks = k.to_str()?.to_string();
+            let val = arg(args, 2);
+            if ks == "TopbarEnabled" {
+                let on = matches!(val, Value::Boolean(true));
+                let mut w = world(lua)?;
+                if w.topbar_off != !on {
+                    w.topbar_off = !on;
+                    w.abs_all = true;
+                }
+                drop(w);
+            }
+            if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
+                if f.call::<bool>((ks.clone(), val.clone()))? {
+                    return none();
                 }
             }
-            none()
+            if ks == "TopbarEnabled" {
+                let on = matches!(val, Value::Boolean(true));
+                if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                    let _ = f.call::<()>((ks, Value::Boolean(on)));
+                }
+                return none();
+            }
+            if ks.starts_with("Chat") {
+                if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                    let _ = f.call::<()>((ks, val));
+                }
+                return none();
+            }
+            // Built-in StarterGui SetCore keys stored in a per-Lua registry table
+            const BUILTIN_SET_CORE: &[&str] = &[
+                "ResetButtonCallback",
+                "DevConsoleVisible",
+                "SendNotification",
+                "PointsNotificationsActive",
+                "BadgesNotificationsActive",
+                "AvatarContextMenuEnabled",
+                "AvatarContextMenuTarget",
+                "PromptSendFriendRequest",
+                "PromptUnfriend",
+                "PromptBlockPlayer",
+                "PromptUnblockPlayer",
+                "CoreGuiChatConnections",
+            ];
+            if BUILTIN_SET_CORE.contains(&ks.as_str()) {
+                let store: Table = match lua.named_registry_value::<Table>("__rs_set_core_store") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let t = lua.create_table()?;
+                        lua.set_named_registry_value("__rs_set_core_store", t.clone())?;
+                        t
+                    }
+                };
+                store.set(ks, val)?;
+                return none();
+            }
+            Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")))
         }
         "GetModelCFrame" => {
             let xf = model_pivot(&*world(lua)?, this);
@@ -6314,11 +6352,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             let on = matches!(arg(args, 2), Value::Boolean(true));
             let chat_was_off = w.core_gui_off.contains("Chat");
-            let set = |w: &mut World, t: String| {
-                if on {
-                    w.core_gui_off.remove(&t);
+            let mut changed_any = false;
+            let mut set = |w: &mut World, t: String| {
+                let did = if on {
+                    w.core_gui_off.remove(&t)
                 } else {
-                    w.core_gui_off.insert(t);
+                    w.core_gui_off.insert(t)
+                };
+                if did {
+                    changed_any = true;
                 }
             };
             let ty_enum = enum_value(lua, ty.clone())?;
@@ -6345,7 +6387,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if w.topbar_inset.is_none() && chat_was_off != w.core_gui_off.contains("Chat") {
                 w.abs_all = true;
             }
-            w.fire(this, "CoreGuiChangedSignal", vec![ty_enum, Value::Boolean(on)]);
+            if changed_any {
+                w.fire(this, "CoreGuiChangedSignal", vec![ty_enum, Value::Boolean(on)]);
+            }
             none()
         }
         "GetAccessories" => {
@@ -6663,28 +6707,43 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(tbl))
         }
         "GetCore" => {
-            if let Value::String(k) = arg(args, 1) {
-                if let Ok(ks) = k.to_str() {
-                    let ks = ks.to_string();
-                    if let Ok(f) = lua.globals().get::<Function>("__rs_core_get_core") {
-                        let (found, v): (bool, Value) = f.call(ks.clone())?;
-                        if found {
-                            return one(v);
-                        }
-                    }
-                    if ks == "TopbarEnabled" {
-                        return one(Value::Boolean(!world(lua)?.topbar_off));
-                    }
-                    if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
-                            if let Ok(v) = f.call::<Value>(ks) {
-                                return one(v);
-                            }
-                        }
+            if !world(lua)?.is_client() {
+                return Err(rt_err("StarterGui:GetCore must be called from a local script."));
+            }
+            let Value::String(k) = arg(args, 1) else {
+                return Err(rt_err("StarterGui:GetCore: parameterName string expected"));
+            };
+            let ks = k.to_str()?.to_string();
+            if let Ok(f) = lua.globals().get::<Function>("__rs_core_get_core") {
+                let (found, v): (bool, Value) = f.call(ks.clone())?;
+                if found {
+                    return one(v);
+                }
+            }
+            if ks == "TopbarEnabled" {
+                return one(Value::Boolean(!world(lua)?.topbar_off));
+            }
+            if ks.starts_with("Chat") {
+                if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
+                    if let Ok(v) = f.call::<Value>(ks.clone()) {
+                        return one(v);
                     }
                 }
             }
-            one(Value::Nil)
+            if let Ok(store) = lua.named_registry_value::<Table>("__rs_set_core_store") {
+                if let Ok(v) = store.get::<Value>(ks.as_str()) {
+                    if !matches!(v, Value::Nil) {
+                        return one(v);
+                    }
+                }
+            }
+            match ks.as_str() {
+                "ResetButtonCallback" => return one(Value::Boolean(true)),
+                "DevConsoleVisible" => return one(Value::Boolean(false)),
+                "PointsNotificationsActive" | "BadgesNotificationsActive" => return one(Value::Boolean(true)),
+                _ => {}
+            }
+            Err(rt_err(format!("GetCore: {ks} has not been registered by the CoreScripts")))
         }
         "RemoveDefaultLoadingScreen" => none(),
         "RegisterKeyframeSequence" | "RegisterActiveKeyframeSequence" => {

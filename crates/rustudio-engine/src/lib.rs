@@ -35,6 +35,7 @@ pub mod rig;
 pub mod runtime;
 pub mod play_teleport;
 pub mod tool_grip;
+pub mod debugger;
 pub mod script_profiler;
 pub mod globals_parity;
 pub mod sharedtable;

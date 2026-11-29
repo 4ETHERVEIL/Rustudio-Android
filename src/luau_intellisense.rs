@@ -1335,6 +1335,314 @@ pub fn build_completions(
     Some((ctx, candidates))
 }
 
+// =========================================================================
+// Static Diagnostics (analyze_script) & Go-to-Definition (Pod 7)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptDiagSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptDiagnostic {
+    pub line: usize,
+    pub code: &'static str,
+    pub severity: ScriptDiagSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum GoToTarget {
+    Line(usize),
+    Script(Ref),
+}
+
+/// Returns the Luau identifier under `char_idx` (0-based character offset) along with its `(start, end)` char range.
+pub fn ident_at_char(src: &str, char_idx: usize) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = src.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = char_idx.min(chars.len().saturating_sub(1));
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let pivot = if is_id(chars[idx]) {
+        idx
+    } else if idx > 0 && is_id(chars[idx - 1]) {
+        idx - 1
+    } else {
+        return None;
+    };
+    let mut start = pivot;
+    while start > 0 && is_id(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pivot + 1;
+    while end < chars.len() && is_id(chars[end]) {
+        end += 1;
+    }
+    let word: String = chars[start..end].iter().collect();
+    if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((word, start, end))
+}
+
+/// Resolves Go-to-Definition (`F12`) for the identifier under `char_idx`:
+/// 1. If the identifier is a local assigned from `require(...)` and `doc` + `script_ref` are provided, jumps to that `ModuleScript`.
+/// 2. Otherwise jumps to the 1-based line where the local variable or function is declared.
+pub fn go_to_definition(
+    src: &str,
+    char_idx: usize,
+    doc: Option<&Document>,
+    script_ref: Option<Ref>,
+) -> Option<GoToTarget> {
+    let (ident, _, _) = ident_at_char(src, char_idx)?;
+    // 1. Check `local <ident> = require(<path>)`
+    if let (Some(doc), Some(sr)) = (doc, script_ref) {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("local ") {
+                let rest = rest.trim_start();
+                if let Some(after_name) = rest.strip_prefix(&ident) {
+                    let after_name = after_name.trim_start();
+                    if let Some(rhs) = after_name.strip_prefix('=') {
+                        let rhs = rhs.trim();
+                        if let Some(inner) = rhs.strip_prefix("require(").and_then(|s| s.strip_suffix(')')) {
+                            if let Some(target_ref) = resolve_require_path(doc, sr, inner.trim()) {
+                                return Some(GoToTarget::Script(target_ref));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Search local variable / function declarations in current script
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        let matches_decl = |prefix: &str| -> bool {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let name: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                name == ident
+            } else {
+                false
+            }
+        };
+        if matches_decl("local function ")
+            || matches_decl("function ")
+            || matches_decl("local ")
+        {
+            return Some(GoToTarget::Line(idx + 1));
+        }
+        // Also match `function Module:ident(` or `function Module.ident(`
+        if let Some(rest) = trimmed.strip_prefix("function ") {
+            let header = rest.split('(').next().unwrap_or("").trim();
+            if header.ends_with(&format!(".{ident}")) || header.ends_with(&format!(":{ident}")) {
+                return Some(GoToTarget::Line(idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_require_path(doc: &Document, script_ref: Ref, expr: &str) -> Option<Ref> {
+    let clean = expr.replace(" ", "");
+    let mut parts = clean.split('.');
+    let first = parts.next()?;
+    let mut cur = match first {
+        "script" => script_ref,
+        "game" => doc.dom.root_ref(),
+        _ => return None,
+    };
+    for seg in parts {
+        if seg == "Parent" {
+            cur = doc.dom.get_by_ref(cur)?.parent();
+        } else if let Some(inner) = seg
+            .strip_prefix("WaitForChild("")
+            .and_then(|s| s.strip_suffix("")"))
+            .or_else(|| seg.strip_prefix("FindFirstChild("").and_then(|s| s.strip_suffix("")")))
+            .or_else(|| seg.strip_prefix("GetService("").and_then(|s| s.strip_suffix("")")))
+        {
+            cur = doc.find_child(cur, inner)?;
+        } else {
+            // Handle `Parent:WaitForChild("Foo")` chained with colon
+            if let Some((head, tail)) = seg.split_once(':') {
+                if head == "Parent" {
+                    cur = doc.dom.get_by_ref(cur)?.parent();
+                } else if !head.is_empty() {
+                    cur = doc.find_child(cur, head)?;
+                }
+                if let Some(arg) = tail
+                    .split_once('(')
+                    .and_then(|(_, a)| a.strip_suffix(')'))
+                    .map(|a| a.trim_matches(['"', ''']))
+                {
+                    cur = doc.find_child(cur, arg)?;
+                }
+            } else {
+                cur = doc.find_child(cur, seg)?;
+            }
+        }
+    }
+    if doc.class_of(cur).as_deref() == Some("ModuleScript") {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+/// Static Luau analyzer for Script Analysis panel and inline Script Editor diagnostics:
+/// - `E001`: Luau syntax error (exact compiler check)
+/// - `W001`: Deprecated globals (`wait`, `spawn`, `delay`, `ypcall`, `LoadLibrary`)
+/// - `W002`: Deprecated API members (`:remove()`, `:children()`, `:findFirstChild()`, `.className`)
+/// - `W003`: Shadowed local variable in the same script
+/// - `W004`: Unused local variable (non-`_` prefixed)
+pub fn analyze_script(src: &str, path: &str, include_warnings: bool) -> Vec<ScriptDiagnostic> {
+    let mut out = Vec::new();
+    if let Some((line, msg)) = rustudio_engine::runtime::check_syntax(src, path) {
+        out.push(ScriptDiagnostic {
+            line: line.max(1),
+            code: "E001",
+            severity: ScriptDiagSeverity::Error,
+            message: msg,
+        });
+        return out;
+    }
+    if !include_warnings {
+        return out;
+    }
+
+    let mut declared_locals: Vec<(String, usize)> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        // Strip single-line comment outside strings (lightweight)
+        let code = raw_line.split("--").next().unwrap_or("");
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // W001: Deprecated Roblox globals
+        for (legacy, modern) in [
+            ("wait(", "task.wait("),
+            ("spawn(", "task.spawn("),
+            ("delay(", "task.delay("),
+            ("ypcall(", "pcall("),
+        ] {
+            if let Some(pos) = trimmed.find(legacy) {
+                let prev = pos.checked_sub(1).and_then(|p| trimmed.as_bytes().get(p)).copied();
+                let boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.' && b != b':');
+                if boundary {
+                    out.push(ScriptDiagnostic {
+                        line: line_no,
+                        code: "W001",
+                        severity: ScriptDiagSeverity::Warning,
+                        message: format!("Deprecated global `{legacy})` — use `{modern})`"),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // W002: Deprecated Instance methods/properties
+        for (legacy, modern) in [
+            (":remove(", ":Destroy("),
+            (":Remove(", ":Destroy("),
+            (":children(", ":GetChildren("),
+            (":findFirstChild(", ":FindFirstChild("),
+            (".className", ".ClassName"),
+            (":connect(", ":Connect("),
+        ] {
+            if trimmed.contains(legacy) {
+                out.push(ScriptDiagnostic {
+                    line: line_no,
+                    code: "W002",
+                    severity: ScriptDiagSeverity::Warning,
+                    message: format!("Deprecated member `{legacy}` — use `{modern}`"),
+                });
+                break;
+            }
+        }
+
+        // Track simple `local <name> = ...` declarations for W003 (shadowed) & W004 (unused)
+        if let Some(rest) = trimmed.strip_prefix("local ") {
+            let rest = rest.trim_start();
+            if !rest.starts_with("function ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() && !name.starts_with('_') {
+                    if seen_names.contains(&name) {
+                        out.push(ScriptDiagnostic {
+                            line: line_no,
+                            code: "W003",
+                            severity: ScriptDiagSeverity::Warning,
+                            message: format!("Local `{name}` shadows an earlier local declaration"),
+                        });
+                    } else {
+                        seen_names.insert(name.clone());
+                        declared_locals.push((name, line_no));
+                    }
+                }
+            }
+        }
+    }
+
+    // W004: Unused local variables (appears only once as a whole-word token in the script)
+    for (name, decl_line) in declared_locals {
+        if count_ident_occurrences(src, &name) <= 1 {
+            out.push(ScriptDiagnostic {
+                line: decl_line,
+                code: "W004",
+                severity: ScriptDiagSeverity::Warning,
+                message: format!("Unused local variable `{name}`"),
+            });
+        }
+    }
+
+    out.sort_by_key(|d| (d.severity != ScriptDiagSeverity::Error, d.line));
+    out
+}
+
+fn count_ident_occurrences(src: &str, ident: &str) -> usize {
+    let bytes = src.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return 0;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !is_id(bytes[i - 1]);
+            let after_ok = i + needle.len() == bytes.len() || !is_id(bytes[i + needle.len()]);
+            if before_ok && after_ok {
+                count += 1;
+                if count >= 2 {
+                    return count;
+                }
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

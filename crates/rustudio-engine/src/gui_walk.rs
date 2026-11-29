@@ -2202,9 +2202,24 @@ impl Walk<'_, '_> {
         // UIBlur: what's behind, blurred, under the object's own background.
         self.blur(r, rect, &me);
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
-        let mut corner = child_of_class(d, r, "UICorner").map(|c| {
-            let u = udim(d, c, "CornerRadius");
-            u[0] * rect.width().min(rect.height()) + u[1] * me.scale
+        let mut corner: Option<[f32; 4]> = child_of_class(d, r, "UICorner").map(|c| {
+            let short = rect.width().min(rect.height());
+            let base_u = udim(d, c, "CornerRadius");
+            let base = base_u[0] * short + base_u[1] * me.scale;
+            let read_c = |prop: &str| -> f32 {
+                if d.prop(c, prop).is_some() {
+                    let u = udim(d, c, prop);
+                    u[0] * short + u[1] * me.scale
+                } else {
+                    base
+                }
+            };
+            [
+                read_c("TopLeftRadius"),
+                read_c("TopRightRadius"),
+                read_c("BottomRightRadius"),
+                read_c("BottomLeftRadius"),
+            ]
         });
         // Frame.Style RobloxSquare (2) / RobloxRound (3): Studio's
         // blackBkg_square/_round.png, black at 179/255 with an 8 px
@@ -2216,10 +2231,10 @@ impl Walk<'_, '_> {
         };
         let styled = matches!(frame_style, 2 | 3);
         if frame_style == 3 {
-            corner = Some(8.0 * me.scale);
+            corner = Some([8.0 * me.scale; 4]);
         }
         // UIShadow: the box's drop shadow, under its background.
-        self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        self.shadow(r, rect, corner.unwrap_or([0.0; 4]), &me);
         let gradient = child_of_class(d, r, "UIGradient").filter(|g| boolp(d, *g, "Enabled", true));
         let is_button = doc::is_a(&class, "GuiButton");
         let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
@@ -2231,7 +2246,7 @@ impl Walk<'_, '_> {
         if is_button && boolp(d, r, "AutoButtonColor", true) {
             let k = if self.gui.is_pressed(r) {
                 mech::GUI_BUTTON_PRESS_DARKEN
-            } else if self.gui.hovered.contains(&r) {
+            } else if self.gui.hovered.contains(&r) || boolp(d, r, "Selected", false) {
                 mech::GUI_BUTTON_HOVER_DARKEN
             } else {
                 0.0
@@ -2281,7 +2296,7 @@ impl Walk<'_, '_> {
         border_strokes.sort_by_key(|&(_, _, _, zi)| zi);
         let border_stroke = border_strokes.first().map(|&(s, th, st, _)| (s, th, st));
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
-        let has_corner = corner.is_some_and(|c| c >= 0.5);
+        let has_corner = corner.is_some_and(|c| c.iter().any(|v| *v >= 0.5));
         if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
             let a = (1.0 - bg_t) * me.alpha;
             let tint = me.tint;
@@ -2295,9 +2310,8 @@ impl Walk<'_, '_> {
             };
             let fill_rect = if seam_overlap > 0.0 { rect.expand(seam_overlap) } else { rect };
             let fill_r = corner.map(|c| {
-                let base = c.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
-                if base >= 0.5 { base + seam_overlap } else { 0.0 }
-            }).unwrap_or(0.0);
+                clamp_radii(rect, c).map(|base| if base >= 0.5 { base + seam_overlap } else { 0.0 })
+            }).unwrap_or([0.0; 4]);
             let fill_feather = if has_corner || !me.aff.is_id() { feather } else { 0.0 };
             let mesh = match gradient {
                 Some(g) => {
@@ -2409,18 +2423,19 @@ impl Walk<'_, '_> {
                 2 => -th * 0.5 + border_off,
                 _ => th * 0.5 + border_off,
             };
-            let stroke_feather = if has_corner || !me.aff.is_id() || th < 1.0 { feather } else { 0.0 };
+            let line_join = enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0);
+            let stroke_feather = if has_corner || !me.aff.is_id() || th < 1.0 || line_join != 2 { feather } else { 0.0 };
             let mesh = match child_of_class(d, s, "UIGradient").filter(|g| boolp(d, *g, "Enabled", true)) {
                 Some(g) => {
                     let gl = GradLut::new(d, g, rect);
-                    stroke_rounded_aa_mesh_at(rect, corner, th, pos_offset, stroke_feather, &|p| gl.tint(p, c))
+                    stroke_rounded_aa_mesh_at(rect, corner, th, pos_offset, line_join, stroke_feather, true, &|p| gl.tint(p, c))
                 }
-                None => stroke_rounded_aa_mesh_at(rect, corner, th, pos_offset, stroke_feather, &|_| c),
+                None => stroke_rounded_aa_mesh_at(rect, corner, th, pos_offset, line_join, stroke_feather, false, &|_| c),
             };
             self.push(Shape::Mesh(mesh.into()), &me);
         }
         // Inset UIShadow children render on top of the host's background/borders and inside its bounds.
-        self.shadow_inset(r, rect, corner.unwrap_or(0.0), &me);
+        self.shadow_inset(r, rect, corner.unwrap_or([0.0; 4]), &me);
         if matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &me, gradient, corner);
         }
@@ -2817,7 +2832,7 @@ impl Walk<'_, '_> {
     }
 
     /// ImageLabel / ImageButton with ImageRect*, ScaleType and UIGradient.
-    fn image(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<f32>) {
+    fn image(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<[f32; 4]>) {
         let d = self.input.doc;
         let cls = d.class_of(r);
         let video = matches!(cls.as_deref(), Some("VideoFrame" | "VideoDisplay"));
@@ -2852,13 +2867,45 @@ impl Walk<'_, '_> {
         if id.is_empty() || it >= 1.0 {
             return;
         }
-        let Some((tex, [tw, th])) =
+        let pixelated = !video && enum_u32(d.prop(r, "ResampleMode")).unwrap_or(0) == 1;
+        let mut using_base = true;
+        let tex_res = self
+            .gui
+            .texture_with_resample(self.ctx, self.input.store, self.input.doc_dir, &id, pixelated);
+        let Some((tex, [tw, th])) = tex_res.or_else(|| {
+            if video || cls.as_deref() != Some("ImageButton") {
+                return None;
+            }
+            let mut base_id = text_prop(d, r, "Image");
+            if base_id.is_empty() {
+                base_id = text_prop(d, r, "ImageContent");
+            }
+            if base_id.is_empty() || base_id == id {
+                return None;
+            }
             self.gui
-                .texture(self.ctx, self.input.store, self.input.doc_dir, &id)
-        else {
+                .texture_with_resample(self.ctx, self.input.store, self.input.doc_dir, &base_id, pixelated)
+        }) else {
             return;
         };
-        let ic = color(d, r, if video { "VideoColor3" } else { "ImageColor3" }, [1.0, 1.0, 1.0]);
+        if cls.as_deref() == Some("ImageButton") {
+            let mut base_id = text_prop(d, r, "Image");
+            if base_id.is_empty() {
+                base_id = text_prop(d, r, "ImageContent");
+            }
+            using_base = id == base_id;
+        }
+        let mut ic = color(d, r, if video { "VideoColor3" } else { "ImageColor3" }, [1.0, 1.0, 1.0]);
+        if using_base && cls.as_deref() == Some("ImageButton") && boolp(d, r, "AutoButtonColor", true) {
+            let k = if self.gui.is_pressed(r) {
+                mech::GUI_BUTTON_PRESS_DARKEN
+            } else if self.gui.hovered.contains(&r) || boolp(d, r, "Selected", false) {
+                mech::GUI_BUTTON_HOVER_DARKEN
+            } else {
+                0.0
+            };
+            ic = [ic[0] * (1.0 - k), ic[1] * (1.0 - k), ic[2] * (1.0 - k)];
+        }
         let (tw, th) = (tw as f32, th as f32);
         let off = vec2(d, r, if video { "VideoRectOffset" } else { "ImageRectOffset" }, [0.0, 0.0]);
         let sz = vec2(d, r, if video { "VideoRectSize" } else { "ImageRectSize" }, [0.0, 0.0]);
@@ -2895,16 +2942,17 @@ impl Walk<'_, '_> {
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
         let scale_type = enum_u32(d.prop(r, "ScaleType")).unwrap_or(0);
         // Minified Stretch / Fit / Crop images sample a smaller copy (gui.rs `mip`).
-        let tex = if matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
+        let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
             let m = (src.width() / (rect.width() * ppp)).min(src.height() / (rect.height() * ppp));
             self.gui.mip(&id, tex, m)
         } else {
             tex
         };
-        // UICorner rounds the image too (Stretch, Fit, Crop).
+        // UICorner rounds the image too (Stretch, Fit, Crop, plus Slice/Tile via polygon clip).
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
-        let quad = |dst: Rect, uv: Rect| match corner.filter(|c| *c >= 0.5) {
+        let active_corner = corner.filter(|c| c.iter().any(|v| *v >= 0.5));
+        let quad = |dst: Rect, uv: Rect| match active_corner {
             Some(c) => rounded_quad_mesh(dst, uv, tex, &col, c, feather),
             None => quad_mesh(dst, uv, tex, &col, steps),
         };
@@ -3029,7 +3077,17 @@ impl Walk<'_, '_> {
             _ => meshes.push(quad(rect, uv_of(src))),
         }
         for m in meshes {
-            self.push(Shape::Mesh(m.into()), me);
+            let m = if matches!(scale_type, 1 | 2) {
+                match active_corner {
+                    Some(c) => clip_mesh_rounded(&m, rect, c),
+                    None => m,
+                }
+            } else {
+                m
+            };
+            if !m.indices.is_empty() {
+                self.push(Shape::Mesh(m.into()), me);
+            }
         }
     }
 
@@ -3767,7 +3825,7 @@ impl Walk<'_, '_> {
     /// image; a ViewportFrame in a SurfaceGui / BillboardGui under
     /// Workspace draws nothing at all (one in PlayerGui / StarterGui with
     /// an Adornee does).
-    fn viewport_frame(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<f32>) {
+    fn viewport_frame(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<[f32; 4]>) {
         let d = self.input.doc;
         if d.workspace().is_some_and(|w| d.is_ancestor(w, r)) {
             return;
@@ -3775,11 +3833,10 @@ impl Walk<'_, '_> {
         let it = num(d, r, "ImageTransparency", 0.0);
         let ic = color(d, r, "ImageColor3", [1.0, 1.0, 1.0]);
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
-        let has_corner = corner.is_some_and(|c| c >= 0.5);
+        let has_corner = corner.is_some_and(|c| c.iter().any(|v| *v >= 0.5));
         let fill_r = corner
-            .map(|c| c.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0))
-            .filter(|c| *c >= 0.5)
-            .unwrap_or(0.0);
+            .map(|c| clamp_radii(rect, c).map(|v| if v >= 0.5 { v } else { 0.0 }))
+            .unwrap_or([0.0; 4]);
         let fill_feather = if has_corner || !me.aff.is_id() { feather } else { 0.0 };
         // (no CurrentCamera: the background alone)
         if !matches!(d.prop(r, "CurrentCamera"), Some(Variant::Ref(c)) if d.exists(c)) {
@@ -3811,11 +3868,14 @@ impl Walk<'_, '_> {
         self.gui.walk_vfs.push(r);
         self.gui.vf_live.insert(r);
         self.gui.vf_size.insert(r, size);
-        let tex = self.gui.vf_tex.get(&r).filter(|t| t.1 == size).map(|t| t.0);
-        self.gui.vf_walked.insert(r, tex);
-        let Some(id) = tex else {
-            // (not drawn at this size yet: walked again next frame)
+        let exact_tex = self.gui.vf_tex.get(&r).filter(|t| t.1 == size).map(|t| t.0);
+        self.gui.vf_walked.insert(r, exact_tex);
+        if exact_tex.is_none() {
+            // Not rendered at the new size yet: keep re-walking, but show the previous
+            // texture during resize so ViewportFrame doesn't blink blank.
             self.gui.no_cache = Some("viewport frame target");
+        }
+        let Some(id) = exact_tex.or_else(|| self.gui.vf_tex.get(&r).map(|t| t.0)) else {
             return;
         };
         let uv_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -3845,6 +3905,35 @@ impl Walk<'_, '_> {
             inside.clip = me.clip.intersect(rect);
         }
         self.push(Shape::Mesh(mesh.into()), &inside);
+        let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
+        if border > 0.0 && corner.is_none() {
+            let bcol = color(d, r, "BorderColor3", [0.0, 0.0, 0.0]);
+            let bc = rgba([bcol[0] * me.tint[0], bcol[1] * me.tint[1], bcol[2] * me.tint[2]], (1.0 - num(d, r, "BackgroundTransparency", 0.0)) * me.alpha);
+            let border_mode = enum_u32(d.prop(r, "BorderMode")).unwrap_or(0);
+            let (o, inner) = match border_mode {
+                1 => (rect.expand(border * 0.5), rect.shrink(border * 0.5)),
+                2 => (rect, rect.shrink(border)),
+                _ => (rect.expand(border), rect),
+            };
+            let push_strip = |walk: &mut Self, sr: Rect| {
+                walk.push(
+                    Shape::Mesh(fill_mesh(&[sr.left_top(), sr.right_top(), sr.right_bottom(), sr.left_bottom()], &|_| bc).into()),
+                    me,
+                );
+            };
+            if inner.min.x >= inner.max.x || inner.min.y >= inner.max.y {
+                push_strip(self, o);
+            } else {
+                for sr in [
+                    Rect::from_min_max(o.min, Pos2::new(o.max.x, inner.min.y)),
+                    Rect::from_min_max(Pos2::new(o.min.x, inner.max.y), o.max),
+                    Rect::from_min_max(Pos2::new(o.min.x, inner.min.y), Pos2::new(inner.min.x, inner.max.y)),
+                    Rect::from_min_max(Pos2::new(inner.max.x, inner.min.y), Pos2::new(o.max.x, inner.max.y)),
+                ] {
+                    push_strip(self, sr);
+                }
+            }
+        }
     }
 }
 

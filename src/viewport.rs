@@ -37,6 +37,14 @@ enum GuiHandle {
 }
 
 #[derive(Debug, Clone)]
+struct GuiMultiDragItem {
+    r: Ref,
+    orig_pos: rbx_dom_weak::types::UDim2,
+    parent_rect: Rect,
+    ui_scale: f32,
+}
+
+#[derive(Debug, Clone)]
 struct GuiDragState {
     r: Ref,
     handle: GuiHandle,
@@ -51,6 +59,7 @@ struct GuiDragState {
     moved: bool,
     snap_x: Option<f32>,
     snap_y: Option<f32>,
+    extras: Vec<GuiMultiDragItem>,
 }
 
 thread_local! {
@@ -3073,6 +3082,43 @@ impl Editor {
                     };
                     let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, viewport);
                     let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
+                    let mut extras = Vec::new();
+                    if handle == GuiHandle::Move {
+                        for &sel_r in &self.game.doc.selection {
+                            if sel_r == r || !self.game.doc.is_a(sel_r, "GuiObject") {
+                                continue;
+                            }
+                            if self.gui_layout_locks(sel_r).0 {
+                                continue;
+                            }
+                            // Skip descendants of another selected GuiObject so we don't double-move.
+                            let mut anc = self.game.doc.dom.get_by_ref(sel_r).map(|i| i.parent()).unwrap_or(Ref::none());
+                            let mut covered = false;
+                            while anc.is_some() {
+                                if self.game.doc.selection.contains(&anc) && self.game.doc.is_a(anc, "GuiObject") {
+                                    covered = true;
+                                    break;
+                                }
+                                anc = self.game.doc.dom.get_by_ref(anc).map(|i| i.parent()).unwrap_or(Ref::none());
+                            }
+                            if covered {
+                                continue;
+                            }
+                            let ep = match self.game.doc.prop(sel_r, "Position") {
+                                Some(Variant::UDim2(u)) => u,
+                                _ => rbx_dom_weak::types::UDim2::new(
+                                    rbx_dom_weak::types::UDim::new(0.0, 0),
+                                    rbx_dom_weak::types::UDim::new(0.0, 0),
+                                ),
+                            };
+                            extras.push(GuiMultiDragItem {
+                                r: sel_r,
+                                orig_pos: ep,
+                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, viewport),
+                                ui_scale: self.game.gui.ancestor_ui_scale(&self.game.doc, sel_r),
+                            });
+                        }
+                    }
                     GUI_DRAG.with(|g| {
                         *g.borrow_mut() = Some(GuiDragState {
                             r,
@@ -3088,6 +3134,7 @@ impl Editor {
                             moved: false,
                             snap_x: None,
                             snap_y: None,
+                            extras,
                         });
                     });
                     return true;
@@ -3173,27 +3220,46 @@ impl Editor {
                                 if snap_on {
                                     let moved_r = st.orig_rect.translate(d);
                                     let pr = st.parent_rect;
-                                    // Snap left, center, or right to parent left, center, right.
-                                    for (edge, target) in [
-                                        (moved_r.center().x, pr.center().x),
-                                        (moved_r.left(), pr.left()),
-                                        (moved_r.right(), pr.right()),
-                                    ] {
-                                        if (edge - target).abs() <= SNAP_PX {
-                                            d.x += target - edge;
-                                            snap_x = Some(target);
-                                            break;
+                                    let mut xs = vec![pr.center().x, pr.left(), pr.right()];
+                                    let mut ys = vec![pr.center().y, pr.top(), pr.bottom()];
+                                    // Also collect visible sibling GuiObject edges & centers for smart guides.
+                                    if let Some(parent_ref) = self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) {
+                                        if let Some(pinst) = self.game.doc.dom.get_by_ref(parent_ref) {
+                                            for &sib in pinst.children() {
+                                                if sib == r || self.game.doc.selection.contains(&sib) {
+                                                    continue;
+                                                }
+                                                if let Some(sr) = self.game.gui.rect_of(sib) {
+                                                    xs.push(sr.left());
+                                                    xs.push(sr.center().x);
+                                                    xs.push(sr.right());
+                                                    ys.push(sr.top());
+                                                    ys.push(sr.center().y);
+                                                    ys.push(sr.bottom());
+                                                }
+                                            }
                                         }
                                     }
-                                    for (edge, target) in [
-                                        (moved_r.center().y, pr.center().y),
-                                        (moved_r.top(), pr.top()),
-                                        (moved_r.bottom(), pr.bottom()),
-                                    ] {
-                                        if (edge - target).abs() <= SNAP_PX {
-                                            d.y += target - edge;
-                                            snap_y = Some(target);
-                                            break;
+                                    let mut best_dx = SNAP_PX + 1.0;
+                                    for edge in [moved_r.center().x, moved_r.left(), moved_r.right()] {
+                                        for &target in &xs {
+                                            let diff = (target - edge).abs();
+                                            if diff < best_dx {
+                                                best_dx = diff;
+                                                snap_x = Some(target);
+                                                d.x = (moved_r.min.x - st.orig_rect.min.x) + (target - edge);
+                                            }
+                                        }
+                                    }
+                                    let mut best_dy = SNAP_PX + 1.0;
+                                    for edge in [moved_r.center().y, moved_r.top(), moved_r.bottom()] {
+                                        for &target in &ys {
+                                            let diff = (target - edge).abs();
+                                            if diff < best_dy {
+                                                best_dy = diff;
+                                                snap_y = Some(target);
+                                                d.y = (moved_r.min.y - st.orig_rect.min.y) + (target - edge);
+                                            }
                                         }
                                     }
                                 }
@@ -3202,8 +3268,23 @@ impl Editor {
                                     apply_udim_delta(st.orig_pos.y, d.y, parent_size.y, st.ui_scale),
                                 );
                                 self.game.doc.set_prop_live(r, ustr("Position"), Variant::UDim2(new_pos));
+                                for extra in &st.extras {
+                                    let ep = rbx_dom_weak::types::UDim2::new(
+                                        apply_udim_delta(extra.orig_pos.x, d.x, extra.parent_rect.width(), extra.ui_scale),
+                                        apply_udim_delta(extra.orig_pos.y, d.y, extra.parent_rect.height(), extra.ui_scale),
+                                    );
+                                    self.game.doc.set_prop_live(extra.r, ustr("Position"), Variant::UDim2(ep));
+                                }
                             }
                             h => {
+                                // Project drag delta into the object's local rotated frame when rotated.
+                                let d = if st.orig_rot.abs() > 0.5 {
+                                    let rad = (-st.orig_rot).to_radians();
+                                    let (s_r, c_r) = rad.sin_cos();
+                                    Vec2::new(d.x * c_r - d.y * s_r, d.x * s_r + d.y * c_r)
+                                } else {
+                                    d
+                                };
                                 let mut min_x = st.orig_rect.min.x;
                                 let mut max_x = st.orig_rect.max.x;
                                 let mut min_y = st.orig_rect.min.y;
@@ -3317,6 +3398,14 @@ impl Editor {
             let old = Variant::Vector2(rbx_dom_weak::types::Vector2::new(st.anchor.x, st.anchor.y));
             if new_ap != old {
                 changes.push((st.r, ap_k, Some(old), new_ap));
+            }
+        }
+        for extra in &st.extras {
+            if let Some(new_pos) = self.game.doc.dom.get_by_ref(extra.r).and_then(|i| i.properties.get(&pos_k)).cloned() {
+                let old = Variant::UDim2(extra.orig_pos);
+                if new_pos != old {
+                    changes.push((extra.r, pos_k, Some(old), new_pos));
+                }
             }
         }
         if !changes.is_empty() {

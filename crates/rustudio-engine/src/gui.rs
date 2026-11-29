@@ -126,6 +126,8 @@ pub struct GuiShare {
     pub mouse_edges: Vec<(u8, bool, bool)>,
     /// Mouse buttons held over the view (1, 2, 3).
     pub buttons: [bool; 3],
+    /// True while any touch finger is active on the GUI.
+    pub touch_down: bool,
     /// Mouse drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
@@ -351,6 +353,8 @@ struct TouchFinger {
     scrolled: bool,
     /// Active scrollbar thumb drag for this finger (Android touch).
     scrollbar_drag: Option<ScrollBarDrag>,
+    /// The Draggable / UIDragDetector GuiObject being dragged by this finger.
+    dragging: Option<Ref>,
     /// Its speed over the last moves (GUI pixels a second), and when the
     /// last move was.
     speed: (f32, f32),
@@ -415,17 +419,19 @@ enum Img {
 
 /// An image's pixels and its mip levels (`half_image` each), or None when
 /// it doesn't decode.
-type DecodedImage = (String, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
+type DecodedImage = (String, bool, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
 
-fn decode_gui_image(bytes: &[u8]) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
+fn decode_gui_image(bytes: &[u8], build_mips: bool) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
     let img = rustudio_core::texture::decode(bytes).ok()?;
     let size = [img.width as usize, img.height as usize];
     let base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
     let mut levels = Vec::new();
-    let mut cur = base.clone();
-    while levels.len() < 8 && (cur.size[0] >= 8 || cur.size[1] >= 8) {
-        cur = half_image(&cur);
-        levels.push(cur.clone());
+    if build_mips {
+        let mut cur = base.clone();
+        while levels.len() < 8 && (cur.size[0] >= 8 || cur.size[1] >= 8) {
+            cur = half_image(&cur);
+            levels.push(cur.clone());
+        }
     }
     Some((base, levels))
 }
@@ -548,7 +554,7 @@ pub struct Gui {
     layout_roots: Vec<Ref>,
     layout_changed: bool,
     hovered: HashSet<Ref>,
-    pressed: Option<(Ref, u8)>,
+    pressed: [Option<Ref>; 2],
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
@@ -1010,12 +1016,29 @@ fn corner_segments(r: f32) -> usize {
 /// A rounded rectangle's deduplicated clockwise boundary with exact outward normals.
 /// For sharp corners (`r < 0.5`), normals are miter offsets `(±1, ±1)` so `±half * normal`
 /// shifts each axis-aligned edge orthogonally by `±half`.
-fn rounded_path(rect: Rect, radius: f32) -> Vec<(Pos2, egui::Vec2)> {
-    let r = radius
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5)
-        .max(0.0);
-    if r < 0.5 {
+/// CSS / Roblox proportional clamping of 4 independent corner radii `[tl, tr, br, bl]`.
+pub(super) fn clamp_radii(rect: Rect, radii: [f32; 4]) -> [f32; 4] {
+    let w = rect.width().max(0.0);
+    let h = rect.height().max(0.0);
+    let mut r = radii.map(|v| v.max(0.0));
+    let mut k = 1.0f32;
+    let top = r[0] + r[1];
+    if top > w && top > 0.0 { k = k.min(w / top); }
+    let bot = r[2] + r[3];
+    if bot > w && bot > 0.0 { k = k.min(w / bot); }
+    let left = r[0] + r[3];
+    if left > h && left > 0.0 { k = k.min(h / left); }
+    let right = r[1] + r[2];
+    if right > h && right > 0.0 { k = k.min(h / right); }
+    for v in &mut r {
+        *v *= k;
+    }
+    r
+}
+
+fn rounded_path_4(rect: Rect, radii: [f32; 4]) -> Vec<(Pos2, egui::Vec2)> {
+    let r = clamp_radii(rect, radii);
+    if r.iter().all(|v| *v < 0.5) {
         return vec![
             (rect.left_top(), egui::vec2(-1.0, -1.0)),
             (rect.right_top(), egui::vec2(1.0, -1.0)),
@@ -1023,43 +1046,68 @@ fn rounded_path(rect: Rect, radius: f32) -> Vec<(Pos2, egui::Vec2)> {
             (rect.left_bottom(), egui::vec2(-1.0, 1.0)),
         ];
     }
-    let n = corner_segments(r);
-    let arc = quarter_arc(n);
-    // Avoid duplicated seam points when opposite corners meet (circles and pills).
-    let flat_x = rect.width() > 2.0 * r + 1e-3;
-    let flat_y = rect.height() > 2.0 * r + 1e-3;
-    let mut pts = Vec::with_capacity(4 * (n + 1));
     let (l, t, ri, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
-
-    // Q0: top-left, 180° -> 270° (normal: (-c, -s))
-    let c0 = Pos2::new(l + r, t + r);
-    let end0 = if flat_x { n + 1 } else { n };
-    for &(co, si) in &arc[..end0] {
-        let normal = egui::vec2(-co, -si);
-        pts.push((c0 + normal * r, normal));
+    let mut pts = Vec::with_capacity(64);
+    let push_pt = |pts: &mut Vec<(Pos2, egui::Vec2)>, p: Pos2, n: egui::Vec2| {
+        if let Some((last_p, _)) = pts.last() {
+            if (*last_p - p).length_sq() < 1e-4 {
+                return;
+            }
+        }
+        pts.push((p, n));
+    };
+    // Q0: top-left
+    if r[0] < 0.5 {
+        push_pt(&mut pts, Pos2::new(l, t), egui::vec2(-1.0, -1.0));
+    } else {
+        let n = corner_segments(r[0]);
+        let c0 = Pos2::new(l + r[0], t + r[0]);
+        for &(co, si) in &quarter_arc(n) {
+            let normal = egui::vec2(-co, -si);
+            push_pt(&mut pts, c0 + normal * r[0], normal);
+        }
     }
-    // Q1: top-right, 270° -> 360° (normal: (s, -c))
-    let c1 = Pos2::new(ri - r, t + r);
-    let end1 = if flat_y { n + 1 } else { n };
-    for &(co, si) in &arc[..end1] {
-        let normal = egui::vec2(si, -co);
-        pts.push((c1 + normal * r, normal));
+    // Q1: top-right
+    if r[1] < 0.5 {
+        push_pt(&mut pts, Pos2::new(ri, t), egui::vec2(1.0, -1.0));
+    } else {
+        let n = corner_segments(r[1]);
+        let c1 = Pos2::new(ri - r[1], t + r[1]);
+        for &(co, si) in &quarter_arc(n) {
+            let normal = egui::vec2(si, -co);
+            push_pt(&mut pts, c1 + normal * r[1], normal);
+        }
     }
-    // Q2: bottom-right, 0° -> 90° (normal: (c, s))
-    let c2 = Pos2::new(ri - r, b - r);
-    let end2 = if flat_x { n + 1 } else { n };
-    for &(co, si) in &arc[..end2] {
-        let normal = egui::vec2(co, si);
-        pts.push((c2 + normal * r, normal));
+    // Q2: bottom-right
+    if r[2] < 0.5 {
+        push_pt(&mut pts, Pos2::new(ri, b), egui::vec2(1.0, 1.0));
+    } else {
+        let n = corner_segments(r[2]);
+        let c2 = Pos2::new(ri - r[2], b - r[2]);
+        for &(co, si) in &quarter_arc(n) {
+            let normal = egui::vec2(co, si);
+            push_pt(&mut pts, c2 + normal * r[2], normal);
+        }
     }
-    // Q3: bottom-left, 90° -> 180° (normal: (-s, c))
-    let c3 = Pos2::new(l + r, b - r);
-    let end3 = if flat_y { n + 1 } else { n };
-    for &(co, si) in &arc[..end3] {
-        let normal = egui::vec2(-si, co);
-        pts.push((c3 + normal * r, normal));
+    // Q3: bottom-left
+    if r[3] < 0.5 {
+        push_pt(&mut pts, Pos2::new(l, b), egui::vec2(-1.0, 1.0));
+    } else {
+        let n = corner_segments(r[3]);
+        let c3 = Pos2::new(l + r[3], b - r[3]);
+        for &(co, si) in &quarter_arc(n) {
+            let normal = egui::vec2(-si, co);
+            push_pt(&mut pts, c3 + normal * r[3], normal);
+        }
+    }
+    if pts.len() > 2 && (pts.first().unwrap().0 - pts.last().unwrap().0).length_sq() < 1e-4 {
+        pts.pop();
     }
     pts
+}
+
+fn rounded_path(rect: Rect, radius: f32) -> Vec<(Pos2, egui::Vec2)> {
+    rounded_path_4(rect, [radius; 4])
 }
 
 /// A filled convex polygon as a mesh, coloured per point (no feathering; used for
@@ -1094,7 +1142,7 @@ fn fill_mesh(pts: &[Pos2], col: &dyn Fn(Pos2) -> Color32) -> Mesh {
 /// When `uv` is `Some`, maps vertex UVs inside that sub-rect (clamped to `[0, 1]`).
 fn fill_rounded_aa_mesh(
     rect: Rect,
-    radius: f32,
+    radii: [f32; 4],
     feather: f32,
     uv: Option<Rect>,
     tex: egui::TextureId,
@@ -1105,7 +1153,7 @@ fn fill_rounded_aa_mesh(
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return m;
     }
-    let path = rounded_path(rect, radius);
+    let path = rounded_path_4(rect, radii);
     let n = path.len();
     if n < 3 {
         return m;
@@ -1190,30 +1238,81 @@ fn stroke_rounded_aa_mesh(
     feather: f32,
     col: &dyn Fn(Pos2) -> Color32,
 ) -> Mesh {
-    stroke_rounded_aa_mesh_at(rect, corner, thickness, thickness * 0.5, feather, col)
+    stroke_rounded_aa_mesh_at(rect, corner.map(|c| [c; 4]), thickness, thickness * 0.5, 0, feather, false, col)
 }
 
+/// Anti-aliased closed stroke supporting per-corner radii, `LineJoinMode` (0 = Round, 1 = Bevel, 2 = Miter),
+/// and optional edge subdivision for smooth `UIGradient` evaluation on straight segments.
 fn stroke_rounded_aa_mesh_at(
     rect: Rect,
-    corner: Option<f32>,
+    corner: Option<[f32; 4]>,
     thickness: f32,
     pos_offset: f32,
+    line_join: u32,
     feather: f32,
+    subdivide_edges: bool,
     col: &dyn Fn(Pos2) -> Color32,
 ) -> Mesh {
     let mut m = Mesh::default();
     if thickness <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return m;
     }
-    let clamped_r = corner
-        .map(|c| c.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0))
-        .unwrap_or(0.0);
+    let clamped = corner.map(|c| clamp_radii(rect, c)).unwrap_or([0.0; 4]);
     let mid_rect = rect.expand(pos_offset);
     if mid_rect.width() <= 0.0 || mid_rect.height() <= 0.0 {
         return m;
     }
-    let mid_r = if clamped_r >= 0.5 { (clamped_r + pos_offset).max(0.0) } else { 0.0 };
-    let path = rounded_path(mid_rect, mid_r);
+    let mid_r = clamped.map(|c| {
+        if c >= 0.5 {
+            (c + pos_offset).max(0.0)
+        } else if line_join == 0 && pos_offset > 0.5 {
+            // Round join on sharp corners curves outward by pos_offset.
+            pos_offset
+        } else {
+            0.0
+        }
+    });
+    let mut path = if line_join == 1 && mid_r.iter().all(|v| *v < 0.5) && pos_offset > 0.5 {
+        // Bevel join on sharp outer corners: 8-point chamfered octagon.
+        let bev = pos_offset.min(mid_rect.width() * 0.5).min(mid_rect.height() * 0.5);
+        let (l, t, ri, b) = (mid_rect.left(), mid_rect.top(), mid_rect.right(), mid_rect.bottom());
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        vec![
+            (Pos2::new(l, t + bev), egui::vec2(-1.0, 0.0)),
+            (Pos2::new(l + bev, t), egui::vec2(0.0, -1.0)),
+            (Pos2::new(ri - bev, t), egui::vec2(0.0, -1.0)),
+            (Pos2::new(ri, t + bev), egui::vec2(1.0, 0.0)),
+            (Pos2::new(ri, b - bev), egui::vec2(1.0, 0.0)),
+            (Pos2::new(ri - bev, b), egui::vec2(0.0, 1.0)),
+            (Pos2::new(l + bev, b), egui::vec2(0.0, 1.0)),
+            (Pos2::new(l, b - bev), egui::vec2(-d, d)),
+        ]
+    } else {
+        rounded_path_4(mid_rect, mid_r)
+    };
+    if subdivide_edges && path.len() >= 4 {
+        let mut sub = Vec::with_capacity(path.len() * 4);
+        let len = path.len();
+        for i in 0..len {
+            let (p0, n0) = path[i];
+            let (p1, n1) = path[(i + 1) % len];
+            sub.push((p0, n0));
+            let seg = (p1 - p0).length();
+            if seg > 24.0 {
+                let steps = ((seg / 24.0).ceil() as usize).clamp(2, 12);
+                let edge_n = {
+                    let e = (p1 - p0) / seg;
+                    egui::vec2(e.y, -e.x)
+                };
+                for k in 1..steps {
+                    let t = k as f32 / steps as f32;
+                    let p = Pos2::new(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t);
+                    sub.push((p, edge_n));
+                }
+            }
+        }
+        path = sub;
+    }
     let n = path.len();
     if n < 3 {
         return m;
@@ -1293,10 +1392,78 @@ fn rounded_quad_mesh(
     uv: Rect,
     tex: egui::TextureId,
     col: &dyn Fn(Pos2) -> Color32,
-    radius: f32,
+    radii: [f32; 4],
     feather: f32,
 ) -> Mesh {
-    fill_rounded_aa_mesh(rect, radius, feather, Some(uv), tex, col, true)
+    fill_rounded_aa_mesh(rect, radii, feather, Some(uv), tex, col, true)
+}
+
+/// Clip an arbitrary textured mesh against a convex rounded-rectangle polygon
+/// (used to apply `UICorner` to `ScaleType::Slice` and `ScaleType::Tile` images).
+fn clip_mesh_rounded(mesh: &Mesh, rect: Rect, radii: [f32; 4]) -> Mesh {
+    let poly: Vec<Pos2> = rounded_path_4(rect, radii).into_iter().map(|(p, _)| p).collect();
+    if poly.len() < 3 || mesh.indices.len() < 3 {
+        return mesh.clone();
+    }
+    let mut out = Mesh::with_texture(mesh.texture_id);
+    let lerp_v = |a: Vertex, b: Vertex, t: f32| -> Vertex {
+        let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8 };
+        Vertex {
+            pos: Pos2::new(a.pos.x + (b.pos.x - a.pos.x) * t, a.pos.y + (b.pos.y - a.pos.y) * t),
+            uv: Pos2::new(a.uv.x + (b.uv.x - a.uv.x) * t, a.uv.y + (b.uv.y - a.uv.y) * t),
+            color: Color32::from_rgba_premultiplied(
+                mix(a.color.r(), b.color.r()),
+                mix(a.color.g(), b.color.g()),
+                mix(a.color.b(), b.color.b()),
+                mix(a.color.a(), b.color.a()),
+            ),
+        }
+    };
+    let mut buf_a: Vec<Vertex> = Vec::with_capacity(16);
+    let mut buf_b: Vec<Vertex> = Vec::with_capacity(16);
+    for tri in mesh.indices.chunks_exact(3) {
+        buf_a.clear();
+        buf_a.push(mesh.vertices[tri[0] as usize]);
+        buf_a.push(mesh.vertices[tri[1] as usize]);
+        buf_a.push(mesh.vertices[tri[2] as usize]);
+        for i in 0..poly.len() {
+            if buf_a.is_empty() {
+                break;
+            }
+            let e0 = poly[i];
+            let e1 = poly[(i + 1) % poly.len()];
+            let ex = e1.x - e0.x;
+            let ey = e1.y - e0.y;
+            // Inside half-plane for clockwise polygon in screen coords (+Y down): cross(edge, p - e0) >= 0.
+            let inside = |p: Pos2| ex * (p.y - e0.y) - ey * (p.x - e0.x) >= -1e-4;
+            buf_b.clear();
+            for j in 0..buf_a.len() {
+                let cur = buf_a[j];
+                let prev = buf_a[(j + buf_a.len() - 1) % buf_a.len()];
+                let cur_in = inside(cur.pos);
+                let prev_in = inside(prev.pos);
+                if cur_in != prev_in {
+                    let da = ex * (prev.pos.y - e0.y) - ey * (prev.pos.x - e0.x);
+                    let db = ex * (cur.pos.y - e0.y) - ey * (cur.pos.x - e0.x);
+                    let denom = da - db;
+                    let t = if denom.abs() > 1e-6 { (da / denom).clamp(0.0, 1.0) } else { 0.5 };
+                    buf_b.push(lerp_v(prev, cur, t));
+                }
+                if cur_in {
+                    buf_b.push(cur);
+                }
+            }
+            std::mem::swap(&mut buf_a, &mut buf_b);
+        }
+        if buf_a.len() >= 3 {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&buf_a);
+            for k in 1..(buf_a.len() as u32 - 1) {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        }
+    }
+    out
 }
 
 fn quad_mesh(
@@ -1595,7 +1762,7 @@ fn legacy_font(name: &str) -> (String, u32, bool) {
         "Arcade" => f("PressStart2P", 400, false),
         "Fantasy" => f("Balthazar", 400, false),
         "Antique" => f("RomanAntique", 400, false),
-        "Gotham" => f("Montserrat", 400, false),
+        "Gotham" | "GothamSSm" => f("Montserrat", 400, false),
         "GothamMedium" | "GothamSemibold" => f("Montserrat", 500, false),
         "GothamBold" => f("Montserrat", 700, false),
         "GothamBlack" => f("Montserrat", 900, false),
@@ -1864,7 +2031,7 @@ impl Gui {
         self.cache_owned.clear();
         self.focus = None;
         self.hovered.clear();
-        self.pressed = None;
+        self.pressed = [None; 2];
         self.images.retain(|_, v| !matches!(v, Img::Failed));
     }
 
@@ -2125,7 +2292,11 @@ impl Gui {
     /// Whether an image went through `texture` (GUI images and, since
     /// round 26, effect textures): loaded, failed, or never asked for (None).
     pub fn image_state(&self, id: &str) -> Option<Result<(), String>> {
-        match self.images.get(id)? {
+        let img = self
+            .images
+            .get(id)
+            .or_else(|| self.images.get(&format!("{id}#nearest")))?;
+        match img {
             Img::Ready(..) => Some(Ok(())),
             Img::Failed => Some(Err("not decoded or unavailable".into())),
         }
@@ -2138,6 +2309,18 @@ impl Gui {
         store: &mut AssetStore,
         doc_dir: Option<&std::path::Path>,
         id: &str,
+    ) -> Option<(egui::TextureId, [usize; 2])> {
+        self.texture_with_resample(ctx, store, doc_dir, id, false)
+    }
+
+    /// Like `texture`, with `nearest = true` for `Enum.ResamplerMode.Pixelated`.
+    pub(crate) fn texture_with_resample(
+        &mut self,
+        ctx: &egui::Context,
+        store: &mut AssetStore,
+        doc_dir: Option<&std::path::Path>,
+        id: &str,
+        nearest: bool,
     ) -> Option<(egui::TextureId, [usize; 2])> {
         if let Some((base, gen)) = rustudio_core::editable_source::image_key(id) {
             // (EditableImage pixels change without a document mark)
@@ -2170,16 +2353,21 @@ impl Gui {
         if !store.allows(id) {
             return None;
         }
-        if self.images_decoding.contains(id) {
+        let key: Cow<'_, str> = if nearest {
+            Cow::Owned(format!("{id}#nearest"))
+        } else {
+            Cow::Borrowed(id)
+        };
+        if self.images_decoding.contains(key.as_ref()) {
             self.poll_images(ctx);
         }
-        if let Some(i) = self.images.get(id) {
+        if let Some(i) = self.images.get(key.as_ref()) {
             return match i {
                 Img::Ready(h, s) => Some((h.id(), *s)),
                 Img::Failed => None,
             };
         }
-        if self.images_decoding.contains(id) {
+        if self.images_decoding.contains(key.as_ref()) {
             self.no_cache = Some("image loading");
             return None;
         }
@@ -2191,7 +2379,7 @@ impl Gui {
                 return None;
             }
             Fetch::Unavailable(_) => {
-                self.images.insert(id.to_string(), Img::Failed);
+                self.images.insert(key.into_owned(), Img::Failed);
                 return None;
             }
         };
@@ -2219,29 +2407,25 @@ impl Gui {
                     return None;
                 }
                 _ => {
-                    self.images.insert(id.to_string(), Img::Failed);
+                    self.images.insert(key.into_owned(), Img::Failed);
                     return None;
                 }
             }
         }
-        // Fixed-step runs decode here, so captures don't depend on the
-        // host's timing; otherwise the decode and mip levels are made on
-        // the decode threads and the image shows from the frame they land
-        // (as while it downloads).
         if rustudio_core::sim_clock::on() {
-            let decoded = decode_gui_image(&bytes);
-            return self.finish_image(ctx, id, decoded);
+            let decoded = decode_gui_image(&bytes, !nearest);
+            return self.finish_image(ctx, id, nearest, decoded);
         }
         let (tx, _) = self.image_decode.get_or_insert_with(std::sync::mpsc::channel);
         let tx = tx.clone();
         let repaint = ctx.clone();
         let name = id.to_string();
         decode_off_thread(Box::new(move || {
-            let decoded = decode_gui_image(&bytes);
-            let _ = tx.send((name, decoded));
+            let decoded = decode_gui_image(&bytes, !nearest);
+            let _ = tx.send((name, nearest, decoded));
             repaint.request_repaint();
         }));
-        self.images_decoding.insert(id.to_string());
+        self.images_decoding.insert(key.into_owned());
         self.no_cache = Some("image loading");
         None
     }
@@ -2255,7 +2439,7 @@ impl Gui {
         }
         let mut budget: usize = 8 << 20;
         let mut first = true;
-        while let Some((_, decoded)) = self.images_ready.front() {
+        while let Some((_, _, decoded)) = self.images_ready.front() {
             let bytes = decoded.as_ref().map_or(0, |(base, _)| base.pixels.len() * 4 * 4 / 3);
             if !first && bytes > budget {
                 ctx.request_repaint();
@@ -2263,9 +2447,10 @@ impl Gui {
             }
             first = false;
             budget = budget.saturating_sub(bytes);
-            let (id, decoded) = self.images_ready.pop_front().expect("front");
-            self.images_decoding.remove(&id);
-            self.finish_image(ctx, &id, decoded);
+            let (id, nearest, decoded) = self.images_ready.pop_front().expect("front");
+            let key = if nearest { format!("{id}#nearest") } else { id.clone() };
+            self.images_decoding.remove(&key);
+            self.finish_image(ctx, &id, nearest, decoded);
         }
     }
 
@@ -2275,22 +2460,31 @@ impl Gui {
         &mut self,
         ctx: &egui::Context,
         id: &str,
+        nearest: bool,
         decoded: Option<(egui::ColorImage, Vec<egui::ColorImage>)>,
     ) -> Option<(egui::TextureId, [usize; 2])> {
+        let key = if nearest { format!("{id}#nearest") } else { id.to_string() };
         let Some((base, levels)) = decoded else {
-            self.images.insert(id.to_string(), Img::Failed);
+            self.images.insert(key, Img::Failed);
             return None;
         };
-        let levels = levels
-            .into_iter()
-            .enumerate()
-            .map(|(i, level)| ctx.load_texture(format!("gui:{id}#{}", i + 1), level, egui::TextureOptions::LINEAR))
-            .collect();
-        self.mips.insert(id.to_string(), levels);
+        if !nearest {
+            let levels = levels
+                .into_iter()
+                .enumerate()
+                .map(|(i, level)| ctx.load_texture(format!("gui:{id}#{}", i + 1), level, egui::TextureOptions::LINEAR))
+                .collect();
+            self.mips.insert(id.to_string(), levels);
+        }
+        let opts = if nearest {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
         let size = base.size;
-        let h = ctx.load_texture(format!("gui:{id}"), base, egui::TextureOptions::LINEAR);
+        let h = ctx.load_texture(format!("gui:{key}"), base, opts);
         let out = (h.id(), size);
-        self.images.insert(id.to_string(), Img::Ready(h, size));
+        self.images.insert(key, Img::Ready(h, size));
         share().loaded.insert(id.to_string());
         Some(out)
     }
@@ -2778,6 +2972,7 @@ fn rich_runs(src: &str) -> Vec<Run> {
         u: bool,
         s: bool,
         upper: bool,
+        smallcaps: bool,
         color: Option<[f32; 3]>,
         size: Option<f32>,
         tr: Option<f32>,
@@ -2797,14 +2992,14 @@ fn rich_runs(src: &str) -> Vec<Run> {
             return;
         }
         let t = unescape(text);
-        out.push(Run {
-            text: if st.upper { t.to_uppercase() } else { t },
+        let mk_run = |seg: String, sz: Option<f32>| Run {
+            text: seg,
             bold: st.b,
             italic: st.i,
             underline: st.u,
             strike: st.s,
             color: st.color,
-            size: st.size,
+            size: sz,
             transparency: st.tr,
             stroke_transparency: st.stroke_tr,
             stroke_color: st.stroke_color,
@@ -2813,7 +3008,27 @@ fn rich_runs(src: &str) -> Vec<Run> {
                 let a = (1.0 - st.mark_tr.unwrap_or(0.0)).clamp(0.0, 1.0);
                 rgba(c, a)
             }),
-        });
+        };
+        if st.smallcaps && !st.upper {
+            let mut cur = String::new();
+            let mut cur_lower = false;
+            for ch in t.chars() {
+                let is_l = ch.is_lowercase();
+                if !cur.is_empty() && is_l != cur_lower {
+                    let sz = if cur_lower { st.size.map(|v| v * 0.72) } else { st.size };
+                    out.push(mk_run(if cur_lower { cur.to_uppercase() } else { std::mem::take(&mut cur) }, sz));
+                    cur.clear();
+                }
+                cur_lower = is_l;
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                let sz = if cur_lower { st.size.map(|v| v * 0.72) } else { st.size };
+                out.push(mk_run(if cur_lower { cur.to_uppercase() } else { cur }, sz));
+            }
+        } else {
+            out.push(mk_run(if st.upper { t.to_uppercase() } else { t }, st.size));
+        }
     };
     while let Some(lt) = rest.find('<') {
         if comment_depth == 0 {
@@ -2875,7 +3090,8 @@ fn rich_runs(src: &str) -> Vec<Run> {
             "i" => st.i = true,
             "u" => st.u = true,
             "s" => st.s = true,
-            "uppercase" | "uc" | "smallcaps" | "sc" => st.upper = true,
+            "uppercase" | "uc" => st.upper = true,
+            "smallcaps" | "sc" => st.smallcaps = true,
             "font" => {
                 if let Some(c) = attr(tag, "color").and_then(|c| parse_color(&c)) {
                     st.color = Some(c);

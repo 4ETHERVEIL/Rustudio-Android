@@ -1336,8 +1336,38 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "buttons",
         lua.create_function(|_, ()| {
-            let b = crate::gui::share().buttons;
-            Ok((b[0], b[1], b[2]))
+            let sh = crate::gui::share();
+            let b = sh.buttons;
+            Ok((b[0], b[1], b[2], sh.touch_down))
+        })?,
+    )?;
+    g.set(
+        "topbar_off",
+        lua.create_function(|lua, ()| Ok(world(lua)?.topbar_off))?,
+    )?;
+    g.set(
+        "style_serialized",
+        lua.create_function(|lua, (inst, prop): (Value, String)| {
+            let Some(r) = opt_inst(&inst) else { return Ok(Value::Nil) };
+            let raw = {
+                let w = world(lua)?;
+                w.d().prop(r, &prop).cloned()
+            };
+            let Some(v) = raw else { return Ok(Value::Nil) };
+            let attrs = match v {
+                Variant::Attributes(a) => Some(a),
+                Variant::BinaryString(b) => rbx_dom_weak::types::Attributes::from_reader(b.as_ref()).ok(),
+                Variant::String(st) => rbx_dom_weak::types::Attributes::from_reader(st.as_bytes()).ok(),
+                _ => None,
+            };
+            let Some(attrs) = attrs else { return Ok(Value::Nil) };
+            let tbl = lua.create_table()?;
+            for (k, val) in attrs.iter() {
+                if let Ok(lv) = crate::runtime::variant_to_lua(lua, val) {
+                    tbl.set(k.as_str(), lv)?;
+                }
+            }
+            Ok(Value::Table(tbl))
         })?,
     )?;
     g.set(

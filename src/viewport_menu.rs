@@ -28,6 +28,7 @@ impl Editor {
                     "parents" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| i.parent().is_some())),
                     "children" => self.game.doc.selection.iter().any(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| !i.children().is_empty())),
                     "focus" => self.selection_bounds().is_some(),
+                    "gui_to_scale" | "gui_to_offset" | "gui_z_up" | "gui_z_down" | "gui_center" | "gui_fill" => !self.selected_gui_objects().is_empty(),
                     _ => self.action_state(command).0,
                 };
                 // Checkable items (Align Dragged Objects) show their tick.
@@ -46,6 +47,15 @@ impl Editor {
             item(ui,"Paste into at Original Location","","paste_into_original");
             item(ui,"Duplicate","Ctrl+D","duplicate");
             item(ui,"Delete","Del","delete");
+            if !self.selected_gui_objects().is_empty() {
+                ui.separator();
+                item(ui,"Convert to Scale","","gui_to_scale");
+                item(ui,"Convert to Offset","","gui_to_offset");
+                item(ui,"Bring Forward","","gui_z_up");
+                item(ui,"Send Backward","","gui_z_down");
+                item(ui,"Center in Parent","","gui_center");
+                item(ui,"Fill Parent","","gui_fill");
+            }
             ui.separator();
             item(ui,"Group as Model","Ctrl+G","group");
             item(ui,"Group as Folder","Ctrl+Alt+G","group_folder");
@@ -77,6 +87,62 @@ impl Editor {
         });
         if let Some(action) = action {
             match action {
+                "gui_to_scale" => self.convert_gui_scale_offset(true),
+                "gui_to_offset" => self.convert_gui_scale_offset(false),
+                "gui_z_up" => self.bump_gui_zindex(1),
+                "gui_z_down" => self.bump_gui_zindex(-1),
+                "gui_center" => {
+                    let targets = self.selected_gui_objects();
+                    let mut changes = Vec::new();
+                    let pos_k = ustr::ustr("Position");
+                    let ap_k = ustr::ustr("AnchorPoint");
+                    for r in targets {
+                        let old_ap = self.game.doc.prop(r, "AnchorPoint");
+                        let old_pos = self.game.doc.prop(r, "Position");
+                        let new_ap = rbx_dom_weak::types::Variant::Vector2(rbx_dom_weak::types::Vector2::new(0.5, 0.5));
+                        let new_pos = rbx_dom_weak::types::Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(0.5, 0),
+                            rbx_dom_weak::types::UDim::new(0.5, 0),
+                        ));
+                        self.game.doc.set_prop_live(r, ap_k, new_ap.clone());
+                        self.game.doc.set_prop_live(r, pos_k, new_pos.clone());
+                        changes.push((r, ap_k, old_ap, new_ap));
+                        changes.push((r, pos_k, old_pos, new_pos));
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.record_props("Center in Parent", changes);
+                    }
+                }
+                "gui_fill" => {
+                    let targets = self.selected_gui_objects();
+                    let mut changes = Vec::new();
+                    let pos_k = ustr::ustr("Position");
+                    let size_k = ustr::ustr("Size");
+                    let ap_k = ustr::ustr("AnchorPoint");
+                    for r in targets {
+                        let old_ap = self.game.doc.prop(r, "AnchorPoint");
+                        let old_pos = self.game.doc.prop(r, "Position");
+                        let old_size = self.game.doc.prop(r, "Size");
+                        let new_ap = rbx_dom_weak::types::Variant::Vector2(rbx_dom_weak::types::Vector2::new(0.0, 0.0));
+                        let new_pos = rbx_dom_weak::types::Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(0.0, 0),
+                            rbx_dom_weak::types::UDim::new(0.0, 0),
+                        ));
+                        let new_size = rbx_dom_weak::types::Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(1.0, 0),
+                            rbx_dom_weak::types::UDim::new(1.0, 0),
+                        ));
+                        self.game.doc.set_prop_live(r, ap_k, new_ap.clone());
+                        self.game.doc.set_prop_live(r, pos_k, new_pos.clone());
+                        self.game.doc.set_prop_live(r, size_k, new_size.clone());
+                        changes.push((r, ap_k, old_ap, new_ap));
+                        changes.push((r, pos_k, old_pos, new_pos));
+                        changes.push((r, size_k, old_size, new_size));
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.record_props("Fill Parent", changes);
+                    }
+                }
                 "parents" | "children" => {
                     let mut refs = Vec::new();
                     for r in &self.game.doc.selection {

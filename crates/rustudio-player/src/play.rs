@@ -2483,10 +2483,30 @@ impl Game {
         });
         let mut copies = Vec::new();
         for k in self.doc.dom.get_by_ref(sg).map(|i| i.children().to_vec()).unwrap_or_default() {
+            if matches!(self.doc.prop(k, "Archivable"), Some(Variant::Bool(false))) {
+                continue;
+            }
             if kept_on_spawn(&self.doc, k) && !first {
                 continue;
             }
             let c = self.doc.dom.clone_within(k);
+            // Prune non-Archivable descendants from the cloned StarterGui tree
+            let mut stack = vec![c];
+            let mut non_archivable = Vec::new();
+            while let Some(n) = stack.pop() {
+                if let Some(inst) = self.doc.dom.get_by_ref(n) {
+                    for &ch in inst.children() {
+                        if matches!(self.doc.prop(ch, "Archivable"), Some(Variant::Bool(false))) {
+                            non_archivable.push(ch);
+                        } else {
+                            stack.push(ch);
+                        }
+                    }
+                }
+            }
+            for na in non_archivable {
+                self.doc.dom.destroy(na);
+            }
             self.doc.dom.transfer_within(c, pg);
             self.doc.mark_tree(c);
             self.record(RepOp::Parent(c));

@@ -652,6 +652,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         interrupt_watchdog::unregister(self.callbacks);
         crate::script_profiler::detach(self.callbacks);
+        crate::debugger::detach(self.callbacks);
     }
 }
 
@@ -6344,6 +6345,14 @@ impl Runtime {
         lua.set_interrupt(move |lua| {
             // Armed by the watchdog (interrupt_watchdog): one check, then off.
             interrupt_watchdog::disarm(callbacks);
+            let paused_dur = crate::debugger::take_paused_duration();
+            if !paused_dur.is_zero() {
+                if let Some(mut b) = lua.app_data_mut::<Budget>() {
+                    if let Some(st) = b.start.as_mut() {
+                        *st += paused_dur;
+                    }
+                }
+            }
             if let Some(b) = lua.app_data_ref::<Budget>() {
                 if let Some(s) = b.start {
                     // Studio Settings > Debugger > Script Timeout Length
@@ -6385,6 +6394,7 @@ impl Runtime {
         });
         let shared = lua.create_table().map_err(|e| e.to_string())?;
         crate::script_profiler::attach(&lua, callbacks as *mut mlua::ffi::lua_Callbacks);
+        crate::debugger::attach(&lua, callbacks as *mut mlua::ffi::lua_Callbacks);
         interrupt_watchdog::register(callbacks as *mut mlua::ffi::lua_Callbacks);
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
@@ -8257,13 +8267,17 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // Big sources compile once (the other side of Play, the next run):
     // bytecode_cache.rs.
     let t0 = std::time::Instant::now();
-    let cached = crate::bytecode_cache::get(&source);
+    let debug_armed = crate::debugger::has_any_breakpoints();
+    let cached = if debug_armed { None } else { crate::bytecode_cache::get(&source) };
     let (bytes, was_cached, native) = (source.len(), cached.is_some(), native_marked(&source));
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)
-    let defer = native && lua.app_data_ref::<NativeQueue>().is_some_and(|q| q.on);
-    if defer {
+    let defer = !debug_armed && native && lua.app_data_ref::<NativeQueue>().is_some_and(|q| q.on);
+    if defer || debug_armed {
         lua.enable_jit(false);
+    }
+    if debug_armed {
+        lua.set_compiler(mlua::Compiler::new().set_optimization_level(0).set_debug_level(2));
     }
     let f = match cached {
         Some(b) => lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
@@ -8275,7 +8289,13 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             .set_environment(env)
             .into_function(),
     };
-    if defer {
+    if debug_armed {
+        lua.set_compiler(crate::bytecode_cache::compiler());
+        lua.enable_jit(true);
+        if let Ok(ref func) = f {
+            crate::debugger::arm_function_breakpoints(lua, func, &name);
+        }
+    } else if defer {
         lua.enable_jit(true);
         if let (Ok(f), Some(mut q)) = (&f, lua.app_data_mut::<NativeQueue>()) {
             q.items.push((f.clone(), bytes));

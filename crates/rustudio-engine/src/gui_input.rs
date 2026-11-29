@@ -86,7 +86,7 @@ pub(super) struct BillboardArchive {
 #[derive(Default)]
 pub(super) struct CacheWith {
     hovered: HashSet<Ref>,
-    pressed: Option<Ref>,
+    pressed: [Option<Ref>; 3],
     focus: Option<Ref>,
     selected: Option<Ref>,
     selected_core: Option<Ref>,
@@ -126,8 +126,14 @@ struct Root {
 impl Gui {
     /// True while a button is held by either mouse or touch.
     pub(super) fn is_pressed(&self, r: Ref) -> bool {
-        self.pressed.is_some_and(|(p, _)| p == r)
+        self.pressed.iter().any(|p| *p == Some(r))
             || self.touch_fingers.values().any(|f| f.pressed == Some(r))
+    }
+
+    pub(super) fn any_pressed(&self) -> Option<Ref> {
+        self.pressed[0]
+            .or(self.pressed[1])
+            .or_else(|| self.touch_fingers.values().find_map(|f| f.pressed))
     }
 
     fn start_scrollbar_drag(t: &Hit, sb: ScrollBarHit, p: Pos2) -> ScrollBarDrag {
@@ -735,7 +741,7 @@ impl Gui {
         let selection_visible = super::share().selection_visible;
         let now = CacheWith {
             hovered: self.hovered.clone(),
-            pressed: self.pressed.map(|p| p.0).or_else(|| self.touch_fingers.values().find_map(|f| f.pressed)),
+            pressed: [self.pressed[0], self.pressed[1], self.touch_fingers.values().find_map(|f| f.pressed)],
             focus: self.focus,
             selected,
             selected_core,
@@ -822,7 +828,7 @@ impl Gui {
             .hovered
             .symmetric_difference(&was.hovered)
             .copied()
-            .chain([now.pressed, was.pressed].into_iter().flatten().filter(|_| now.pressed != was.pressed))
+            .chain(now.pressed.into_iter().chain(was.pressed).flatten().filter(|_| now.pressed != was.pressed))
             .chain([now.focus, was.focus].into_iter().flatten().filter(|_| now.focus != was.focus))
             .chain([now.selected, was.selected].into_iter().flatten().filter(|_| vis_changed || now.selected != was.selected))
             .chain([now.selected_core, was.selected_core].into_iter().flatten().filter(|_| vis_changed || now.selected_core != was.selected_core))
@@ -2099,6 +2105,7 @@ impl Gui {
                                     scroll: None,
                                     scrolled: true,
                                     scrollbar_drag: Some(drag),
+                                    dragging: None,
                                     speed: (0.0, 0.0),
                                     moved_at: now_t,
                                 },
@@ -2114,6 +2121,7 @@ impl Gui {
                     let mut pressed = None;
                     if let Some(top) = &top_press {
                         if top.button {
+                            self.events.push(GuiEvent::GuiStateChanged(top.r));
                             self.events.push(GuiEvent::Fire(top.r, "MouseButton1Down", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
                             pressed = Some(top.r);
                             super::share().pressed = Some(top.r);
@@ -2149,7 +2157,21 @@ impl Gui {
                     // a phone; whether the camera turns too stays with
                     // Active, like Roblox: a frame with Active off lets the
                     // finger through to the camera while it scrolls).
-                    let scroll = all_under[occlude_idx..].iter().rev().find(|h| h.scrolling).map(|h| h.r);
+                    let top_i = under.iter().rposition(|h| h.sink);
+                    let dragging = under
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(i, h)| h.drag && top_i.is_none_or(|ti| *i >= ti))
+                        .map(|(_, h)| h.r);
+                    if let Some(d) = dragging {
+                        super::share().drags.push((d, 0, x, y));
+                    }
+                    let scroll = if dragging.is_some() {
+                        None
+                    } else {
+                        all_under[occlude_idx..].iter().rev().find(|h| h.scrolling).map(|h| h.r)
+                    };
                     if let Some(sf) = scroll {
                         // (a finger landing stops the canvas gliding)
                         self.events.push(GuiEvent::ScrollDrag(sf, [0.0, 0.0]));
@@ -2161,13 +2183,14 @@ impl Gui {
                             y,
                             start: (x, y),
                             since: now_t,
-                            sunk,
+                            sunk: sunk || dragging.is_some(),
                             pressed,
                             under: now,
                             began_on: began_on.clone(),
                             scroll,
                             scrolled: false,
                             scrollbar_drag: None,
+                            dragging,
                             speed: (0.0, 0.0),
                             moved_at: now_t,
                         },
@@ -2188,16 +2211,29 @@ impl Gui {
                         out.push(TouchOut { id: t.id, state: t.state, x, y, dx, dy, sunk, began_on });
                         continue;
                     }
+                    if let Some(d) = f.dragging {
+                        super::share().drags.push((d, 1, x, y));
+                    }
                     if let Some(sf) = f.scroll {
-                        // The canvas moves against the finger, by the
-                        // finger's own pixels (direction-limited where it
-                        // is applied: ScrollingDirection).
-                        if dx != 0.0 || dy != 0.0 {
-                            self.events.push(GuiEvent::ScrollDrag(sf, [-dx, -dy]));
-                        }
                         let far = ((x - f.start.0).powi(2) + (y - f.start.1).powi(2)).sqrt();
-                        if far > mech::TOUCH_TAP_SLOP_PX {
+                        if !f.scrolled && far > mech::TOUCH_TAP_SLOP_PX {
                             f.scrolled = true;
+                            if let Some(pr) = f.pressed.take() {
+                                if super::share().pressed == Some(pr) {
+                                    super::share().pressed = None;
+                                }
+                                self.events.push(GuiEvent::GuiStateChanged(pr));
+                            }
+                            let tot_dx = x - f.start.0;
+                            let tot_dy = y - f.start.1;
+                            if tot_dx != 0.0 || tot_dy != 0.0 {
+                                self.events.push(GuiEvent::ScrollDrag(sf, [-tot_dx, -tot_dy]));
+                            }
+                        } else if f.scrolled && (dx != 0.0 || dy != 0.0) {
+                            // The canvas moves against the finger, by the
+                            // finger's own pixels (direction-limited where it
+                            // is applied: ScrollingDirection).
+                            self.events.push(GuiEvent::ScrollDrag(sf, [-dx, -dy]));
                         }
                         // Its speed: the last move over its time, blended
                         // with what came before (a flick is the last few
@@ -2228,6 +2264,9 @@ impl Gui {
                 TouchState::End | TouchState::Cancel => {
                     let Some(f) = self.touch_fingers.remove(&t.id) else { continue };
                     let (dx, dy) = (x - f.x, y - f.y);
+                    if let Some(d) = f.dragging {
+                        super::share().drags.push((d, 2, x, y));
+                    }
                     if f.scrollbar_drag.is_some() {
                         out.push(TouchOut { id: t.id, state: t.state, x, y, dx, dy, sunk: f.sunk, began_on: f.began_on });
                         continue;
@@ -2250,8 +2289,9 @@ impl Gui {
                     }
                     if let Some(pr) = f.pressed {
                         if super::share().pressed == Some(pr) {
-                            super::share().pressed = None;
+                            super::share().pressed = self.any_pressed();
                         }
+                        self.events.push(GuiEvent::GuiStateChanged(pr));
                         if t.state == TouchState::End {
                             if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
                                 self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
@@ -2282,6 +2322,7 @@ impl Gui {
                 }
             }
         }
+        super::share().touch_down = !self.touch_fingers.is_empty();
         out
     }
 
@@ -2526,7 +2567,8 @@ impl Gui {
                 }
                 if let Some(t) = &top {
                     took = true;
-                    self.pressed = Some((t.r, b));
+                    let idx = if b == 1 { 0 } else { 1 };
+                    self.pressed[idx] = Some(t.r);
                     super::share().pressed = Some(t.r);
                     self.events.push(GuiEvent::GuiStateChanged(t.r));
                     if t.button {
@@ -2619,14 +2661,12 @@ impl Gui {
                     self.events
                         .push(GuiEvent::Fire(h.r, "InputEnded", vec![input.clone()]));
                 }
-                if let Some((pr, pb)) = self.pressed.take() {
-                    super::share().pressed = None;
+                let idx = if b == 1 { 0 } else { 1 };
+                if let Some(pr) = self.pressed[idx].take() {
+                    super::share().pressed = self.any_pressed();
                     self.events.push(GuiEvent::GuiStateChanged(pr));
-                    if pb != b {
-                        continue;
-                    }
                     took = true;
-                    if self.hits.iter().any(|h| h.r == pr && h.button) {
+                    if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
                         let up_at = self.events.len();
                         self.events.push(GuiEvent::Fire(
                             pr,
@@ -2642,7 +2682,7 @@ impl Gui {
                             let up = self.events.remove(up_at);
                             self.events.push(GuiEvent::Fire(pr, if b == 1 { "MouseButton1Click" } else { "MouseButton2Click" }, vec![]));
                             self.events.push(up);
-                            if b == 1 {
+                            if b == 1 && h.active {
                                 self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(0.0)]));
                             }
                             self.last_click = Some(pr);
@@ -2656,7 +2696,7 @@ impl Gui {
                                 },
                                 vec![],
                             ));
-                            if b == 1 {
+                            if b == 1 && h.active {
                                 self.events.push(GuiEvent::Fire(
                                     pr,
                                     "Activated",

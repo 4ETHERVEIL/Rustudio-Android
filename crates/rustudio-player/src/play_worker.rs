@@ -25,6 +25,8 @@ impl PlayWorker {
             .name("rustudio-gameplay".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
+            rustudio_engine::debugger::set_worker_thread(true);
+            rustudio_engine::debugger::reset_for_play();
             #[cfg(unix)]
             let alt_stack: (*mut libc::c_void, usize) = unsafe {
                 let size = 64 * 1024;
@@ -101,6 +103,7 @@ impl PlayWorker {
 
 impl Drop for PlayWorker {
     fn drop(&mut self) {
+        rustudio_engine::debugger::abort_pause();
         self.jobs.take();
         if let Some(thread) = self.thread.take() {
             #[cfg(target_os = "android")]
@@ -1192,7 +1195,7 @@ impl ThreadedPlay {
 
     fn receive(&mut self, main: &mut Game, host: &mut dyn GameHost, wait: bool) -> Receive {
         if let Some(pending) = self.pending.as_ref() {
-            let result = if wait {
+            let result = if wait && !rustudio_engine::debugger::is_paused() {
                 let _join = rustudio_core::bench::scope("gameplay_publish_wait");
                 #[cfg(target_os = "android")]
                 match pending.recv_timeout(std::time::Duration::from_millis(16)) {
@@ -1296,6 +1299,7 @@ impl Game {
 
 impl Game {
     pub(super) fn stop_play_worker(&mut self) {
+        rustudio_engine::debugger::abort_pause();
         let Some(worker) = self.play_thread.take() else { return };
         if let Some(Ok((publication, _))) = worker.pending.map(|reply| reply.recv()) {
             self.append_play_output(publication.log);

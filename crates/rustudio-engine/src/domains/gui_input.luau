@@ -164,7 +164,21 @@ end
 get["GuiService.ReducedMotionEnabled"] = function()
     return (__rs_user_game_settings and __rs_user_game_settings.ReducedMotion) == true
 end
-get["GuiService.ViewportDisplaySize"] = function() return Enum.DisplaySize.Medium end
+get["GuiService.ViewportDisplaySize"] = function()
+    local w, h = G.view()
+    local short = math.min(w, h)
+    if short < 600 then return Enum.DisplaySize.Small end
+    if short >= 1000 then return Enum.DisplaySize.Large end
+    return Enum.DisplaySize.Medium
+end
+LM.GetGuiInset = function()
+    local sl, st, sr, sb = G.device_safe_insets()
+    local top = if G.topbar_off() then st else math.max(gs_state.global_inset[2] or 58, st)
+    local left = math.max(gs_state.global_inset[1] or 0, sl)
+    local right = math.max(gs_state.global_inset[3] or 0, sr)
+    local bottom = math.max(gs_state.global_inset[4] or 0, sb)
+    return Vector2.new(left, top), Vector2.new(right, bottom)
+end
 get["GuiService.IsWindows"] = function() return true end
 get["GuiService.CoreGuiFolder"] = function() return svc("CoreGui") end
 get["GuiService.CoreEffectFolder"] = function() return svc("CoreGui") end
@@ -1379,9 +1393,11 @@ local function step_drags()
             if e.kind == 2 then drag = nil end
         end
     end
-    if drag and not G.buttons() then
+    local b1, _, _, touch_down = G.buttons()
+    if drag and not (b1 or touch_down) then
         local _, _, mx, my = G.view()
-        pcall(drag_step, 2, mx, my - 58)
+        local tl = LM.GetGuiInset()
+        pcall(drag_step, 2, mx, my - tl.Y)
         drag = nil
     end
 end
@@ -1615,12 +1631,16 @@ end
 local rule_props = {}
 local rule_trans = {}
 local sheet_derives = {}
+local style_tweens = {}
 local query_conds = {}
 local pseudo_kids = {} -- parent_inst → { [ClassName] = child_inst }
 local pseudo_prefixes = {} -- alt → prefix step array (never mutate alt!)
 local function props_of(r)
     local t = rule_props[r]
-    if not t then t = {} rule_props[r] = t end
+    if not t then
+        t = G.style_serialized(r, "PropertiesSerialize") or {}
+        rule_props[r] = t
+    end
     return t
 end
 local function copy(t)
@@ -1669,7 +1689,24 @@ methods["StyleRule.SetPropertyTransitions"] = function(r, t)
     end
     rule_trans[r] = o
 end
-get["StyleRule.SelectorError"] = function() return "" end
+local function validate_selector(sel)
+    if type(sel) ~= "string" then return "Invalid selector" end
+    local trimmed = sel:match("^%s*(.-)%s*$")
+    if trimmed == "" then return "" end
+    if trimmed:sub(1, 1) == "," or trimmed:sub(-1) == "," or trimmed:find(",%s*,") then
+        return "Empty selector branch"
+    end
+    if trimmed:sub(1, 1) == ">" or trimmed:sub(-1) == ">" or trimmed:find(">%s*>") then
+        return "Unexpected combinator '>'"
+    end
+    if trimmed:find("::%s*$") or trimmed:find("::%s*,") then
+        return "Expected pseudo-instance class after '::'"
+    end
+    return ""
+end
+get["StyleRule.SelectorError"] = function(r)
+    return validate_selector(r.Selector)
+end
 
 local function rules_of(base)
     local list, idx = {}, {}
@@ -1702,7 +1739,29 @@ methods["StyleBase.SetStyleRules"] = function(base, rules)
     styles_dirty = true
     fire(base, "StyleRulesChanged")
 end
-methods["StyleSheet.GetDerives"] = function(s) return copy(sheet_derives[s] or {}) end
+methods["StyleSheet.GetDerives"] = function(s)
+    local out = copy(sheet_derives[s] or {})
+    local seen = {}
+    for _, d in out do seen[d] = true end
+    local kids = {}
+    for i, c in s:GetChildren() do
+        if c:IsA("StyleDerive") and c.StyleSheet then
+            local ok_p, prio = pcall(function() return c.Priority end)
+            table.insert(kids, { sheet = c.StyleSheet, prio = (ok_p and tonumber(prio)) or 0, idx = i })
+        end
+    end
+    table.sort(kids, function(a, b)
+        if a.prio ~= b.prio then return a.prio < b.prio end
+        return a.idx < b.idx
+    end)
+    for _, k in kids do
+        if not seen[k.sheet] then
+            seen[k.sheet] = true
+            table.insert(out, k.sheet)
+        end
+    end
+    return out
+end
 methods["StyleSheet.SetDerives"] = function(s, list)
     if type(list) ~= "table" then error("Unable to cast value to Objects", 0) end
     for i, d in list do
@@ -1710,12 +1769,18 @@ methods["StyleSheet.SetDerives"] = function(s, list)
             error("Expected StyleSheet at index " .. (i - 1) .. ", got " .. (typeof(d) == "Instance" and d.ClassName or typeof(d)), 0)
         end
     end
+    for _, c in s:GetChildren() do
+        if c:IsA("StyleDerive") then c.Parent = nil end
+    end
     sheet_derives[s] = copy(list)
     styles_dirty = true
 end
 local function conds_of(q)
     local t = query_conds[q]
-    if not t then t = {} query_conds[q] = t end
+    if not t then
+        t = G.style_serialized(q, "ConditionsSerialize") or {}
+        query_conds[q] = t
+    end
     return t
 end
 methods["StyleQuery.GetCondition"] = function(q, name) return conds_of(q)[tostring(name)] end
@@ -1747,15 +1812,21 @@ local function query_active(q, screen)
             if ar < v.Min or ar > v.Max then return false end
         elseif k == "ReducedMotionEnabled" then
             if v ~= (get["GuiService.ReducedMotionEnabled"]() == true) then return false end
+        elseif k == "ViewportDisplaySize" then
+            if v ~= get["GuiService.ViewportDisplaySize"]() then return false end
+        elseif k == "PreferredInput" then
+            local ok_u, uis = pcall(function() return svc("UserInputService") end)
+            if ok_u and uis and uis.PreferredInput ~= v then return false end
         end
     end
-    return any
+    return true
 end
 get["StyleQuery.IsActive"] = function(q)
     local sheet = q:FindFirstAncestorWhichIsA("StyleSheet")
     if not sheet or not G.is_client() then return false end
     local w, h = G.view()
-    return query_active(q, Vector2.new(w, h - 58))
+    local tl = LM.GetGuiInset()
+    return query_active(q, Vector2.new(w, math.max(0, h - tl.Y)))
 end
 
 -- Selectors: "A, B" lists of compounds joined by descendant (space) or
@@ -2295,11 +2366,12 @@ local function step_styles(style_rev, w, h, hover_sig)
                         ov[k] = cur
                     end
                 elseif last[k] ~= nil then
-                    -- If a script explicitly wrote a different value, yield to it;
-                    -- if it reset the property back to its class default (e.g. React
-                    -- clearing a hover prop), re-apply the StyleSheet value.
+                    -- If a style transition tween is currently animating this property,
+                    -- do not treat its intermediate values as a script override.
+                    local tw = style_tweens[inst] and style_tweens[inst][k]
+                    local tween_active = tw ~= nil and tw.PlaybackState == Enum.PlaybackState.Playing
                     local ok_eq, same = pcall(function() return cur == last[k] end)
-                    if not (ok_eq and same) then
+                    if not tween_active and not (ok_eq and same) then
                         if is_default_prop(inst, k, cur) then
                             orig[k] = { cur }
                             last[k] = nil
@@ -2317,8 +2389,19 @@ local function step_styles(style_rev, w, h, hover_sig)
             if orig[k] and last[k] ~= e[1] then
                 last[k] = e[1]
                 if e[2] then
-                    pcall(function() svc("TweenService"):Create(inst, e[2], { [k] = e[1] }):Play() end)
+                    pcall(function()
+                        local tw = svc("TweenService"):Create(inst, e[2], { [k] = e[1] })
+                        local m = style_tweens[inst] or {}
+                        style_tweens[inst] = m
+                        if m[k] then pcall(function() m[k]:Cancel() end) end
+                        m[k] = tw
+                        tw:Play()
+                    end)
                 else
+                    if style_tweens[inst] and style_tweens[inst][k] then
+                        pcall(function() style_tweens[inst][k]:Cancel() end)
+                        style_tweens[inst][k] = nil
+                    end
                     pcall(function() inst[k] = e[1] end)
                 end
             end
@@ -2854,7 +2937,7 @@ end
 touch_input = function(state, id, x, y, dx, dy, gpe, began_on)
     if state == "Begin" then
         finger_seq += 1
-        local f = { x = x, y = y, x0 = x, y0 = y, began_on = {}, gpe = gpe == true, order = finger_seq, actions = {}, page_layout = (not gpe) and page_layout_at(x, y) or nil }
+        local f = { x = x, y = y, x0 = x, y0 = y, began_on = {}, gpe = gpe == true, order = finger_seq, actions = {}, page_layout = page_layout_at(x, y) }
         for _, btn in began_on or {} do f.began_on[btn] = true end
         fingers[id] = f
         assign_finger(f)
