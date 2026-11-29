@@ -2683,21 +2683,31 @@ fn normalize_cframe_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let mut changed = false;
+    // Cache the next occurrence of each tag so a missing tag (e.g. `<CFrame` in a
+    // 20 MB `.rbxlx` with 30,000 `<CoordinateFrame>`s) is scanned at most once (O(N), not O(N^2)).
+    let mut next_cf = text.find("<CoordinateFrame");
+    let mut next_c = text.find("<CFrame");
 
     while pos < text.len() {
-        let rest = &text[pos..];
-        let next_cf = rest.find("<CoordinateFrame");
-        let next_c = rest.find("<CFrame");
-        let (rel, tag_name) = match (next_cf, next_c) {
+        if let Some(i) = next_cf {
+            if i < pos {
+                next_cf = text[pos..].find("<CoordinateFrame").map(|r| pos + r);
+            }
+        }
+        if let Some(i) = next_c {
+            if i < pos {
+                next_c = text[pos..].find("<CFrame").map(|r| pos + r);
+            }
+        }
+        let (start, tag_name) = match (next_cf, next_c) {
             (Some(a), Some(b)) => if a <= b { (a, "CoordinateFrame") } else { (b, "CFrame") },
             (Some(a), None) => (a, "CoordinateFrame"),
             (None, Some(b)) => (b, "CFrame"),
             (None, None) => {
-                out.push_str(rest);
+                out.push_str(&text[pos..]);
                 break;
             }
         };
-        let start = pos + rel;
         out.push_str(&text[pos..start]);
 
         let after_name = start + 1 + tag_name.len();
