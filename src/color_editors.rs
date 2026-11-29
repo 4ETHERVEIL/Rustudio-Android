@@ -24,13 +24,13 @@ use rbx_dom_weak::types::BrickColor;
 
 use crate::properties::TEXT;
 
-const BG: Color32 = Color32::from_rgb(25, 26, 31);
-const BUTTON: Color32 = Color32::from_rgb(53, 55, 65);
-const FIELD: Color32 = Color32::from_rgb(40, 41, 49);
-const EDGE_DARK: Color32 = Color32::from_rgb(32, 34, 39);
-const EDGE_LIGHT: Color32 = Color32::from_rgb(53, 55, 65);
+pub(crate) const BG: Color32 = Color32::from_rgb(25, 26, 31);
+pub(crate) const BUTTON: Color32 = Color32::from_rgb(53, 55, 65);
+pub(crate) const FIELD: Color32 = Color32::from_rgb(40, 41, 49);
+pub(crate) const EDGE_DARK: Color32 = Color32::from_rgb(32, 34, 39);
+pub(crate) const EDGE_LIGHT: Color32 = Color32::from_rgb(53, 55, 65);
 const CELL_FRAME: Color32 = Color32::from_rgb(38, 39, 46);
-const UI_FONT: f32 = 12.5;
+pub(crate) const UI_FONT: f32 = 12.5;
 
 /// `BrickColor.palette(0 … 127)`, read from Studio.
 pub const PALETTE: [u16; 128] = [
@@ -111,14 +111,16 @@ pub enum BrickPick {
 pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option<BrickColor>, frame: u64) -> BrickPick {
     let mut out = BrickPick::None;
     let origin = popup_origin(ctx, pop);
+    let screen = ctx.content_rect();
     let area = egui::Area::new(egui::Id::new("brickcolor_popup"))
         .order(egui::Order::Foreground)
+        .constrain_to(screen)
         .fixed_pos(origin)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(POPUP_SIZE, Sense::click());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0.0, BG);
-            let hover = resp.hover_pos();
+            let hover = resp.interact_pointer_pos().or(resp.hover_pos());
             pop.hovered = None;
             let cur = current.map(|b| b as u16);
             let mut ring_drawn = false;
@@ -157,7 +159,15 @@ pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option
                 let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("brickcolor_name"));
                 let p = ctx.layer_painter(layer);
                 let g = p.layout_no_wrap(name, FontId::proportional(UI_FONT), TEXT);
-                let r = Rect::from_min_size(h + Vec2::new(14.0, 18.0), g.size() + Vec2::new(10.0, 6.0));
+                let sz = g.size() + Vec2::new(10.0, 6.0);
+                let mut pos = h + Vec2::new(14.0, 18.0);
+                if pos.x + sz.x > screen.max.x - 4.0 {
+                    pos.x = (h.x - sz.x - 10.0).max(screen.min.x + 4.0);
+                }
+                if pos.y + sz.y > screen.max.y - 4.0 {
+                    pos.y = (h.y - sz.y - 12.0).max(screen.min.y + 4.0);
+                }
+                let r = Rect::from_min_size(pos, sz);
                 p.rect_filled(r, 2.0, Color32::from_rgb(40, 41, 49));
                 p.rect_stroke(r, 2.0, Stroke::new(1.0, EDGE_DARK), egui::StrokeKind::Inside);
                 p.galley(r.min + Vec2::new(5.0, 3.0), g, TEXT);
@@ -298,7 +308,7 @@ impl ColorDialog {
     }
 }
 
-fn button(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool {
+pub(crate) fn button(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool {
     let resp = ui.interact(rect, ui.id().with(("qtbtn", label)), Sense::click());
     let fill = if resp.hovered() { Color32::from_rgb(63, 65, 77) } else { BUTTON };
     ui.painter().rect_filled(rect, 2.0, fill);
@@ -306,7 +316,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool {
     resp.clicked()
 }
 
-fn sunken(p: &egui::Painter, rect: Rect) {
+pub(crate) fn sunken(p: &egui::Painter, rect: Rect) {
     // Qt's sunken frame: dark top / left, light bottom / right.
     p.line_segment([Pos2::new(rect.min.x - 0.5, rect.min.y - 1.0), Pos2::new(rect.min.x - 0.5, rect.max.y)], Stroke::new(1.0, EDGE_DARK));
     p.line_segment([Pos2::new(rect.min.x - 1.0, rect.min.y - 0.5), Pos2::new(rect.max.x, rect.min.y - 0.5)], Stroke::new(1.0, EDGE_DARK));
@@ -419,18 +429,23 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
             p.image(tex, field, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             let fresp = ui.interact(field, ui.id().with("field"), Sense::click_and_drag());
             if let Some(q) = fresp.interact_pointer_pos().filter(|_| fresp.is_pointer_button_down_on() || fresp.clicked()) {
+                let prev = d.rgb;
                 let x = (q.x - field.min.x).clamp(0.0, field.width() - 1.0) as i32;
                 let y = (q.y - field.min.y).clamp(0.0, field.height() - 1.0) as i32;
                 let hue = 360 - x * 360 / (field.width() as i32 - 1);
                 let sat = 255 - y * 255 / (field.height() as i32 - 1);
                 d.set_hsv(hue, sat, d.hsv.2);
-                out = DialogOut::Changed(d.rgb);
+                if d.rgb != prev {
+                    out = DialogOut::Changed(d.rgb);
+                }
             }
             let cx = field.min.x + ((360 - d.hsv.0) * (field.width() as i32 - 1) / 360) as f32;
             let cy = field.min.y + ((255 - d.hsv.1) * (field.height() as i32 - 1) / 255) as f32;
             let fp = ui.painter_at(field);
-            fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 9.0, cy), Vec2::new(20.0, 2.0)), 0.0, Color32::BLACK);
-            fp.rect_filled(Rect::from_min_size(Pos2::new(cx, cy - 9.0), Vec2::new(2.0, 20.0)), 0.0, Color32::BLACK);
+            fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 9.0, cy - 0.5), Vec2::new(20.0, 3.0)), 0.0, Color32::BLACK);
+            fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 0.5, cy - 9.0), Vec2::new(3.0, 20.0)), 0.0, Color32::BLACK);
+            fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 8.0, cy + 0.5), Vec2::new(18.0, 1.0)), 0.0, Color32::WHITE);
+            fp.rect_filled(Rect::from_min_size(Pos2::new(cx + 0.5, cy - 8.0), Vec2::new(1.0, 18.0)), 0.0, Color32::WHITE);
             // The value strip: this hue and saturation from value 255 to 0.
             let strip = r(o, STRIP_RECT);
             sunken(&p, strip);
@@ -446,10 +461,13 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
             p.add(mesh);
             let sresp = ui.interact(strip.expand2(Vec2::new(0.0, 0.0)).with_max_x(strip.max.x + 8.0), ui.id().with("strip"), Sense::click_and_drag());
             if let Some(q) = sresp.interact_pointer_pos().filter(|_| sresp.is_pointer_button_down_on() || sresp.clicked()) {
+                let prev = d.rgb;
                 let y = (q.y - strip.min.y).clamp(0.0, strip.height() - 1.0) as i32;
                 let val = 255 - y * 255 / (strip.height() as i32 - 1);
                 d.set_hsv(d.hsv.0, d.hsv.1, val);
-                out = DialogOut::Changed(d.rgb);
+                if d.rgb != prev {
+                    out = DialogOut::Changed(d.rgb);
+                }
             }
             let ay = strip.min.y + ((255 - d.hsv.2) * (strip.height() as i32 - 1) / 255) as f32;
             p.add(egui::Shape::convex_polygon(
@@ -502,17 +520,45 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
             let resp = ui.put(hex.shrink2(Vec2::new(4.0, 2.0)), egui::TextEdit::singleline(&mut text).frame(egui::Frame::NONE).font(font.clone()).text_color(TEXT));
             if resp.has_focus() {
                 d.edit = Some((6, text.clone()));
+                if resp.changed() {
+                    if let Some(c) = parse_hex(&text) {
+                        if c != d.rgb {
+                            d.set_rgb(c);
+                            out = DialogOut::Changed(d.rgb);
+                        }
+                    }
+                }
+                let (enter_k, esc_k) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                if enter_k {
+                    if let Some(c) = parse_hex(&text) {
+                        d.set_rgb(c);
+                        out = DialogOut::Changed(d.rgb);
+                    }
+                    d.edit = None;
+                    resp.surrender_focus();
+                } else if esc_k {
+                    d.edit = None;
+                    resp.surrender_focus();
+                }
             }
             if resp.lost_focus() {
                 if let Some(c) = parse_hex(&text) {
-                    d.set_rgb(c);
-                    out = DialogOut::Changed(d.rgb);
+                    if c != d.rgb {
+                        d.set_rgb(c);
+                        out = DialogOut::Changed(d.rgb);
+                    }
                 }
                 if matches!(d.edit, Some((6, _))) {
                     d.edit = None;
                 }
             }
             if button(ui, Rect::from_min_size(o + Vec2::new(355.0, 363.0), Vec2::new(75.0, 25.0)), "OK") {
+                if let Some((6, ref t)) = d.edit {
+                    if let Some(c) = parse_hex(t) {
+                        d.set_rgb(c);
+                    }
+                }
+                d.edit = None;
                 out = DialogOut::Ok;
             }
             if button(ui, Rect::from_min_size(o + Vec2::new(436.0, 363.0), Vec2::new(75.0, 25.0)), "Cancel") {
@@ -535,13 +581,20 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
 
 pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
     let s = s.trim().trim_start_matches('#');
+    if s.len() == 3 {
+        let v = u32::from_str_radix(s, 16).ok()?;
+        let r = ((v >> 8) & 0xf) as u8;
+        let g = ((v >> 4) & 0xf) as u8;
+        let b = (v & 0xf) as u8;
+        return Some([r * 17, g * 17, b * 17]);
+    }
     (s.len() == 6).then_some(())?;
     let v = u32::from_str_radix(s, 16).ok()?;
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
 /// A Qt spin box: the number (typed into when clicked) and up / down arrows.
-fn spin_box(ui: &mut egui::Ui, rect: Rect, idx: usize, value: i32, max: i32, edit: &mut Option<(usize, String)>) -> Option<i32> {
+pub(crate) fn spin_box(ui: &mut egui::Ui, rect: Rect, idx: usize, value: i32, max: i32, edit: &mut Option<(usize, String)>) -> Option<i32> {
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, FIELD);
     let arrows = Rect::from_min_max(Pos2::new(rect.max.x - 12.0, rect.min.y), rect.max);
@@ -564,12 +617,17 @@ fn spin_box(ui: &mut egui::Ui, rect: Rect, idx: usize, value: i32, max: i32, edi
     let resp = ui.put(field, egui::TextEdit::singleline(&mut text).frame(egui::Frame::NONE).font(FontId::proportional(UI_FONT)).text_color(TEXT));
     if resp.has_focus() {
         *edit = Some((idx, text.clone()));
-        let (wheel, enter) = ui.input(|i| (i.smooth_scroll_delta.y, i.key_pressed(egui::Key::Enter)));
+        let (wheel, enter, esc) = ui.input(|i| (i.smooth_scroll_delta.y, i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if wheel != 0.0 {
             out = Some((value + wheel.signum() as i32).clamp(0, max));
         }
         if enter {
             out = text.trim().parse::<i32>().ok().map(|v| v.clamp(0, max));
+            *edit = None;
+            resp.surrender_focus();
+        } else if esc {
+            *edit = None;
+            resp.surrender_focus();
         }
     }
     if resp.lost_focus() {

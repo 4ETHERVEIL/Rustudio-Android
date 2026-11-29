@@ -40,6 +40,10 @@ pub struct Member {
     pub category: String,
     /// Tagged Hidden or NotBrowsable: never listed in Properties.
     pub hidden: bool,
+    /// API dump ValueType category ("Primitive", "DataType", "Enum", "Class").
+    pub value_type_category: String,
+    /// API dump ValueType name (e.g. "Color3", "GradientType", "float").
+    pub value_type_name: String,
 }
 
 #[derive(Debug, Default)]
@@ -161,6 +165,16 @@ struct RawMember {
     serialization: RawSerialization,
     #[serde(rename = "Category", default)]
     category: Option<String>,
+    #[serde(rename = "ValueType", default)]
+    value_type: Option<RawValueType>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawValueType {
+    #[serde(rename = "Category", default)]
+    category: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -217,7 +231,12 @@ fn build_api(raw: RawDump) -> Option<Api> {
             };
             let read_only = has_tag(&m.tags, "ReadOnly");
             let deprecated = has_tag(&m.tags, "Deprecated");
-            let hidden = has_tag(&m.tags, "Hidden") || has_tag(&m.tags, "NotBrowsable");
+            let unhide_2026 = c.name == "UIGradient" && matches!(mname.as_str(), "Scale" | "TileMode" | "Type");
+            let hidden = !unhide_2026 && (has_tag(&m.tags, "Hidden") || has_tag(&m.tags, "NotBrowsable"));
+            let (vt_cat, vt_name) = match m.value_type {
+                Some(vt) => (vt.category.unwrap_or_default(), vt.name.unwrap_or_default()),
+                None => (String::new(), String::new()),
+            };
             class.order.push(mname.clone());
             class.members.insert(
                 mname,
@@ -229,6 +248,8 @@ fn build_api(raw: RawDump) -> Option<Api> {
                     deprecated,
                     category: m.category.unwrap_or_default(),
                     hidden,
+                    value_type_category: vt_cat,
+                    value_type_name: vt_name,
                 },
             );
         }

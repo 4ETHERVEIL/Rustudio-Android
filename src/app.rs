@@ -2679,7 +2679,7 @@ impl Editor {
         } else if run {
             self.start_run(crate::studio_ui::RunType::Run);
         }
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.props.color_dialog.is_some() || self.props.brick_popup.is_some() || self.props.ribbon_brick.is_some() || self.props.color_seq_dialog.is_some() || self.props.number_seq_dialog.is_some() {
             return;
         }
         // While playing, WASD/Space/etc. belong to the game.

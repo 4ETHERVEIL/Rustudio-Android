@@ -2199,8 +2199,6 @@ impl Walk<'_, '_> {
         };
 
         let items_before = self.items.len();
-        // UIBlur: what's behind, blurred, under the object's own background.
-        self.blur(r, rect, &me);
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
         let mut corner: Option<[f32; 4]> = child_of_class(d, r, "UICorner").map(|c| {
             let short = rect.width().min(rect.height());
@@ -2233,6 +2231,8 @@ impl Walk<'_, '_> {
         if frame_style == 3 {
             corner = Some([8.0 * me.scale; 4]);
         }
+        // UIBlur: what's behind, blurred, under the object's own background (respects UICorner).
+        self.blur(r, rect, corner, &me);
         // UIShadow: the box's drop shadow, under its background.
         self.shadow(r, rect, corner.unwrap_or([0.0; 4]), &me);
         let gradient = child_of_class(d, r, "UIGradient").filter(|g| boolp(d, *g, "Enabled", true));
@@ -2287,7 +2287,7 @@ impl Walk<'_, '_> {
                     raw_th * me.scale
                 };
                 let st = num(d, s, "Transparency", 0.0);
-                let zi = num(d, s, "ZIndex", 1.0) as i32;
+                let zi = num(d, s, "ZIndex", 0.0) as i32;
                 if th > 0.0 && st < 1.0 {
                     border_strokes.push((s, th, st, zi));
                 }

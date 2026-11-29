@@ -856,7 +856,7 @@ impl GradLut {
     fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let raw_scale = num(d, g, "Scale", 1.0);
-        let scale = if raw_scale.is_finite() && raw_scale > 1e-3 { raw_scale } else { 1.0 };
+        let scale = if raw_scale.is_finite() { raw_scale.max(0.001) } else { 1.0 };
         GradLut {
             lut: Arc::new((0..Self::STEPS).map(|i| sample_gradient(d, g, i as f32 / (Self::STEPS - 1) as f32)).collect()),
             rect,
@@ -871,22 +871,26 @@ impl GradLut {
         let u = (p.x - self.rect.center().x) / self.rect.width().max(1e-3) - self.offset[0];
         let v = (p.y - self.rect.center().y) / self.rect.height().max(1e-3) - self.offset[1];
         let raw_t = match self.grad_type {
-            // Radial (1): circular distance from center in shortest-axis units
+            // Radial (1): circular distance from center with radius (w + h) / 4 (Roblox 2026 spec)
             1 => {
                 let w = self.rect.width().max(1e-3);
                 let h = self.rect.height().max(1e-3);
-                let short = w.min(h);
-                let dx = u * w / short;
-                let dy = v * h / short;
-                (dx * dx + dy * dy).sqrt() * 2.0 / self.scale
+                let rad = ((w + h) * 0.25).max(1e-3);
+                let dx = (u * w) / rad;
+                let dy = (v * h) / rad;
+                (dx * dx + dy * dy).sqrt() / self.scale
             }
-            // Elliptical (2): normalized distance from center
-            2 => (u * u + v * v).sqrt() * 2.0 / self.scale,
-            // Conical (3): sweep angle around center
-            3 => {
+            // Conical (2): sweep angle around center (Enum.GradientType.Conical = 2)
+            2 => {
                 let ru = u * self.dir.x + v * self.dir.y;
                 let rv = -u * self.dir.y + v * self.dir.x;
                 (rv.atan2(ru).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU) / self.scale
+            }
+            // Elliptical (3): rotated normalized elliptical distance (Enum.GradientType.Elliptical = 3)
+            3 => {
+                let ru = u * self.dir.x + v * self.dir.y;
+                let rv = -u * self.dir.y + v * self.dir.x;
+                (ru * ru + rv * rv).sqrt() * 2.0 / self.scale
             }
             // Linear (0)
             _ => (u * self.dir.x + v * self.dir.y) / self.scale + 0.5,
@@ -940,31 +944,18 @@ fn recolor_galley(
     Arc::new(g)
 }
 
-/// A UIGradient over a rect: point → (colour, transparency).
-struct Grad<'a> {
-    d: &'a Document,
-    g: Ref,
-    rect: Rect,
-    dir: egui::Vec2,
-    offset: [f32; 2],
+/// A UIGradient over a rect: point → (colour, transparency), supporting
+/// Linear / Radial / Conical / Elliptical `Type`, `Scale`, and `TileMode`.
+struct Grad {
+    lut: GradLut,
 }
 
-impl Grad<'_> {
-    fn new(d: &Document, g: Ref, rect: Rect) -> Grad<'_> {
-        let rot = num(d, g, "Rotation", 0.0).to_radians();
-        Grad {
-            d,
-            g,
-            rect,
-            dir: egui::vec2(rot.cos(), rot.sin()),
-            offset: vec2(d, g, "Offset", [0.0, 0.0]),
-        }
+impl Grad {
+    fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
+        Grad { lut: GradLut::new(d, g, rect) }
     }
     fn at(&self, p: Pos2) -> ([f32; 3], f32) {
-        // Position in the unit square around the centre, minus Offset, along the direction.
-        let u = (p.x - self.rect.center().x) / self.rect.width().max(1e-3) - self.offset[0];
-        let v = (p.y - self.rect.center().y) / self.rect.height().max(1e-3) - self.offset[1];
-        sample_gradient(self.d, self.g, u * self.dir.x + v * self.dir.y + 0.5)
+        self.lut.at(p)
     }
 }
 

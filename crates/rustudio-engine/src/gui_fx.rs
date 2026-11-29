@@ -393,7 +393,7 @@ impl Walk<'_, '_> {
         shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
         let short = rect.width().min(rect.height());
         for sh in shadows {
-            let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
+            let a = (1.0 - num(d, sh, "Transparency", 0.5)).clamp(0.0, 1.0) * me.alpha;
             if a <= 0.0 {
                 continue;
             }
@@ -513,7 +513,7 @@ impl Walk<'_, '_> {
     }
 
     /// A UIBlur child of `host`: the view behind it, blurred.
-    pub(super) fn blur(&mut self, host: Ref, rect: Rect, me: &Down) {
+    pub(super) fn blur(&mut self, host: Ref, rect: Rect, corner: Option<[f32; 4]>, me: &Down) {
         let d = self.input.doc;
         let Some(b) = children(d, host)
             .into_iter()
@@ -527,7 +527,7 @@ impl Walk<'_, '_> {
         // (it shows the 3D view behind it, which changes every frame)
         self.gui.no_cache = Some("uiblur");
         let Some(origin) = self.screen else { return };
-        let radius = match enum_u32(d.prop(b, "Strength")).unwrap_or(2) {
+        let radius = match enum_u32(d.prop(b, "Strength")).unwrap_or(0) {
             0 => 4.0,
             1 => 8.0,
             _ => 16.0,
@@ -566,7 +566,7 @@ impl Walk<'_, '_> {
                     (tint[2] * 255.0) as u8,
                     (a * 255.0) as u8,
                 );
-                let m = quad_mesh(rect, uv, tex, &|_| c, 1);
+                let m = match corner.filter(|r| r.iter().any(|v| *v >= 0.5)) { Some(r) => fill_rounded_aa_mesh(rect, r, 1.0, Some(uv), tex, &|_| c, false), None => quad_mesh(rect, uv, tex, &|_| c, 1) };
                 self.push_item(Shape::Mesh(m.into()), me);
             }
             for (shape, clip, aff, z) in &behind {

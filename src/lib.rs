@@ -76,6 +76,7 @@ pub mod output_panel;
 pub mod props_layout;
 pub mod prop_slider;
 pub mod color_editors;
+pub mod sequence_editors;
 pub mod plugin_host;
 pub mod project;
 pub mod project_config;

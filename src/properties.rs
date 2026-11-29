@@ -67,6 +67,14 @@ pub struct PropertiesState {
     pub ribbon_brick: Option<crate::color_editors::BrickPopup>,
     /// Studio's Select Color dialog, when open.
     pub color_dialog: Option<crate::color_editors::ColorDialog>,
+    /// When `Some`, `color_dialog` edits this Attribute key instead of an instance property.
+    pub color_dialog_attr: Option<String>,
+    /// When `Some`, `brick_popup` edits this Attribute key instead of an instance property.
+    pub brick_popup_attr: Option<String>,
+    /// Studio's ColorSequence gradient editor dialog, when open.
+    pub color_seq_dialog: Option<crate::sequence_editors::ColorSequenceDialog>,
+    /// Studio's NumberSequence curve editor dialog, when open.
+    pub number_seq_dialog: Option<crate::sequence_editors::NumberSequenceDialog>,
     /// The dialog's 16 custom colours (kept for the session, as Qt does).
     pub custom_colors: [Option<[u8; 3]>; 16],
     /// A slider being dragged: the property and the values before.
@@ -94,17 +102,29 @@ enum AttrKind {
     String,
     Number,
     Boolean,
+    Vector2,
     Vector3,
+    UDim,
+    UDim2,
     Color3,
+    BrickColor,
+    ColorSequence,
+    NumberSequence,
 }
 
 impl AttrKind {
-    const ALL: [AttrKind; 5] = [
+    const ALL: [AttrKind; 11] = [
         AttrKind::String,
         AttrKind::Number,
         AttrKind::Boolean,
+        AttrKind::Vector2,
         AttrKind::Vector3,
+        AttrKind::UDim,
+        AttrKind::UDim2,
         AttrKind::Color3,
+        AttrKind::BrickColor,
+        AttrKind::ColorSequence,
+        AttrKind::NumberSequence,
     ];
 
     fn label(self) -> &'static str {
@@ -112,8 +132,14 @@ impl AttrKind {
             AttrKind::String => "String",
             AttrKind::Number => "Number",
             AttrKind::Boolean => "Boolean",
+            AttrKind::Vector2 => "Vector2",
             AttrKind::Vector3 => "Vector3",
+            AttrKind::UDim => "UDim",
+            AttrKind::UDim2 => "UDim2",
             AttrKind::Color3 => "Color3",
+            AttrKind::BrickColor => "BrickColor",
+            AttrKind::ColorSequence => "ColorSequence",
+            AttrKind::NumberSequence => "NumberSequence",
         }
     }
 
@@ -122,8 +148,24 @@ impl AttrKind {
             AttrKind::String => Variant::String(String::new()),
             AttrKind::Number => Variant::Float64(0.0),
             AttrKind::Boolean => Variant::Bool(false),
+            AttrKind::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
             AttrKind::Vector3 => Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)),
+            AttrKind::UDim => Variant::UDim(UDim::new(0.0, 0)),
+            AttrKind::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
             AttrKind::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+            AttrKind::BrickColor => Variant::BrickColor(BrickColor::MediumStoneGrey),
+            AttrKind::ColorSequence => Variant::ColorSequence(ColorSequence {
+                keypoints: vec![
+                    ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                    ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                ],
+            }),
+            AttrKind::NumberSequence => Variant::NumberSequence(NumberSequence {
+                keypoints: vec![
+                    NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                    NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
+                ],
+            }),
         }
     }
 }
@@ -162,8 +204,16 @@ fn number_like(like: &Variant, x: f64) -> Variant {
 
 /// `rgb` in the same colour type as `like` (Color3uint8 for parts).
 fn color_variant(like: &Variant, c: [u8; 3]) -> Variant {
+    let c3 = Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     match like {
-        Variant::Color3(_) => Variant::Color3(Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0)),
+        Variant::Color3(_) => Variant::Color3(c3),
+        Variant::BrickColor(_) => Variant::BrickColor(nearest_brick(c)),
+        Variant::ColorSequence(_) => Variant::ColorSequence(ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, c3),
+                ColorSequenceKeypoint::new(1.0, c3),
+            ],
+        }),
         _ => Variant::Color3uint8(Color3uint8::new(c[0], c[1], c[2])),
     }
 }
@@ -283,7 +333,7 @@ const FONT_FAMILIES: &[(&str, &str)] = &[
     ("SourceSansPro", "Source Sans Pro"),
     ("GothamSSm", "Montserrat"),
     ("LegacyArial", "Legacy"),
-    ("Arial", "Arial"),
+    ("Arimo", "Arial"),
     ("FredokaOne", "Fredoka One"),
     ("HighwayGothic", "Highway Gothic"),
     ("Nunito", "Nunito"),
@@ -295,8 +345,8 @@ const FONT_FAMILIES: &[(&str, &str)] = &[
     ("Merriweather", "Merriweather"),
     ("Kalam", "Kalam"),
     ("Bangers", "Bangers"),
-    ("Cartoon", "Cartoon"),
-    ("Code", "Code"),
+    ("ComicNeueAngular", "Cartoon"),
+    ("Inconsolata", "Code"),
     ("Creepster", "Creepster"),
     ("LuckiestGuy", "Luckiest Guy"),
     ("PermanentMarker", "Permanent Marker"),
@@ -1251,6 +1301,8 @@ impl Editor {
                     // Studio's palette popup (crate::color_editors).
                     Self::value_label(p, tv, &text, label_color);
                     if clicked_value {
+                        self.props.ribbon_brick = None;
+                        self.props.brick_popup_attr = None;
                         self.props.brick_popup = Some(crate::color_editors::BrickPopup {
                             prop: name.to_string(),
                             origin: v.left_bottom() + Vec2::new(0.0, 1.0),
@@ -1259,9 +1311,10 @@ impl Editor {
                         });
                     }
                 } else {
-                    // The swatch opens Studio's Select Color dialog; the text
-                    // edits "r, g, b" (as Studio's row editor does).
-                    let on_swatch = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x);
+                    // On Android/touch, tapping anywhere on the color value opens the
+                    // color picker directly (no raw RGB typing); desktop keeps swatch -> picker, text -> edit.
+                    let on_swatch = cfg!(target_os = "android")
+                        || resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x + 8.0);
                     if clicked_value && on_swatch {
                         self.open_color_dialog(name, rgb);
                     }
@@ -1283,6 +1336,70 @@ impl Editor {
                         if let Some(n) = parse_nums(&t, 3) {
                             let c = [n[0].clamp(0.0, 255.0) as u8, n[1].clamp(0.0, 255.0) as u8, n[2].clamp(0.0, 255.0) as u8];
                             edits.push(Edit::Prop(name.to_string(), color_variant(&value, c)));
+                        }
+                    }
+                }
+            }
+            Variant::ColorSequence(cs) => {
+                let dots_w = 20.0;
+                let bar = Rect::from_min_max(
+                    Pos2::new(v.min.x + 2.0, v.center().y - 6.0),
+                    Pos2::new((v.max.x - dots_w - 4.0).max(v.min.x + 24.0), v.center().y + 6.0),
+                );
+                let dots = Rect::from_min_max(Pos2::new(v.max.x - dots_w, v.min.y), v.max);
+                if mixed {
+                    p.ui.painter().rect_filled(bar, 1.0, BOX_OFF);
+                    p.ui.painter().text(bar.center(), egui::Align2::CENTER_CENTER, MIXED_LABEL, FontId::proportional(11.0), MIXED_COLOR);
+                } else {
+                    crate::sequence_editors::paint_color_gradient(p.ui.painter(), bar, &cs.keypoints);
+                }
+                p.ui.painter().rect_stroke(bar, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
+                if !ro {
+                    rustudio_engine::ti::paint(p.ui.painter(), Rect::from_center_size(dots.center(), Vec2::splat(13.0)), "dots", TEXT);
+                    if clicked_value {
+                        self.open_color_seq_dialog(name, None, cs.clone());
+                    }
+                }
+            }
+            Variant::NumberSequence(ns) => {
+                let spec = crate::sequence_editors::NumberSeqSpec::for_prop(class, name);
+                let dots_w = 20.0;
+                let spark_w = 44.0_f32.min((v.width() - dots_w - 16.0).max(0.0));
+                let spark = Rect::from_min_max(
+                    Pos2::new(v.min.x + 2.0, v.center().y - 6.0),
+                    Pos2::new(v.min.x + 2.0 + spark_w, v.center().y + 6.0),
+                );
+                let dots = Rect::from_min_max(Pos2::new(v.max.x - dots_w, v.min.y), v.max);
+                let tv = Rect::from_min_max(Pos2::new(spark.max.x + 5.0, v.min.y), Pos2::new(dots.min.x - 2.0, v.max.y));
+                if spark_w >= 16.0 {
+                    crate::sequence_editors::paint_number_sparkline(p.ui.painter(), spark, &ns.keypoints, spec);
+                }
+                let shown = if mixed { MIXED_LABEL.to_string() } else { value_text(&self.game.doc, &value) };
+                let label_color = if ro { READ_ONLY } else if mixed { MIXED_COLOR } else { color };
+                if ro {
+                    Self::value_label(p, tv, &shown, label_color);
+                } else {
+                    rustudio_engine::ti::paint(p.ui.painter(), Rect::from_center_size(dots.center(), Vec2::splat(13.0)), "dots", TEXT);
+                    let open_modal = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x || q.x >= dots.min.x);
+                    if clicked_value && open_modal {
+                        self.open_number_seq_dialog(name, None, spec, ns.clone());
+                    }
+                    let editing = self.props.editing.as_ref().is_some_and(|(k, _)| k == name);
+                    if !editing {
+                        Self::value_label(p, tv, &shown, label_color);
+                    }
+                    if let Some(t) = self.text_cell_ex(
+                        p,
+                        name,
+                        if editing { tv } else { Rect::NOTHING },
+                        &shown,
+                        if mixed { "" } else { shown.as_str() },
+                        label_color,
+                        false,
+                        clicked_value && !open_modal,
+                    ) {
+                        if let Some(nv) = parse_like(&value, &t) {
+                            edits.push(Edit::Prop(name.to_string(), nv));
                         }
                     }
                 }
@@ -1872,8 +1989,7 @@ impl Editor {
                             | Variant::Vector3int16(_)
                             | Variant::NumberRange(_)
                             | Variant::Rect(_)
-                            | Variant::NumberSequence(_)
-                            | Variant::ColorSequence(_)
+                            // NumberSequence & ColorSequence have dedicated visual editors above
                             | Variant::ContentId(_)
                             | Variant::Content(_)
                     );
@@ -2082,8 +2198,101 @@ impl Editor {
 
     /// Opens Studio's Select Color dialog for `prop` on the selection.
     pub fn open_color_dialog(&mut self, prop: &str, rgb: [u8; 3]) {
-        let originals = self.game.doc.selection.iter().filter_map(|r| self.game.doc.prop(*r, prop).map(|v| (*r, v))).collect();
+        self.props.color_dialog_attr = None;
+        let originals = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .filter_map(|&r| {
+                let class = self.game.doc.class_of(r)?;
+                self.read_prop_value(r, class.as_str(), prop).map(|v| (r, v))
+            })
+            .collect();
         self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
+    }
+
+    pub fn open_attr_color_dialog(&mut self, attr_key: &str, rgb: [u8; 3]) {
+        self.props.color_dialog_attr = Some(attr_key.to_string());
+        let originals = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .map(|&r| {
+                let attrs = match self.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => Variant::Attributes(a),
+                    _ => Variant::Attributes(Attributes::new()),
+                };
+                (r, attrs)
+            })
+            .collect();
+        self.props.color_dialog = Some(crate::color_editors::ColorDialog::new("Attributes", originals, rgb, self.game.frame_no));
+    }
+
+    pub fn open_color_seq_dialog(&mut self, prop: &str, attr_key: Option<String>, initial: ColorSequence) {
+        let originals: Vec<(Ref, Variant)> = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .filter_map(|&r| {
+                if attr_key.is_some() {
+                    let attrs = match self.game.doc.prop(r, "Attributes") {
+                        Some(Variant::Attributes(a)) => Variant::Attributes(a),
+                        _ => Variant::Attributes(Attributes::new()),
+                    };
+                    Some((r, attrs))
+                } else {
+                    let class = self.game.doc.class_of(r)?;
+                    self.read_prop_value(r, class.as_str(), prop).map(|v| (r, v))
+                }
+            })
+            .collect();
+        let target_prop = if attr_key.is_some() { "Attributes" } else { prop };
+        self.props.color_seq_dialog = Some(crate::sequence_editors::ColorSequenceDialog::new(
+            target_prop,
+            attr_key,
+            originals,
+            initial,
+            self.game.frame_no,
+        ));
+    }
+
+    pub fn open_number_seq_dialog(
+        &mut self,
+        prop: &str,
+        attr_key: Option<String>,
+        spec: crate::sequence_editors::NumberSeqSpec,
+        initial: NumberSequence,
+    ) {
+        let originals: Vec<(Ref, Variant)> = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .filter_map(|&r| {
+                if attr_key.is_some() {
+                    let attrs = match self.game.doc.prop(r, "Attributes") {
+                        Some(Variant::Attributes(a)) => Variant::Attributes(a),
+                        _ => Variant::Attributes(Attributes::new()),
+                    };
+                    Some((r, attrs))
+                } else {
+                    let class = self.game.doc.class_of(r)?;
+                    self.read_prop_value(r, class.as_str(), prop).map(|v| (r, v))
+                }
+            })
+            .collect();
+        let target_prop = if attr_key.is_some() { "Attributes" } else { prop };
+        self.props.number_seq_dialog = Some(crate::sequence_editors::NumberSequenceDialog::new(
+            target_prop,
+            attr_key,
+            spec,
+            originals,
+            initial,
+            self.game.frame_no,
+        ));
     }
 
     /// The BrickColor popup and the Select Color dialog, when open.
@@ -2105,13 +2314,22 @@ impl Editor {
             match brick_popup_ui(ctx, &mut pop, current, self.game.frame_no) {
                 BrickPick::None => self.props.brick_popup = Some(pop),
                 BrickPick::Close => {}
-                BrickPick::Picked(b) => edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b))),
+                BrickPick::Picked(b) => {
+                    if let Some(attr_k) = self.props.brick_popup_attr.take() {
+                        edits.push(Edit::SetAttr(attr_k, Variant::BrickColor(b)));
+                    } else {
+                        edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b)));
+                    }
+                }
                 BrickPick::MoreColors => {
-                    // Studio's More Colors opens the colour dialog on Color.
                     let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
-                    let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
-                    let prop = prop.to_string();
-                    self.open_color_dialog(&prop, rgb);
+                    if let Some(attr_k) = self.props.brick_popup_attr.take() {
+                        self.open_attr_color_dialog(&attr_k, rgb);
+                    } else {
+                        let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
+                        let prop = prop.to_string();
+                        self.open_color_dialog(&prop, rgb);
+                    }
                 }
             }
         }
@@ -2120,28 +2338,136 @@ impl Editor {
             let mut custom = self.props.custom_colors;
             let out = color_dialog_ui(ctx, &mut d, &mut custom, self.game.frame_no);
             self.props.custom_colors = custom;
+            let attr_key = self.props.color_dialog_attr.clone();
+            let make_val = |old: &Variant, c: [u8; 3]| -> Variant {
+                if let Some(ref key) = attr_key {
+                    let mut attrs = match old {
+                        Variant::Attributes(a) => a.clone(),
+                        _ => Attributes::new(),
+                    };
+                    let prev = attrs.get(key.as_str()).cloned().unwrap_or(Variant::Color3(Color3::new(1.0, 1.0, 1.0)));
+                    attrs.insert(key.clone(), color_variant(&prev, c));
+                    Variant::Attributes(attrs)
+                } else {
+                    color_variant(old, c)
+                }
+            };
             match out {
                 DialogOut::None => self.props.color_dialog = Some(d),
                 DialogOut::Changed(c) => {
-                    // Live, as Studio: the part changes while the dialog is open.
                     for (r, old) in &d.originals {
-                        self.game.doc.set_prop_live(*r, ustr(&d.prop), color_variant(old, c));
+                        self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, c));
                     }
                     self.props.color_dialog = Some(d);
                 }
                 DialogOut::Ok => {
-                    // Every live change of the dialog becomes one undo step.
+                    let label = match &attr_key {
+                        Some(k) => format!("Set Attribute {k}"),
+                        None => format!("Set {}", d.prop),
+                    };
                     let changes: Vec<_> = d
                         .originals
                         .iter()
-                        .map(|(r, old)| (*r, ustr(&d.prop), Some(old.clone()), color_variant(old, d.rgb)))
+                        .map(|(r, old)| (*r, ustr(&d.prop), Some(old.clone()), make_val(old, d.rgb)))
                         .collect();
                     for (r, n, _, v) in &changes {
                         self.game.doc.set_prop_live(*r, *n, v.clone());
                     }
-                    self.game.doc.record_props(&format!("Set {}", d.prop), changes);
+                    self.game.doc.record_props(&label, changes);
+                    self.props.color_dialog_attr = None;
                 }
                 DialogOut::Cancel => {
+                    for (r, old) in &d.originals {
+                        self.game.doc.set_prop_live(*r, ustr(&d.prop), old.clone());
+                    }
+                    self.props.color_dialog_attr = None;
+                }
+            }
+        }
+        if let Some(mut d) = self.props.color_seq_dialog.take() {
+            use crate::sequence_editors::{color_sequence_dialog_ui, ColorSeqOut};
+            let out = color_sequence_dialog_ui(ctx, &mut d, self.game.frame_no);
+            let make_val = |old: &Variant, seq: &ColorSequence| -> Variant {
+                if let Some(ref key) = d.attr_key {
+                    let mut attrs = match old {
+                        Variant::Attributes(a) => a.clone(),
+                        _ => Attributes::new(),
+                    };
+                    attrs.insert(key.clone(), Variant::ColorSequence(seq.clone()));
+                    Variant::Attributes(attrs)
+                } else {
+                    Variant::ColorSequence(seq.clone())
+                }
+            };
+            match out {
+                ColorSeqOut::None => self.props.color_seq_dialog = Some(d),
+                ColorSeqOut::Changed(seq) => {
+                    for (r, old) in &d.originals {
+                        self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, &seq));
+                    }
+                    self.props.color_seq_dialog = Some(d);
+                }
+                ColorSeqOut::Ok(seq) => {
+                    let label = match &d.attr_key {
+                        Some(k) => format!("Set Attribute {k}"),
+                        None => format!("Set {}", d.prop),
+                    };
+                    let changes: Vec<_> = d
+                        .originals
+                        .iter()
+                        .map(|(r, old)| (*r, ustr(&d.prop), Some(old.clone()), make_val(old, &seq)))
+                        .collect();
+                    for (r, n, _, v) in &changes {
+                        self.game.doc.set_prop_live(*r, *n, v.clone());
+                    }
+                    self.game.doc.record_props(&label, changes);
+                }
+                ColorSeqOut::Cancel => {
+                    for (r, old) in &d.originals {
+                        self.game.doc.set_prop_live(*r, ustr(&d.prop), old.clone());
+                    }
+                }
+            }
+        }
+        if let Some(mut d) = self.props.number_seq_dialog.take() {
+            use crate::sequence_editors::{number_sequence_dialog_ui, NumberSeqOut};
+            let out = number_sequence_dialog_ui(ctx, &mut d, self.game.frame_no);
+            let make_val = |old: &Variant, seq: &NumberSequence| -> Variant {
+                if let Some(ref key) = d.attr_key {
+                    let mut attrs = match old {
+                        Variant::Attributes(a) => a.clone(),
+                        _ => Attributes::new(),
+                    };
+                    attrs.insert(key.clone(), Variant::NumberSequence(seq.clone()));
+                    Variant::Attributes(attrs)
+                } else {
+                    Variant::NumberSequence(seq.clone())
+                }
+            };
+            match out {
+                NumberSeqOut::None => self.props.number_seq_dialog = Some(d),
+                NumberSeqOut::Changed(seq) => {
+                    for (r, old) in &d.originals {
+                        self.game.doc.set_prop_live(*r, ustr(&d.prop), make_val(old, &seq));
+                    }
+                    self.props.number_seq_dialog = Some(d);
+                }
+                NumberSeqOut::Ok(seq) => {
+                    let label = match &d.attr_key {
+                        Some(k) => format!("Set Attribute {k}"),
+                        None => format!("Set {}", d.prop),
+                    };
+                    let changes: Vec<_> = d
+                        .originals
+                        .iter()
+                        .map(|(r, old)| (*r, ustr(&d.prop), Some(old.clone()), make_val(old, &seq)))
+                        .collect();
+                    for (r, n, _, v) in &changes {
+                        self.game.doc.set_prop_live(*r, *n, v.clone());
+                    }
+                    self.game.doc.record_props(&label, changes);
+                }
+                NumberSeqOut::Cancel => {
                     for (r, old) in &d.originals {
                         self.game.doc.set_prop_live(*r, ustr(&d.prop), old.clone());
                     }
@@ -2595,6 +2921,11 @@ impl Editor {
                     p.ui.painter().rect_filled(sw, 1.0, if mixed { BOX_OFF } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
                     p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
+                    let on_swatch = cfg!(target_os = "android")
+                        || resp.interact_pointer_pos().is_some_and(|q| q.x >= val_rect.min.x && q.x < tv.min.x + 8.0);
+                    if clicked_val && on_swatch {
+                        self.open_attr_color_dialog(&k, rgb);
+                    }
                     let shown = if mixed { MIXED_LABEL.to_string() } else { format!("[{}, {}, {}]", rgb[0], rgb[1], rgb[2]) };
                     let plain = if mixed { String::new() } else { format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]) };
                     let col = if mixed { MIXED_COLOR } else { TEXT };
@@ -2610,7 +2941,7 @@ impl Editor {
                         &plain,
                         col,
                         false,
-                        clicked_val,
+                        clicked_val && !on_swatch,
                     ) {
                         if let Some(n) = parse_nums(&t, 3) {
                             let nc = Color3::new(
@@ -2620,6 +2951,57 @@ impl Editor {
                             );
                             edits.push(Edit::SetAttr(k, Variant::Color3(nc)));
                         }
+                    }
+                }
+                Variant::BrickColor(b) => {
+                    let rgb = rustudio_render::scene::brick_rgb(*b);
+                    let sw = Rect::from_min_size(Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0), Vec2::splat(12.0));
+                    p.ui.painter().rect_filled(sw, 1.0, if mixed { BOX_OFF } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
+                    p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
+                    let shown = if mixed { MIXED_LABEL.to_string() } else { b.to_string() };
+                    Self::value_label(p, tv, &shown, if mixed { MIXED_COLOR } else { TEXT });
+                    if clicked_val {
+                        self.props.ribbon_brick = None;
+                        self.props.brick_popup_attr = Some(k.clone());
+                        self.props.brick_popup = Some(crate::color_editors::BrickPopup {
+                            prop: "Attributes".to_string(),
+                            origin: val_rect.left_bottom() + Vec2::new(0.0, 1.0),
+                            opened_frame: self.game.frame_no,
+                            hovered: None,
+                        });
+                    }
+                }
+                Variant::ColorSequence(cs) => {
+                    let dots_w = 20.0;
+                    let bar = Rect::from_min_max(
+                        Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0),
+                        Pos2::new((val_rect.max.x - dots_w - 4.0).max(val_rect.min.x + 24.0), val_rect.center().y + 6.0),
+                    );
+                    let dots = Rect::from_min_max(Pos2::new(val_rect.max.x - dots_w, val_rect.min.y), val_rect.max);
+                    if mixed {
+                        p.ui.painter().rect_filled(bar, 1.0, BOX_OFF);
+                    } else {
+                        crate::sequence_editors::paint_color_gradient(p.ui.painter(), bar, &cs.keypoints);
+                    }
+                    p.ui.painter().rect_stroke(bar, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
+                    rustudio_engine::ti::paint(p.ui.painter(), Rect::from_center_size(dots.center(), Vec2::splat(13.0)), "dots", TEXT);
+                    if clicked_val {
+                        self.open_color_seq_dialog("Attributes", Some(k.clone()), cs.clone());
+                    }
+                }
+                Variant::NumberSequence(ns) => {
+                    let spec = crate::sequence_editors::NumberSeqSpec { min_v: 0.0, max_v: 1.0, allow_envelope: true };
+                    let dots_w = 20.0;
+                    let bar = Rect::from_min_max(
+                        Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0),
+                        Pos2::new((val_rect.max.x - dots_w - 4.0).max(val_rect.min.x + 24.0), val_rect.center().y + 6.0),
+                    );
+                    let dots = Rect::from_min_max(Pos2::new(val_rect.max.x - dots_w, val_rect.min.y), val_rect.max);
+                    crate::sequence_editors::paint_number_sparkline(p.ui.painter(), bar, &ns.keypoints, spec);
+                    rustudio_engine::ti::paint(p.ui.painter(), Rect::from_center_size(dots.center(), Vec2::splat(13.0)), "dots", TEXT);
+                    if clicked_val {
+                        self.open_number_seq_dialog("Attributes", Some(k.clone()), spec, ns.clone());
                     }
                 }
                 Variant::Vector3(v3) => {
@@ -2662,6 +3044,15 @@ impl Editor {
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
         for e in edits {
             match e {
+                Edit::Prop(name, v) if name == "CornerRadius" && self.game.doc.class_of(first).as_deref() == Some("UICorner") => {
+                    let mut batch = Vec::new();
+                    for &r in sel {
+                        for prop in ["CornerRadius", "TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"] {
+                            batch.push((r, ustr(prop), v.clone()));
+                        }
+                    }
+                    self.game.doc.set_props("Set CornerRadius", batch, None);
+                }
                 Edit::Prop(name, v) if name == "Name" => {
                     if let Variant::String(n) = v {
                         let n = n.trim().to_string();
@@ -2933,59 +3324,128 @@ impl Editor {
 /// database (IgnoreGuiInset, AbsoluteSize…): the empty value of its type.
 fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
     use rbx_dom_weak::types::VariantType as T;
+    // Specific 2026 Studio defaults for post-0.741 UI properties
+    match (class, prop) {
+        ("UIGradient", "Scale") => return Some(Variant::Float32(1.0)),
+        ("UIGradient", "Type") | ("UIGradient", "TileMode") => return Some(Variant::Enum(Enum::from_u32(0))),
+        ("UIBlur", "Enabled") => return Some(Variant::Bool(true)),
+        ("UIBlur", "Color") => return Some(Variant::Color3(Color3::new(1.0, 1.0, 1.0))),
+        ("UIBlur", "Strength") => return Some(Variant::Enum(Enum::from_u32(0))),
+        ("UIBlur", "Transparency") => return Some(Variant::Float32(0.0)),
+        ("UIShadow", "Enabled") | ("UIShadow", "ShowBehindParent") => return Some(Variant::Bool(true)),
+        ("UIShadow", "Transparency") => return Some(Variant::Float32(0.5)),
+        ("UIShadow", "BlurRadius") => return Some(Variant::UDim(UDim::new(0.0, 8))),
+        ("UIShadow", "Offset") => return Some(Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 4)))),
+        _ => {}
+    }
     let db = doc::db();
-    let desc = db.classes.get(class)?;
-    let ty = db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
-        rbx_reflection::DataType::Value(t) => Some(*t),
-        _ => None,
-    })?;
-    Some(match ty {
-        T::Bool => Variant::Bool(false),
-        T::Float32 => Variant::Float32(0.0),
-        T::Float64 => Variant::Float64(0.0),
-        T::Int32 => Variant::Int32(0),
-        T::Int64 => Variant::Int64(0),
-        T::String => Variant::String(String::new()),
-        T::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
-        T::Vector3 => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
-        T::Vector2int16 => Variant::Vector2int16(Vector2int16::new(0, 0)),
-        T::Vector3int16 => Variant::Vector3int16(Vector3int16::new(0, 0, 0)),
-        T::UDim => Variant::UDim(UDim::new(0.0, 0)),
-        T::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
-        T::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
-        T::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
-        T::CFrame => Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
-        T::OptionalCFrame => Variant::OptionalCFrame(None),
-        T::NumberSequence => Variant::NumberSequence(NumberSequence {
-            keypoints: vec![
-                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
-                NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
-            ],
-        }),
-        T::ColorSequence => Variant::ColorSequence(ColorSequence {
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(ty) = db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
+            rbx_reflection::DataType::Value(t) => Some(*t),
+            _ => None,
+        }) {
+            return Some(match ty {
+                T::Bool => Variant::Bool(false),
+                T::Float32 => Variant::Float32(0.0),
+                T::Float64 => Variant::Float64(0.0),
+                T::Int32 => Variant::Int32(0),
+                T::Int64 => Variant::Int64(0),
+                T::String => Variant::String(String::new()),
+                T::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+                T::Color3uint8 => Variant::Color3uint8(Color3uint8::new(255, 255, 255)),
+                T::BrickColor => Variant::BrickColor(BrickColor::MediumStoneGrey),
+                T::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
+                T::Vector3 => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+                T::Vector2int16 => Variant::Vector2int16(Vector2int16::new(0, 0)),
+                T::Vector3int16 => Variant::Vector3int16(Vector3int16::new(0, 0, 0)),
+                T::UDim => Variant::UDim(UDim::new(0.0, 0)),
+                T::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+                T::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
+                T::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
+                T::CFrame => Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
+                T::OptionalCFrame => Variant::OptionalCFrame(None),
+                T::NumberSequence => Variant::NumberSequence(NumberSequence {
+                    keypoints: vec![
+                        NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                        NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
+                    ],
+                }),
+                T::ColorSequence => Variant::ColorSequence(ColorSequence {
+                    keypoints: vec![
+                        ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                        ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                    ],
+                }),
+                T::Faces => Variant::Faces(Faces::empty()),
+                T::Axes => Variant::Axes(Axes::empty()),
+                T::Font => Variant::Font(Font::new("rbxasset://fonts/families/SourceSansPro.json", FontWeight::Regular, FontStyle::Normal)),
+                T::Ref => Variant::Ref(Ref::none()),
+                T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
+                T::ContentId => Variant::ContentId(String::new().into()),
+                _ => return None,
+            });
+        }
+    }
+    // Fallback to Studio 0.744 api-dump.json for newer classes/properties (UIBlur, UIGradient 2026 props, etc.)
+    let api = rustudio_core::api::get()?;
+    let (_, m) = api.lookup(class, prop)?;
+    if m.value_type_category == "Enum" {
+        return Some(Variant::Enum(Enum::from_u32(0)));
+    }
+    if m.value_type_category == "Class" {
+        return Some(Variant::Ref(Ref::none()));
+    }
+    Some(match m.value_type_name.as_str() {
+        "bool" => Variant::Bool(false),
+        "float" => Variant::Float32(0.0),
+        "double" => Variant::Float64(0.0),
+        "int" => Variant::Int32(0),
+        "int64" => Variant::Int64(0),
+        "string" => Variant::String(String::new()),
+        "Color3" => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+        "BrickColor" => Variant::BrickColor(BrickColor::MediumStoneGrey),
+        "Vector2" => Variant::Vector2(Vector2::new(0.0, 0.0)),
+        "Vector3" => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+        "UDim" => Variant::UDim(UDim::new(0.0, 0)),
+        "UDim2" => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+        "NumberRange" => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
+        "Rect" => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
+        "ColorSequence" => Variant::ColorSequence(ColorSequence {
             keypoints: vec![
                 ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
                 ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
             ],
         }),
-        T::Faces => Variant::Faces(Faces::empty()),
-        T::Axes => Variant::Axes(Axes::empty()),
-        T::Font => Variant::Font(Font::new("rbxasset://fonts/families/SourceSansPro.json", FontWeight::Regular, FontStyle::Normal)),
-        T::Ref => Variant::Ref(Ref::none()),
-        T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
-        T::ContentId => Variant::ContentId(String::new().into()),
+        "NumberSequence" => Variant::NumberSequence(NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
+            ],
+        }),
+        "Font" => Variant::Font(Font::new("rbxasset://fonts/families/SourceSansPro.json", FontWeight::Regular, FontStyle::Normal)),
+        "Content" => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
+        "ContentId" => Variant::ContentId(String::new().into()),
         _ => return None,
     })
 }
 
-/// The enum type of `class.prop` from the reflection database.
+/// The enum type of `class.prop` from the reflection database, falling back to Studio 0.744 api-dump.json.
 fn enum_type_of(class: &str, prop: &str) -> Option<String> {
     let db = doc::db();
-    let desc = db.classes.get(class)?;
-    db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
-        rbx_reflection::DataType::Enum(e) => Some(e.to_string()),
-        _ => None,
-    })
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(e) = db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
+            rbx_reflection::DataType::Enum(e) => Some(e.to_string()),
+            _ => None,
+        }) {
+            return Some(e);
+        }
+    }
+    let api = rustudio_core::api::get()?;
+    let (_, m) = api.lookup(class, prop)?;
+    if m.value_type_category == "Enum" && !m.value_type_name.is_empty() {
+        return Some(m.value_type_name.clone());
+    }
+    None
 }
 
 /// Parses typed text back into a value of the same kind.

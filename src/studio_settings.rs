@@ -961,6 +961,85 @@ impl Dialog {
             (Kind::ReadOnly, _) => {
                 p.text(Pos2::new(vx + 3.0, r.center().y), egui::Align2::LEFT_CENTER, shown(d, &v), font.clone(), c::TEXT_DIM);
             }
+            (Kind::Color, Val::Color(cv)) => {
+                let sw = Rect::from_center_size(Pos2::new(vx + 8.0, r.center().y), Vec2::splat(12.0));
+                let mut srgb = color32(*cv);
+                p.rect_filled(sw, 2.0, srgb);
+                p.rect_stroke(sw, 2.0, egui::Stroke::new(1.0, c::TEXT_DIM), egui::StrokeKind::Inside);
+                let sw_hit = sw.expand(4.0);
+                let sw_resp = ui
+                    .interact(sw_hit, egui::Id::new(("studio_settings_swatch", i)), Sense::click())
+                    .on_hover_text("Pick color");
+                let pop_id = egui::Id::new(("studio_settings_color_popup", i));
+                if sw_resp.clicked() {
+                    self.editing = None;
+                    egui::Popup::toggle_id(ui.ctx(), pop_id);
+                }
+                let mut picked: Option<[f32; 3]> = None;
+                egui::Popup::new(
+                    pop_id,
+                    ui.ctx().clone(),
+                    egui::PopupAnchor::Position(sw.left_bottom() + Vec2::new(0.0, 2.0)),
+                    ui.layer_id(),
+                )
+                .kind(egui::PopupKind::Popup)
+                .open_memory(None)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .frame(egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(8)))
+                .show(|ui| {
+                    if egui::color_picker::color_picker_color32(
+                        ui,
+                        &mut srgb,
+                        egui::color_picker::Alpha::Opaque,
+                    ) {
+                        picked = Some([
+                            srgb.r() as f32 / 255.0,
+                            srgb.g() as f32 / 255.0,
+                            srgb.b() as f32 / 255.0,
+                        ]);
+                    }
+                });
+                if let Some(rgb) = picked {
+                    set(d.class, d.prop, Val::Color(rgb));
+                }
+                let tx = vx + 19.0;
+                let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == i);
+                if editing {
+                    let er = Rect::from_min_max(
+                        Pos2::new(tx - 2.0, inner.min.y + 1.0),
+                        Pos2::new(inner.max.x - 2.0, inner.max.y - 1.0),
+                    );
+                    let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+                    let id = egui::Id::new(("studio_settings_edit", i));
+                    let te = ui.put(
+                        er,
+                        egui::TextEdit::singleline(&mut text)
+                            .id(id)
+                            .font(font.clone())
+                            .margin(egui::Margin::symmetric(2, 1)),
+                    );
+                    if !te.has_focus() && !te.lost_focus() {
+                        te.request_focus();
+                    }
+                    let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                    if esc {
+                        self.editing = None;
+                    } else if te.lost_focus() || enter {
+                        if let Some(nv) = parse(d, &text) {
+                            set(d.class, d.prop, nv);
+                        }
+                        self.editing = None;
+                    } else {
+                        self.editing = Some((i, text));
+                    }
+                } else {
+                    p.text(Pos2::new(tx, r.center().y), egui::Align2::LEFT_CENTER, shown(d, &v), font.clone(), tc);
+                    if vresp.clicked() && !sw_resp.hovered() {
+                        self.editing = Some((i, shown(d, &v)));
+                    }
+                }
+            }
             _ => {
                 // Typed values: the text, or a line edit while editing.
                 let mut tx = vx + 3.0;

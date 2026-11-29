@@ -990,11 +990,26 @@ impl Editor {
     /// A ribbon button whose drop-down inserts one of `classes` into the selection.
     fn class_menu_button(&mut self, ui: &mut egui::Ui, icon: &str, label: &str, action: &str, classes: &[&str], act: &mut Option<String>) {
         let (enabled, _) = self.action_state(action);
-        let resp = ribbon_button(ui, icon, label, false, enabled);
-        // Draw small dropdown chevron on the right edge so users see it opens a menu.
+        let font = egui::FontId::proportional(11.5);
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::TEXT).size().x);
+        let chev_w = 14.0;
+        let w = (tw + 10.0 + chev_w).max(58.0);
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), sense);
+        let p = ui.painter();
+        if enabled && resp.hovered() {
+            p.rect_filled(r, 4.0, theme::HOVER_BG);
+        }
+        let content_cx = r.left() + (r.width() - chev_w) * 0.5;
+        let icon_r = Rect::from_center_size(egui::pos2(content_cx, r.center().y - 8.0), Vec2::splat(24.0));
+        let icon_color = ribbon_icon_color(icon);
+        let icon_color = if enabled { icon_color } else { icon_color.gamma_multiply(0.55) };
+        rustudio_engine::ti::paint(p, icon_r, icon, icon_color);
+        let text_col = if enabled { theme::TEXT } else { theme::TEXT_DIM.gamma_multiply(0.8) };
+        p.text(egui::pos2(content_cx, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, text_col);
         let chev_col = if enabled { theme::TEXT_DIM } else { theme::TEXT_DIM.gamma_multiply(0.5) };
-        let chev = Rect::from_center_size(egui::pos2(resp.rect.right() - 7.0, resp.rect.bottom() - 10.0), Vec2::splat(9.0));
-        rustudio_engine::ti::paint(ui.painter(), chev, "chevron-down", chev_col);
+        let chev = Rect::from_center_size(egui::pos2(r.right() - chev_w * 0.5, r.center().y - 4.0), Vec2::splat(11.0));
+        rustudio_engine::ti::paint(p, chev, "chevron-down", chev_col);
         if !enabled {
             resp.on_hover_text(format!("{label}: select where it goes first"));
             return;
