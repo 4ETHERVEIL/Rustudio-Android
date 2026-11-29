@@ -165,18 +165,13 @@ get["GuiService.ReducedMotionEnabled"] = function()
     return (__rs_user_game_settings and __rs_user_game_settings.ReducedMotion) == true
 end
 get["GuiService.ViewportDisplaySize"] = function()
-    local w, h = G.view()
-    local short = math.min(w, h)
-    if short < 600 then return Enum.DisplaySize.Small end
-    if short >= 1000 then return Enum.DisplaySize.Large end
     return Enum.DisplaySize.Medium
 end
 LM.GetGuiInset = function()
-    local sl, st, sr, sb = G.device_safe_insets()
-    local top = if G.topbar_off() then st else math.max(gs_state.global_inset[2] or 58, st)
-    local left = math.max(gs_state.global_inset[1] or 0, sl)
-    local right = math.max(gs_state.global_inset[3] or 0, sr)
-    local bottom = math.max(gs_state.global_inset[4] or 0, sb)
+    local top = if G.topbar_off() then 0 else (gs_state.global_inset[2] or 58)
+    local left = gs_state.global_inset[1] or 0
+    local right = gs_state.global_inset[3] or 0
+    local bottom = gs_state.global_inset[4] or 0
     return Vector2.new(left, top), Vector2.new(right, bottom)
 end
 get["GuiService.IsWindows"] = function() return true end
