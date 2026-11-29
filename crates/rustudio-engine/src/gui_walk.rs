@@ -2463,7 +2463,7 @@ impl Walk<'_, '_> {
         // GuiService.SelectedCoreObject / SelectedObject (keyboard / gamepad selection).
         if let Some((sel, is_core)) = self.selected_object() {
             if sel == r {
-                self.draw_selection_cursor(r, is_core, rect, corner, feather, &me);
+                self.draw_selection_cursor(r, is_core, rect, corner.map(|c| c[0]), feather, &me);
             }
         }
 

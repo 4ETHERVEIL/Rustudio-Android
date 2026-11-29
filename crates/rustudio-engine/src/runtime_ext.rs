@@ -5735,7 +5735,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         | "ClearCharacterAppearance"
         | "BindToClose" => none(),
         "SetCore" => {
-            if !world(lua)?.is_client() {
+            if world(lua)?.side != Side::Client {
                 return Err(rt_err("StarterGui:SetCore must be called from a local script."));
             }
             let Value::String(k) = arg(args, 1) else {
@@ -6707,7 +6707,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(tbl))
         }
         "GetCore" => {
-            if !world(lua)?.is_client() {
+            if world(lua)?.side != Side::Client {
                 return Err(rt_err("StarterGui:GetCore must be called from a local script."));
             }
             let Value::String(k) = arg(args, 1) else {

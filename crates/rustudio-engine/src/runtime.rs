@@ -8277,7 +8277,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
         lua.enable_jit(false);
     }
     if debug_armed {
-        lua.set_compiler(mlua::Compiler::new().set_optimization_level(0).set_debug_level(2));
+        lua.set_compiler(crate::bytecode_cache::compiler().set_optimization_level(0).set_debug_level(2));
     }
     let f = match cached {
         Some(b) => lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)

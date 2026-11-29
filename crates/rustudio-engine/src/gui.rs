@@ -1062,7 +1062,7 @@ fn rounded_path_4(rect: Rect, radii: [f32; 4]) -> Vec<(Pos2, egui::Vec2)> {
     } else {
         let n = corner_segments(r[0]);
         let c0 = Pos2::new(l + r[0], t + r[0]);
-        for &(co, si) in &quarter_arc(n) {
+        for &(co, si) in quarter_arc(n) {
             let normal = egui::vec2(-co, -si);
             push_pt(&mut pts, c0 + normal * r[0], normal);
         }
@@ -1073,7 +1073,7 @@ fn rounded_path_4(rect: Rect, radii: [f32; 4]) -> Vec<(Pos2, egui::Vec2)> {
     } else {
         let n = corner_segments(r[1]);
         let c1 = Pos2::new(ri - r[1], t + r[1]);
-        for &(co, si) in &quarter_arc(n) {
+        for &(co, si) in quarter_arc(n) {
             let normal = egui::vec2(si, -co);
             push_pt(&mut pts, c1 + normal * r[1], normal);
         }
@@ -1084,7 +1084,7 @@ fn rounded_path_4(rect: Rect, radii: [f32; 4]) -> Vec<(Pos2, egui::Vec2)> {
     } else {
         let n = corner_segments(r[2]);
         let c2 = Pos2::new(ri - r[2], b - r[2]);
-        for &(co, si) in &quarter_arc(n) {
+        for &(co, si) in quarter_arc(n) {
             let normal = egui::vec2(co, si);
             push_pt(&mut pts, c2 + normal * r[2], normal);
         }
@@ -1095,7 +1095,7 @@ fn rounded_path_4(rect: Rect, radii: [f32; 4]) -> Vec<(Pos2, egui::Vec2)> {
     } else {
         let n = corner_segments(r[3]);
         let c3 = Pos2::new(l + r[3], b - r[3]);
-        for &(co, si) in &quarter_arc(n) {
+        for &(co, si) in quarter_arc(n) {
             let normal = egui::vec2(-si, co);
             push_pt(&mut pts, c3 + normal * r[3], normal);
         }
@@ -3236,7 +3236,7 @@ mod tests {
         let r = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(96.0, 44.0));
         let fill = fill_rounded_aa_mesh(
             r,
-            22.0,
+            [22.0; 4],
             1.0,
             None,
             egui::TextureId::default(),
@@ -3255,7 +3255,7 @@ mod tests {
 
         // Textured rounded quad clamps UVs to the requested sub-rect.
         let uv = Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75));
-        let img = rounded_quad_mesh(r, uv, egui::TextureId::default(), &|_| Color32::WHITE, 12.0, 1.0);
+        let img = rounded_quad_mesh(r, uv, egui::TextureId::default(), &|_| Color32::WHITE, [12.0; 4], 1.0);
         assert!(img.is_valid());
         assert!(img.vertices.iter().all(|v| {
             v.uv.x >= 0.2499 && v.uv.x <= 0.7501 && v.uv.y >= 0.2499 && v.uv.y <= 0.7501

@@ -1351,7 +1351,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(r) = opt_inst(&inst) else { return Ok(Value::Nil) };
             let raw = {
                 let w = world(lua)?;
-                w.d().prop(r, &prop).cloned()
+                w.d().prop(r, &prop)
             };
             let Some(v) = raw else { return Ok(Value::Nil) };
             let attrs = match v {
@@ -1363,7 +1363,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(attrs) = attrs else { return Ok(Value::Nil) };
             let tbl = lua.create_table()?;
             for (k, val) in attrs.iter() {
-                if let Ok(lv) = crate::runtime::variant_to_lua(lua, val) {
+                if let Ok(lv) = crate::runtime::variant_to_lua(lua, val, None) {
                     tbl.set(k.as_str(), lv)?;
                 }
             }
