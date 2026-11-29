@@ -3003,14 +3003,8 @@ impl Editor {
                 }
             }
         }
-        let anchor = match self.game.doc.prop(r, "AnchorPoint") {
-            Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
-            _ => Vec2::ZERO,
-        };
-        let ap = gui_rect.min + Vec2::new(gui_rect.width() * anchor.x, gui_rect.height() * anchor.y);
-        if (pos - ap).length() <= hit_r * 0.85 {
-            return Some(GuiHandle::AnchorPoint);
-        }
+        // Do not hijack center-of-button drags with the AnchorPoint dot on touch;
+        // AnchorPoint is edited cleanly via the UI ribbon Anchor menu or Properties panel.
         None
     }
 
@@ -3518,14 +3512,20 @@ impl Editor {
         let Some((_, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
             return;
         };
-        let bar_w = 278.0f32;
+        let hit_r = gui_handle_hit_radius();
+        let bottom_gap = hit_r + 8.0;
+        let rot_stem = if cfg!(target_os = "android") { 26.0 } else { 20.0 };
+        let top_gap = rot_stem + hit_r + 8.0;
+        let bar_w = 278.0f32.min((viewport.width() - 12.0).max(120.0));
         let bar_h = 30.0f32;
         let x = (gui_rect.center().x - bar_w * 0.5)
             .clamp(viewport.left() + 6.0, (viewport.right() - bar_w - 6.0).max(viewport.left() + 6.0));
-        let y = if gui_rect.bottom() + bar_h + 10.0 <= viewport.bottom() {
-            gui_rect.bottom() + 8.0
+        let y = if gui_rect.bottom() + bottom_gap + bar_h <= viewport.bottom() - 4.0 {
+            gui_rect.bottom() + bottom_gap
+        } else if gui_rect.top() - top_gap - bar_h >= viewport.top() + 4.0 {
+            gui_rect.top() - top_gap - bar_h
         } else {
-            (gui_rect.top() - bar_h - 32.0).max(viewport.top() + 6.0)
+            viewport.top() + 6.0
         };
         let area_resp = egui::Area::new(egui::Id::new("gui_quick_actions_bar"))
             .order(egui::Order::Foreground)

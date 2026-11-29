@@ -223,14 +223,25 @@ pub fn paint_number_sparkline(
     painter.add(Shape::line(pts, Stroke::new(1.3, ACCENT)));
 }
 
-fn modal_origin(ctx: &egui::Context, size: Vec2) -> Pos2 {
+fn responsive_modal_layout(ctx: &egui::Context, desktop_body: Vec2) -> (bool, f32, Vec2, Pos2) {
     let s = ctx.content_rect();
-    let max_x = (s.max.x - size.x).max(s.min.x);
-    let max_y = (s.max.y - size.y).max(s.min.y + TITLE_H);
-    Pos2::new(
-        (s.center().x - size.x * 0.5).round().clamp(s.min.x, max_x),
-        ((s.center().y - (size.y + TITLE_H) * 0.5).round() + TITLE_H).clamp(s.min.y + TITLE_H, max_y),
-    )
+    let compact = s.height() < desktop_body.y + TITLE_H + 16.0 || s.width() < desktop_body.x + 16.0;
+    let title_h = if compact { 24.0 } else { TITLE_H };
+    let total = if compact {
+        Vec2::new(
+            (s.width() - 16.0).min(560.0).max(400.0).min(s.width()),
+            (s.height() - 16.0).min(336.0).max(248.0).min(s.height()),
+        )
+    } else {
+        Vec2::new(desktop_body.x, desktop_body.y + title_h)
+    };
+    let max_x = (s.max.x - total.x).max(s.min.x);
+    let max_y = (s.max.y - total.y).max(s.min.y);
+    let top_left = Pos2::new(
+        (s.center().x - total.x * 0.5).round().clamp(s.min.x, max_x),
+        (s.center().y - total.y * 0.5).round().clamp(s.min.y, max_y),
+    );
+    (compact, title_h, total, top_left)
 }
 
 // ============================================================ ColorSequenceDialog
@@ -366,7 +377,8 @@ impl ColorSequenceDialog {
 pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog, frame: u64) -> ColorSeqOut {
     let mut out = ColorSeqOut::None;
     let mut dirty = false;
-    let o = modal_origin(ctx, COLOR_SEQ_DIALOG_SIZE);
+    let (compact, title_h, total_sz, init_pos) = responsive_modal_layout(ctx, COLOR_SEQ_DIALOG_SIZE);
+    let body_sz = Vec2::new(total_sz.x, (total_sz.y - title_h).max(216.0));
     let tex = d.field_texture(ctx);
 
     egui::Area::new(egui::Id::new("cseq_dialog_block"))
@@ -379,31 +391,36 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
     egui::Area::new(egui::Id::new("cseq_dialog"))
         .order(egui::Order::Foreground)
         .constrain_to(ctx.content_rect())
-        .fixed_pos(o - Vec2::new(0.0, TITLE_H))
+        .fixed_pos(init_pos)
         .show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
-            let full = Rect::from_min_size(o - Vec2::new(0.0, TITLE_H), COLOR_SEQ_DIALOG_SIZE + Vec2::new(0.0, TITLE_H));
-            let (_, _) = ui.allocate_exact_size(full.size(), Sense::click());
+            let (full, _) = ui.allocate_exact_size(total_sz, Sense::click());
+            let o = full.min + Vec2::new(0.0, title_h);
             let p = ui.painter().clone();
-            let font = FontId::proportional(UI_FONT);
+            let font = FontId::proportional(if compact { 11.5 } else { UI_FONT });
 
             p.rect_filled(full.expand(1.0), 0.0, EDGE_DARK);
-            let title = Rect::from_min_size(full.min, Vec2::new(COLOR_SEQ_DIALOG_SIZE.x, TITLE_H));
+            let title = Rect::from_min_size(full.min, Vec2::new(body_sz.x, title_h));
             p.rect_filled(title, 0.0, Color32::from_rgb(32, 34, 39));
             let title_text = match &d.attr_key {
-                Some(k) => format!("Color Sequence — {k}"),
-                None => format!("Color Sequence — {}", d.prop),
+                Some(k) => format!("Color Sequence — {k} (Stop {}/{})", d.selected + 1, d.keypoints.len()),
+                None => format!("Color Sequence — {} (Stop {}/{})", d.prop, d.selected + 1, d.keypoints.len()),
             };
             p.text(title.center(), egui::Align2::CENTER_CENTER, title_text, font.clone(), TEXT);
-            let close = Rect::from_center_size(Pos2::new(title.max.x - 14.0, title.center().y), Vec2::splat(16.0));
-            rustudio_engine::ti::paint(&p, close, "x", TEXT);
-            if ui.interact(close, ui.id().with("cseq_close"), Sense::click()).clicked() {
+            let close_hit = Rect::from_center_size(Pos2::new(title.max.x - title_h * 0.5, title.center().y), Vec2::splat(title_h));
+            rustudio_engine::ti::paint(&p, Rect::from_center_size(close_hit.center(), Vec2::splat(14.0)), "x", TEXT);
+            if ui.interact(close_hit, ui.id().with("cseq_close"), Sense::click()).clicked() {
                 out = ColorSeqOut::Cancel;
             }
-            p.rect_filled(Rect::from_min_size(o, COLOR_SEQ_DIALOG_SIZE), 0.0, BG);
+            p.rect_filled(Rect::from_min_size(o, body_sz), 0.0, BG);
 
-            // 1. Gradient ramp bar (click to add a keypoint).
-            let bar = Rect::from_min_size(o + Vec2::new(16.0, 14.0), Vec2::new(COLOR_SEQ_DIALOG_SIZE.x - 32.0, 36.0));
+            let pad = if compact { 10.0 } else { 14.0 };
+            let bar_h = if compact { 26.0 } else { 32.0 };
+            let pin_sz = if compact { 20.0 } else { 18.0 };
+            let pin_hit_r = if compact { 24.0 } else { 18.0 };
+            let track_h = pin_sz + 8.0;
+
+            let bar = Rect::from_min_size(o + Vec2::new(pad, 8.0), Vec2::new(body_sz.x - pad * 2.0, bar_h));
             sunken(&p, bar);
             paint_color_gradient(&p, bar, &d.keypoints);
             let bar_resp = ui.interact(bar, ui.id().with("cseq_bar"), Sense::click());
@@ -416,9 +433,8 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 }
             }
 
-            // 2. Draggable/selectable keypoint markers under the ramp.
-            let track = Rect::from_min_size(Pos2::new(bar.min.x, bar.max.y + 4.0), Vec2::new(bar.width(), 24.0));
-            let track_resp = ui.interact(track.expand2(Vec2::new(10.0, 2.0)), ui.id().with("cseq_track"), Sense::click_and_drag());
+            let track = Rect::from_min_size(Pos2::new(bar.min.x, bar.max.y), Vec2::new(bar.width(), track_h));
+            let track_resp = ui.interact(track.expand2(Vec2::new(14.0, 2.0)), ui.id().with("cseq_track"), Sense::click_and_drag());
             if track_resp.drag_started() || track_resp.clicked() {
                 if let Some(pos) = track_resp.interact_pointer_pos() {
                     let hit = d
@@ -430,7 +446,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                             let db = (bar.min.x + b.time * bar.width() - pos.x).abs();
                             da.total_cmp(&db)
                         })
-                        .filter(|(_, k)| (bar.min.x + k.time * bar.width() - pos.x).abs() <= 16.0)
+                        .filter(|(_, k)| (bar.min.x + k.time * bar.width() - pos.x).abs() <= pin_hit_r)
                         .map(|(i, _)| i);
                     if let Some(idx) = hit {
                         d.select(idx);
@@ -453,44 +469,50 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
             }
             for (i, k) in d.keypoints.iter().enumerate() {
                 let x = bar.min.x + k.time * bar.width();
-                let top_pt = Pos2::new(x, bar.max.y + 2.0);
-                let pin = Rect::from_min_size(Pos2::new(x - 7.0, bar.max.y + 8.0), Vec2::new(14.0, 14.0));
+                let top_pt = Pos2::new(x, bar.max.y + 1.0);
+                let pin = Rect::from_min_size(Pos2::new(x - pin_sz * 0.5, bar.max.y + 7.0), Vec2::splat(pin_sz));
                 let sel = i == d.selected;
                 let border = if sel { ACCENT } else { Color32::from_rgb(130, 134, 145) };
                 p.add(Shape::convex_polygon(
-                    vec![top_pt, Pos2::new(x - 5.0, pin.min.y), Pos2::new(x + 5.0, pin.min.y)],
+                    vec![top_pt, Pos2::new(x - 6.0, pin.min.y), Pos2::new(x + 6.0, pin.min.y)],
                     border,
                     Stroke::NONE,
                 ));
-                p.rect_filled(pin, 2.0, c3_to_color32(k.color));
-                p.rect_stroke(pin, 2.0, Stroke::new(if sel { 2.0 } else { 1.0 }, border), egui::StrokeKind::Outside);
+                p.rect_filled(pin, 3.0, c3_to_color32(k.color));
+                p.rect_stroke(pin, 3.0, Stroke::new(if sel { 2.0 } else { 1.0 }, border), egui::StrokeKind::Outside);
             }
 
-            // 3. Embedded HSV field + Value strip + RGB/HSV/Hex controls for the selected stop.
-            let field = Rect::from_min_size(o + Vec2::new(16.0, 88.0), Vec2::new(220.0, 178.0));
+            let footer_h = 28.0;
+            let fy = o.y + body_sz.y - footer_h - 8.0;
+            let main_top = track.max.y + 6.0;
+            let main_h = (fy - main_top - 8.0).max(110.0);
+            let field_w = (body_sz.x * 0.36).clamp(136.0, 210.0);
+            let strip_w = if compact { 22.0 } else { 18.0 };
+
+            let field = Rect::from_min_size(Pos2::new(o.x + pad, main_top), Vec2::new(field_w, main_h));
             sunken(&p, field);
             p.image(tex, field, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             let fresp = ui.interact(field, ui.id().with("cseq_field"), Sense::click_and_drag());
             if let Some(q) = fresp.interact_pointer_pos().filter(|_| fresp.is_pointer_button_down_on() || fresp.clicked()) {
                 let prev = c3_to_u8(d.keypoints[d.selected].color);
-                let x = (q.x - field.min.x).clamp(0.0, field.width() - 1.0) as i32;
-                let y = (q.y - field.min.y).clamp(0.0, field.height() - 1.0) as i32;
-                let hue = 360 - x * 360 / (field.width() as i32 - 1);
-                let sat = 255 - y * 255 / (field.height() as i32 - 1);
+                let fw = (field.width() - 1.0).max(1.0);
+                let fh = (field.height() - 1.0).max(1.0);
+                let hue = 360 - (((q.x - field.min.x).clamp(0.0, fw) / fw) * 360.0).round() as i32;
+                let sat = 255 - (((q.y - field.min.y).clamp(0.0, fh) / fh) * 255.0).round() as i32;
                 d.set_selected_hsv(hue, sat, d.hsv.2);
                 if c3_to_u8(d.keypoints[d.selected].color) != prev {
                     dirty = true;
                 }
             }
-            let cx = field.min.x + ((360 - d.hsv.0) * (field.width() as i32 - 1) / 360) as f32;
-            let cy = field.min.y + ((255 - d.hsv.1) * (field.height() as i32 - 1) / 255) as f32;
+            let cx = field.min.x + ((360 - d.hsv.0) as f32 / 360.0) * (field.width() - 1.0);
+            let cy = field.min.y + ((255 - d.hsv.1) as f32 / 255.0) * (field.height() - 1.0);
             let fp = ui.painter_at(field);
             fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 8.0, cy - 0.5), Vec2::new(18.0, 3.0)), 0.0, Color32::BLACK);
             fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 0.5, cy - 8.0), Vec2::new(3.0, 18.0)), 0.0, Color32::BLACK);
             fp.rect_filled(Rect::from_min_size(Pos2::new(cx - 7.0, cy + 0.5), Vec2::new(16.0, 1.0)), 0.0, Color32::WHITE);
             fp.rect_filled(Rect::from_min_size(Pos2::new(cx + 0.5, cy - 7.0), Vec2::new(1.0, 16.0)), 0.0, Color32::WHITE);
 
-            let strip = Rect::from_min_size(Pos2::new(field.max.x + 12.0, field.min.y), Vec2::new(18.0, field.height()));
+            let strip = Rect::from_min_size(Pos2::new(field.max.x + 10.0, main_top), Vec2::new(strip_w, main_h));
             sunken(&p, strip);
             let top_c = hsv_to_rgb(d.hsv.0, d.hsv.1, 255);
             let tc = Color32::from_rgb(top_c[0], top_c[1], top_c[2]);
@@ -502,41 +524,53 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
             smesh.add_triangle(0, 1, 2);
             smesh.add_triangle(0, 2, 3);
             p.add(smesh);
-            let sresp = ui.interact(strip.expand2(Vec2::new(6.0, 0.0)), ui.id().with("cseq_strip"), Sense::click_and_drag());
+            let sresp = ui.interact(strip.expand2(Vec2::new(8.0, 0.0)), ui.id().with("cseq_strip"), Sense::click_and_drag());
             if let Some(q) = sresp.interact_pointer_pos().filter(|_| sresp.is_pointer_button_down_on() || sresp.clicked()) {
                 let prev = c3_to_u8(d.keypoints[d.selected].color);
-                let y = (q.y - strip.min.y).clamp(0.0, strip.height() - 1.0) as i32;
-                let val = 255 - y * 255 / (strip.height() as i32 - 1);
+                let sh = (strip.height() - 1.0).max(1.0);
+                let val = 255 - (((q.y - strip.min.y).clamp(0.0, sh) / sh) * 255.0).round() as i32;
                 d.set_selected_hsv(d.hsv.0, d.hsv.1, val);
                 if c3_to_u8(d.keypoints[d.selected].color) != prev {
                     dirty = true;
                 }
             }
-            let ay = strip.min.y + ((255 - d.hsv.2) * (strip.height() as i32 - 1) / 255) as f32;
+            let ay = strip.min.y + ((255 - d.hsv.2) as f32 / 255.0) * (strip.height() - 1.0);
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(strip.max.x + 2.0, ay), Pos2::new(strip.max.x + 8.0, ay - 5.0), Pos2::new(strip.max.x + 8.0, ay + 5.0)],
                 TEXT,
                 Stroke::NONE,
             ));
 
-            // Right column: swatch + HSV/RGB spin boxes + Hex + Time
+            let rx = strip.max.x + 14.0;
+            let rw = (o.x + body_sz.x - pad - rx).max(176.0);
             let rgb = c3_to_u8(d.keypoints[d.selected].color);
-            let sw = Rect::from_min_size(o + Vec2::new(294.0, 88.0), Vec2::new(230.0, 26.0));
+            let sw_h = 20.0;
+            let sw = Rect::from_min_size(Pos2::new(rx, main_top), Vec2::new(rw, sw_h));
             sunken(&p, sw);
             p.rect_filled(sw, 0.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
 
+            let col_gap = 8.0;
+            let col_w = (rw - col_gap) * 0.5;
+            let lbl_w = 40.0;
+            let box_w = (col_w - lbl_w - 4.0).max(44.0);
+            let row_h = 21.0;
+            let row_pitch = ((main_h - sw_h - 6.0) / 4.0).clamp(23.0, 27.0);
+            let r0 = main_top + sw_h + 6.0;
+            let col0_x = rx + lbl_w + 4.0;
+            let col1_x = rx + col_w + col_gap + lbl_w + 4.0;
+
             let spins: [(&str, f32, f32, i32, i32); 6] = [
-                ("Hue:", 332.0, 124.0, d.hsv.0, 359),
-                ("Sat:", 332.0, 152.0, d.hsv.1, 255),
-                ("Val:", 332.0, 180.0, d.hsv.2, 255),
-                ("Red:", 456.0, 124.0, rgb[0] as i32, 255),
-                ("Green:", 456.0, 152.0, rgb[1] as i32, 255),
-                ("Blue:", 456.0, 180.0, rgb[2] as i32, 255),
+                ("Hue:", col0_x, r0, d.hsv.0, 359),
+                ("Sat:", col0_x, r0 + row_pitch, d.hsv.1, 255),
+                ("Val:", col0_x, r0 + row_pitch * 2.0, d.hsv.2, 255),
+                ("Red:", col1_x, r0, rgb[0] as i32, 255),
+                ("Green:", col1_x, r0 + row_pitch, rgb[1] as i32, 255),
+                ("Blue:", col1_x, r0 + row_pitch * 2.0, rgb[2] as i32, 255),
             ];
             let mut changed_spin = None;
             for (i, (label, x, y, val, max)) in spins.iter().enumerate() {
-                let rect = Rect::from_min_size(o + Vec2::new(*x, *y), Vec2::new(60.0, 22.0));
-                p.text(Pos2::new(rect.min.x - 5.0, rect.center().y), egui::Align2::RIGHT_CENTER, *label, font.clone(), TEXT);
+                let rect = Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(box_w, row_h));
+                p.text(Pos2::new(rect.min.x - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, *label, font.clone(), TEXT);
                 if let Some(v) = spin_box(ui, rect, i, *val, *max, &mut d.edit) {
                     changed_spin = Some((i, v));
                 }
@@ -555,9 +589,9 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 dirty = true;
             }
 
-            // Hex input
-            let hex_r = Rect::from_min_size(o + Vec2::new(332.0, 212.0), Vec2::new(88.0, 22.0));
-            p.text(Pos2::new(hex_r.min.x - 5.0, hex_r.center().y), egui::Align2::RIGHT_CENTER, "Hex:", font.clone(), TEXT);
+            let r3 = r0 + row_pitch * 3.0;
+            let hex_r = Rect::from_min_size(Pos2::new(col0_x, r3), Vec2::new(box_w, row_h));
+            p.text(Pos2::new(hex_r.min.x - 4.0, hex_r.center().y), egui::Align2::RIGHT_CENTER, "Hex:", font.clone(), TEXT);
             p.rect_filled(hex_r, 0.0, FIELD);
             let shown_hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
             let mut hex_txt = match &d.edit {
@@ -565,7 +599,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 _ => shown_hex.clone(),
             };
             let hresp = ui.put(
-                hex_r.shrink2(Vec2::new(4.0, 2.0)),
+                hex_r.shrink2(Vec2::new(3.0, 2.0)),
                 egui::TextEdit::singleline(&mut hex_txt).frame(egui::Frame::NONE).font(font.clone()).text_color(TEXT),
             );
             if hresp.has_focus() {
@@ -602,9 +636,8 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 }
             }
 
-            // Stop Time input (read-only on endpoints 0 and last)
-            let time_r = Rect::from_min_size(o + Vec2::new(456.0, 212.0), Vec2::new(60.0, 22.0));
-            p.text(Pos2::new(time_r.min.x - 5.0, time_r.center().y), egui::Align2::RIGHT_CENTER, "Time:", font.clone(), TEXT);
+            let time_r = Rect::from_min_size(Pos2::new(col1_x, r3), Vec2::new(box_w, row_h));
+            p.text(Pos2::new(time_r.min.x - 4.0, time_r.center().y), egui::Align2::RIGHT_CENTER, "Time:", font.clone(), TEXT);
             p.rect_filled(time_r, 0.0, FIELD);
             let is_endpoint = d.selected == 0 || d.selected + 1 == d.keypoints.len();
             let t_str = fmt_num(d.keypoints[d.selected].time as f64);
@@ -613,7 +646,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
             } else {
                 let mut tt = d.time_edit.clone().unwrap_or(t_str);
                 let tresp = ui.put(
-                    time_r.shrink2(Vec2::new(4.0, 2.0)),
+                    time_r.shrink2(Vec2::new(3.0, 2.0)),
                     egui::TextEdit::singleline(&mut tt).frame(egui::Frame::NONE).font(font.clone()).text_color(TEXT),
                 );
                 if tresp.has_focus() {
@@ -636,9 +669,12 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 }
             }
 
-            // 4. Stop action buttons + quick gradient presets
-            let ay = o.y + 286.0;
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + 16.0, ay), Vec2::new(82.0, 28.0)), "+ Add Stop") {
+            let mut bx = o.x + pad;
+            let bw_add = if compact { 60.0 } else { 78.0 };
+            let bw_del = if compact { 50.0 } else { 72.0 };
+            let bw_rev = if compact { 56.0 } else { 68.0 };
+            let bw_rst = if compact { 48.0 } else { 60.0 };
+            if button(ui, Rect::from_min_size(Pos2::new(bx, fy), Vec2::new(bw_add, footer_h)), if compact { "+ Stop" } else { "+ Add Stop" }) {
                 let next_i = (d.selected + 1).min(d.keypoints.len() - 1);
                 let prev_i = if next_i == d.selected { d.selected.saturating_sub(1) } else { d.selected };
                 let mid = (d.keypoints[prev_i].time + d.keypoints[next_i].time) * 0.5;
@@ -646,12 +682,14 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                     dirty = true;
                 }
             }
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + 106.0, ay), Vec2::new(82.0, 28.0)), "Delete Stop") {
+            bx += bw_add + 5.0;
+            if button(ui, Rect::from_min_size(Pos2::new(bx, fy), Vec2::new(bw_del, footer_h)), if compact { "Del" } else { "Delete" }) {
                 if d.delete_selected() {
                     dirty = true;
                 }
             }
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + 196.0, ay), Vec2::new(76.0, 28.0)), "Reverse") {
+            bx += bw_del + 5.0;
+            if button(ui, Rect::from_min_size(Pos2::new(bx, fy), Vec2::new(bw_rev, footer_h)), "Reverse") {
                 for k in &mut d.keypoints {
                     k.time = 1.0 - k.time;
                 }
@@ -659,7 +697,8 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 d.select(d.keypoints.len().saturating_sub(1).saturating_sub(d.selected));
                 dirty = true;
             }
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + 280.0, ay), Vec2::new(72.0, 28.0)), "Reset") {
+            bx += bw_rev + 5.0;
+            if button(ui, Rect::from_min_size(Pos2::new(bx, fy), Vec2::new(bw_rst, footer_h)), "Reset") {
                 d.keypoints = vec![
                     ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
                     ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
@@ -667,17 +706,9 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 d.select(0);
                 dirty = true;
             }
-            p.text(
-                Pos2::new(o.x + 16.0, ay + 42.0),
-                egui::Align2::LEFT_CENTER,
-                format!("Stop {}/{} (tap gradient bar to add stops, drag pins to reposition)", d.selected + 1, d.keypoints.len()),
-                FontId::proportional(11.0),
-                Color32::from_rgb(155, 160, 172),
-            );
 
-            // 5. Footer OK / Cancel
-            let fy = o.y + COLOR_SEQ_DIALOG_SIZE.y - 40.0;
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + COLOR_SEQ_DIALOG_SIZE.x - 178.0, fy), Vec2::new(78.0, 28.0)), "OK") {
+            let ok_w = 68.0;
+            if button(ui, Rect::from_min_size(Pos2::new(o.x + body_sz.x - pad - ok_w * 2.0 - 8.0, fy), Vec2::new(ok_w, footer_h)), "OK") {
                 if let Some((6, ref t)) = d.edit {
                     if let Some(c) = parse_hex(t) {
                         d.set_selected_rgb(c);
@@ -685,7 +716,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                 }
                 out = ColorSeqOut::Ok(d.sequence());
             }
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + COLOR_SEQ_DIALOG_SIZE.x - 92.0, fy), Vec2::new(78.0, 28.0)), "Cancel") {
+            if button(ui, Rect::from_min_size(Pos2::new(o.x + body_sz.x - pad - ok_w, fy), Vec2::new(ok_w, footer_h)), "Cancel") {
                 out = ColorSeqOut::Cancel;
             }
         });
@@ -807,7 +838,8 @@ impl NumberSequenceDialog {
 pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDialog, frame: u64) -> NumberSeqOut {
     let mut out = NumberSeqOut::None;
     let mut dirty = false;
-    let o = modal_origin(ctx, NUMBER_SEQ_DIALOG_SIZE);
+    let (compact, title_h, total_sz, init_pos) = responsive_modal_layout(ctx, NUMBER_SEQ_DIALOG_SIZE);
+    let body_sz = Vec2::new(total_sz.x, (total_sz.y - title_h).max(210.0));
 
     egui::Area::new(egui::Id::new("nseq_dialog_block"))
         .order(egui::Order::Foreground)
@@ -819,31 +851,32 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
     egui::Area::new(egui::Id::new("nseq_dialog"))
         .order(egui::Order::Foreground)
         .constrain_to(ctx.content_rect())
-        .fixed_pos(o - Vec2::new(0.0, TITLE_H))
+        .fixed_pos(init_pos)
         .show(ctx, |ui| {
             ui.ctx().move_to_top(ui.layer_id());
-            let full = Rect::from_min_size(o - Vec2::new(0.0, TITLE_H), NUMBER_SEQ_DIALOG_SIZE + Vec2::new(0.0, TITLE_H));
-            let (_, _) = ui.allocate_exact_size(full.size(), Sense::click());
+            let (full, _) = ui.allocate_exact_size(total_sz, Sense::click());
+            let o = full.min + Vec2::new(0.0, title_h);
             let p = ui.painter().clone();
-            let font = FontId::proportional(UI_FONT);
+            let font = FontId::proportional(if compact { 11.5 } else { UI_FONT });
 
             p.rect_filled(full.expand(1.0), 0.0, EDGE_DARK);
-            let title = Rect::from_min_size(full.min, Vec2::new(NUMBER_SEQ_DIALOG_SIZE.x, TITLE_H));
+            let title = Rect::from_min_size(full.min, Vec2::new(body_sz.x, title_h));
             p.rect_filled(title, 0.0, Color32::from_rgb(32, 34, 39));
             let title_text = match &d.attr_key {
                 Some(k) => format!("Number Sequence — {k}"),
                 None => format!("Number Sequence — {}", d.prop),
             };
             p.text(title.center(), egui::Align2::CENTER_CENTER, title_text, font.clone(), TEXT);
-            let close = Rect::from_center_size(Pos2::new(title.max.x - 14.0, title.center().y), Vec2::splat(16.0));
-            rustudio_engine::ti::paint(&p, close, "x", TEXT);
-            if ui.interact(close, ui.id().with("nseq_close"), Sense::click()).clicked() {
+            let close_hit = Rect::from_center_size(Pos2::new(title.max.x - title_h * 0.5, title.center().y), Vec2::splat(title_h));
+            rustudio_engine::ti::paint(&p, Rect::from_center_size(close_hit.center(), Vec2::splat(14.0)), "x", TEXT);
+            if ui.interact(close_hit, ui.id().with("nseq_close"), Sense::click()).clicked() {
                 out = NumberSeqOut::Cancel;
             }
-            p.rect_filled(Rect::from_min_size(o, NUMBER_SEQ_DIALOG_SIZE), 0.0, BG);
+            p.rect_filled(Rect::from_min_size(o, body_sz), 0.0, BG);
 
-            // 2D curve canvas
-            let canvas = Rect::from_min_size(o + Vec2::new(42.0, 16.0), Vec2::new(NUMBER_SEQ_DIALOG_SIZE.x - 58.0, 210.0));
+            // 2D curve canvas sized dynamically to fit above fields & footer
+            let canvas_h = (body_sz.y - 108.0).clamp(110.0, 210.0);
+            let canvas = Rect::from_min_size(o + Vec2::new(42.0, 12.0), Vec2::new(body_sz.x - 58.0, canvas_h));
             sunken(&p, canvas);
             p.rect_filled(canvas, 0.0, FIELD);
 
@@ -1017,7 +1050,7 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
             }
 
             // Action & footer buttons
-            let fy = o.y + NUMBER_SEQ_DIALOG_SIZE.y - 42.0;
+            let fy = o.y + body_sz.y - 36.0;
             if button(ui, Rect::from_min_size(Pos2::new(o.x + 16.0, fy), Vec2::new(82.0, 28.0)), "Delete Stop") {
                 if d.delete_selected() {
                     dirty = true;
@@ -1032,10 +1065,10 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
                 d.selected = 0;
                 dirty = true;
             }
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + NUMBER_SEQ_DIALOG_SIZE.x - 178.0, fy), Vec2::new(78.0, 28.0)), "OK") {
+            if button(ui, Rect::from_min_size(Pos2::new(o.x + body_sz.x - 166.0, fy), Vec2::new(72.0, 28.0)), "OK") {
                 out = NumberSeqOut::Ok(d.sequence());
             }
-            if button(ui, Rect::from_min_size(Pos2::new(o.x + NUMBER_SEQ_DIALOG_SIZE.x - 92.0, fy), Vec2::new(78.0, 28.0)), "Cancel") {
+            if button(ui, Rect::from_min_size(Pos2::new(o.x + body_sz.x - 86.0, fy), Vec2::new(72.0, 28.0)), "Cancel") {
                 out = NumberSeqOut::Cancel;
             }
         });

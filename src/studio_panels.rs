@@ -402,7 +402,48 @@ impl Editor {
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         chosen = classes.first().map(|s| s.to_string());
                     }
+                    let suggested: &[&str] = if q.is_empty() {
+                        match self.game.doc.class_of(pop.parent).as_deref() {
+                            Some("Lighting") => &[
+                                "Sky", "Atmosphere", "BloomEffect", "BlurEffect",
+                                "ColorCorrectionEffect", "DepthOfFieldEffect",
+                                "SunRaysEffect", "ColorGradingEffect", "Clouds",
+                            ],
+                            Some("Terrain") => &["Clouds"],
+                            Some(pc) if rustudio_core::doc::is_a(pc, "BasePart") || pc == "Attachment" => &[
+                                "PointLight", "SpotLight", "SurfaceLight", "ParticleEmitter",
+                                "Attachment", "Decal", "Texture", "SurfaceGui",
+                                "BillboardGui", "Sound", "ClickDetector", "ProximityPrompt",
+                            ],
+                            _ => &[],
+                        }
+                    } else {
+                        &[]
+                    };
                     egui::ScrollArea::vertical().max_height(max_list_h).show(ui, |ui| {
+                        if !suggested.is_empty() {
+                            ui.label(RichText::new("Suggested").color(theme::TEXT_DIM));
+                            for &c in suggested {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(r, 2.0, theme::HOVER_BG);
+                                }
+                                let icon = egui::Rect::from_min_size(r.min + Vec2::new(2.0, 3.0), Vec2::splat(16.0));
+                                crate::icons::paint_class_icon(ui.painter(), icon, c);
+                                let col = if resp.hovered() { egui::Color32::WHITE } else { theme::TEXT };
+                                ui.painter().text(
+                                    egui::pos2(r.min.x + 24.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    c,
+                                    egui::FontId::proportional(13.0),
+                                    col,
+                                );
+                                if resp.clicked() {
+                                    chosen = Some(c.to_string());
+                                }
+                            }
+                            ui.add_space(4.0);
+                        }
                         let mut last = String::new();
                         for c in classes.iter().take(400) {
                             if q.is_empty() {

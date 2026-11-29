@@ -6345,6 +6345,7 @@ impl Runtime {
         lua.set_interrupt(move |lua| {
             // Armed by the watchdog (interrupt_watchdog): one check, then off.
             interrupt_watchdog::disarm(callbacks);
+            crate::debugger::arm_pause_next_if_requested(lua);
             let paused_dur = crate::debugger::take_paused_duration();
             if !paused_dur.is_zero() {
                 if let Some(mut b) = lua.app_data_mut::<Budget>() {
@@ -8110,6 +8111,7 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         .app_data_ref::<Budget>()
         .is_some_and(|b| b.start.is_none());
     if outermost {
+        let _ = crate::debugger::take_paused_duration();
         if let Some(mut b) = lua.app_data_mut::<Budget>() {
             b.start = Some(Instant::now());
         }
@@ -8291,7 +8293,10 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     };
     if debug_armed {
         lua.set_compiler(crate::bytecode_cache::compiler());
-        lua.enable_jit(true);
+        let native_on = !std::env::var_os("RUSTUDIO_NO_NATIVE").is_some_and(|v| v != "0");
+        if native_on {
+            lua.enable_jit(true);
+        }
         if let Ok(ref func) = f {
             crate::debugger::arm_function_breakpoints(lua, func, &name);
         }
@@ -8575,7 +8580,7 @@ function __rs_serve_client_invoke(remote, id, ...)
     local cb = __rs_get_callback(remote, "OnClientInvoke")
     while not cb do
         task.wait()
-        if remote.Parent == nil then return end
+        if remote.Parent == nil then __rs_invoke_reply(id, false, "RemoteFunction was destroyed before callback was set") return end
         cb = __rs_get_callback(remote, "OnClientInvoke")
     end
     local res = table.pack(pcall(cb, ...))
@@ -8591,7 +8596,7 @@ function __rs_serve_invoke(remote, player, id, ...)
     local cb = __rs_get_callback(remote, "OnServerInvoke")
     while not cb do
         task.wait()
-        if remote.Parent == nil then return end
+        if remote.Parent == nil then __rs_invoke_reply(id, false, "RemoteFunction was destroyed before callback was set") return end
         cb = __rs_get_callback(remote, "OnServerInvoke")
     end
     local res = table.pack(pcall(cb, player, ...))

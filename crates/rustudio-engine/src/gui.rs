@@ -2660,7 +2660,8 @@ impl Gui {
                 let si = enum_u32(d.prop(parent, "ScreenInsets"));
                 let ignore = matches!(si, Some(0) | Some(1));
                 let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
-                let (target, canvas, _) = self.screen_root(viewport, si, inset);
+                let safe_compat = enum_u32(d.prop(parent, "SafeAreaCompatibility")).unwrap_or(1);
+                let (target, canvas, _) = self.screen_root(viewport, si, inset, safe_compat);
                 let origin = match target {
                     input::Target::Screen(o) => o,
                     _ => viewport.min,

@@ -525,50 +525,25 @@ impl Editor {
             .collect()
     }
 
-    /// Sets `AnchorPoint` on all selected `GuiObject`s while compensating `Position`
-    /// so elements stay visually in place (matching Roblox Studio).
+    /// Anchors all selected `GuiObject`s to `(ax, ay)` of their parent: sets both
+    /// `AnchorPoint = (ax, ay)` and `Position = UDim2.fromScale(ax, ay)` so tapping
+    /// TL/TC/TR/ML/C/MR/BL/BC/BR immediately snaps the UI element into place.
     pub(crate) fn set_gui_anchor_point(&mut self, ax: f32, ay: f32) {
         let objs = self.selected_gui_objects();
         if objs.is_empty() {
             return;
         }
-        let val = Variant::Vector2(rbx_dom_weak::types::Vector2::new(ax, ay));
+        let ap_val = Variant::Vector2(rbx_dom_weak::types::Vector2::new(ax, ay));
+        let pos_val = Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+            rbx_dom_weak::types::UDim::new(ax, 0),
+            rbx_dom_weak::types::UDim::new(ay, 0),
+        ));
         let mut edits = Vec::with_capacity(objs.len() * 2);
         for r in objs {
-            let old_anchor = match self.game.doc.prop(r, "AnchorPoint") {
-                Some(Variant::Vector2(v)) => (v.x, v.y),
-                _ => (0.0, 0.0),
-            };
-            edits.push((r, rbx_dom_weak::ustr("AnchorPoint"), val.clone()));
-            if let Some(gr) = self.game.gui.rect_of(r, self.game.viewport_rect) {
-                let pr = self.game.gui.parent_rect_of(&self.game.doc, r, self.game.viewport_rect);
-                let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
-                let dx = (ax - old_anchor.0) * gr.width();
-                let dy = (ay - old_anchor.1) * gr.height();
-                if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                    let orig_pos = match self.game.doc.prop(r, "Position") {
-                        Some(Variant::UDim2(u)) => u,
-                        _ => rbx_dom_weak::types::UDim2::new(
-                            rbx_dom_weak::types::UDim::new(0.0, 0),
-                            rbx_dom_weak::types::UDim::new(0.0, 0),
-                        ),
-                    };
-                    let adj = |u: rbx_dom_weak::types::UDim, dpx: f32, ppx: f32| {
-                        if u.scale.abs() > 1e-4 && u.offset == 0 && ppx > 1.0 {
-                            rbx_dom_weak::types::UDim::new(u.scale + dpx / ppx, 0)
-                        } else {
-                            rbx_dom_weak::types::UDim::new(u.scale, u.offset + (dpx / ui_scale.max(1e-3)).round() as i32)
-                        }
-                    };
-                    let new_pos = rbx_dom_weak::types::UDim2::new(
-                        adj(orig_pos.x, dx, pr.width()),
-                        adj(orig_pos.y, dy, pr.height()),
-                    );
-                    edits.push((r, rbx_dom_weak::ustr("Position"), Variant::UDim2(new_pos)));
-                }
-            }
+            edits.push((r, rbx_dom_weak::ustr("AnchorPoint"), ap_val.clone()));
+            edits.push((r, rbx_dom_weak::ustr("Position"), pos_val.clone()));
         }
-        self.game.doc.set_props("Set AnchorPoint", edits, None);
+        self.game.doc.set_props("Anchor GuiObject", edits, None);
     }
 
     /// Converts Position and Size of selected `GuiObject`s between Scale and Offset.
@@ -1191,6 +1166,23 @@ impl Editor {
                             .copied()
                             .unwrap_or_else(|| self.service("StarterGui"));
                         self.insert_class(&class, parent);
+                    } else if matches!(
+                        class.as_str(),
+                        "StyleSheet" | "StyleRule" | "StyleLink" | "StyleDerive" | "StyleQuery"
+                    ) {
+                        let parent = match class.as_str() {
+                            "StyleSheet" => self.service("ReplicatedStorage"),
+                            "StyleLink" => self.ensure_gui_target(),
+                            _ => self
+                                .game
+                                .doc
+                                .selection
+                                .first()
+                                .copied()
+                                .filter(|&r| self.game.doc.class_of(r).as_deref() == Some("StyleSheet"))
+                                .unwrap_or_else(|| self.service("ReplicatedStorage")),
+                        };
+                        self.insert_class(&class, parent);
                     } else if class.starts_with("UI")
                         || class == "Path2D"
                         || rustudio_core::doc::is_a(&class, "GuiObject")
@@ -1325,12 +1317,19 @@ impl Editor {
         let mut chosen: Option<String> = None;
         egui::MenuBar::new().ui(ui, |ui| {
             for (title, items) in MENUS {
+                let max_h = (ctx.content_rect().height() - 48.0).max(160.0);
                 let r = ui.menu_button(*title, |ui| {
-                    self.menu_items(ui, items, &mut chosen);
-                    if *title == "Plugins" {
-                        // One submenu per plugin toolbar (src/plugin_host/ui_ribbon.rs).
-                        self.plugins_menu_toolbars(ui);
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt(("menu_bar_scroll", *title))
+                        .max_height(max_h)
+                        .auto_shrink([true, true])
+                        .show(ui, |ui| {
+                            self.menu_items(ui, items, &mut chosen);
+                            if *title == "Plugins" {
+                                // One submenu per plugin toolbar (src/plugin_host/ui_ribbon.rs).
+                                self.plugins_menu_toolbars(ui);
+                            }
+                        });
                 });
                 self.ui_rects.insert(menu_rect_key(title), r.response.rect);
             }

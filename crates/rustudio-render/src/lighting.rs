@@ -206,7 +206,7 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
                 // NearIntensity = max, FarIntensity = max.
                 "DepthOfFieldEffect" => {
                     let fd = num("FocusDistance", 0.05).max(0.0);
-                    let r = num("InFocusRadius", 10.0).max(0.0);
+                    let r = num("InFocusRadius", 30.0).max(0.0);
                     let ni = num("NearIntensity", 0.75).clamp(0.0, 1.0);
                     let fi = num("FarIntensity", 0.75).clamp(0.0, 1.0);
                     e.dof = Some(match e.dof {
@@ -995,8 +995,9 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     }
     let brightness = f32_of(d.prop(l, "Brightness")).unwrap_or(1.0);
+    let default_range = if matches!(class.as_str(), "SpotLight" | "SurfaceLight") { 16.0 } else { 8.0 };
     let range = f32_of(d.prop(l, "Range"))
-        .unwrap_or(8.0)
+        .unwrap_or(default_range)
         .clamp(0.0, mech::LIGHT_MAX_RANGE);
     if range <= 0.0 {
         return None;

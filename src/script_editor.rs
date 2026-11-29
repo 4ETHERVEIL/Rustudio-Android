@@ -2288,7 +2288,12 @@ impl Editor {
         let norm_this = rustudio_engine::debugger::normalize_source(&script_path);
         let paused_line_here = pause_snap
             .as_ref()
-            .filter(|snap| snap.source == norm_this || snap.source.ends_with(&norm_this) || norm_this.ends_with(&snap.source))
+            .filter(|snap| {
+                !snap.source.is_empty()
+                    && (snap.source == norm_this
+                        || snap.source.ends_with(&format!(".{norm_this}"))
+                        || norm_this.ends_with(&format!(".{}", snap.source)))
+            })
             .map(|snap| snap.line);
         let is_playing_now = self.game.is_playing();
         if pause_snap.is_some() || (is_playing_now && rustudio_engine::debugger::has_any_breakpoints()) {

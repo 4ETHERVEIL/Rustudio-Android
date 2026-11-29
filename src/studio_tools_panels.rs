@@ -450,8 +450,8 @@ const INSERT_CATEGORIES: &[(&str, &[&str])] = &[
         &[
             "PointLight", "SpotLight", "SurfaceLight", "ParticleEmitter", "Beam", "Trail",
             "Fire", "Smoke", "Sparkles", "Explosion", "Sky", "Atmosphere", "Clouds",
-            "BloomEffect", "BlurEffect", "ColorCorrectionEffect", "DepthOfFieldEffect",
-            "SunRaysEffect", "Sound", "SoundGroup",
+            "BloomEffect", "BlurEffect", "ColorCorrectionEffect", "ColorGradingEffect",
+            "DepthOfFieldEffect", "SunRaysEffect", "Sound", "SoundGroup",
         ],
     ),
     (
@@ -530,10 +530,18 @@ impl Editor {
             if focus {
                 self.ui.tools.focus_next = None;
             }
+            let screen = ctx.content_rect().shrink(8.0);
+            let def = panel.default_size();
+            let clamped_def = egui::vec2(
+                def.x.min(screen.width().max(220.0)),
+                def.y.min(screen.height().max(180.0)),
+            );
             let mut win = egui::Window::new(panel.title())
                 .id(egui::Id::new(("studio_tool_window", panel.key())))
                 .open(&mut open)
-                .default_size(panel.default_size())
+                .default_size(clamped_def)
+                .max_size(screen.size())
+                .constrain_to(screen)
                 .resizable(true)
                 .collapsible(true);
             if panel == ToolPanel::CommandBar {
@@ -902,12 +910,21 @@ impl Editor {
             .show(ui, |ui| {
                 if !q.is_empty() || self.ui.tools.insert_category == "All" {
                     let meta = class_meta();
+                    let mut seen = std::collections::HashSet::new();
                     let mut classes: Vec<&str> = rustudio_core::doc::db()
                         .classes
                         .keys()
                         .copied()
-                        .filter(|c| rustudio_core::doc::is_creatable(c) && (q.is_empty() || c.to_lowercase().contains(&q)))
+                        .filter(|c| rustudio_core::doc::is_creatable(c) && (q.is_empty() || c.to_lowercase().contains(&q)) && seen.insert(*c))
                         .collect();
+                    if let Some(api) = rustudio_core::api::get() {
+                        for c in api.classes.keys() {
+                            let cname = c.as_str();
+                            if rustudio_core::doc::is_creatable(cname) && (q.is_empty() || cname.to_lowercase().contains(&q)) && seen.insert(cname) {
+                                classes.push(cname);
+                            }
+                        }
+                    }
                     if q.is_empty() {
                         classes.sort_by_key(|c| {
                             let cat = meta

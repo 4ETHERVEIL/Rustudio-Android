@@ -584,6 +584,8 @@ impl Editor {
             || self.props.slider_drag.is_some()
             || self.props.brick_popup.is_some()
             || self.props.color_dialog.is_some()
+            || self.props.color_seq_dialog.is_some()
+            || self.props.number_seq_dialog.is_some()
             || self.props.adding_attr.is_some()
             || self.props.ref_picker.is_some()
     }
@@ -1285,7 +1287,7 @@ impl Editor {
                         None => {
                             let base = format!("[{}, {}, {}]", rgb[0], rgb[1], rgb[2]);
                             // A part's Color names its BrickColor when it is one (captured).
-                            match brick_name(rgb).filter(|_| name == "Color") {
+                            match brick_name(rgb).filter(|_| name == "Color" && doc::is_a(class, "BasePart")) {
                                 Some(n) => format!("{base} ({n})"),
                                 None => base,
                             }
@@ -1314,6 +1316,7 @@ impl Editor {
                     // On Android/touch, tapping anywhere on the color value opens the
                     // color picker directly (no raw RGB typing); desktop keeps swatch -> picker, text -> edit.
                     let on_swatch = cfg!(target_os = "android")
+                        || rustudio_core::rustudio_settings::mobile_floating_windows()
                         || resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x + 8.0);
                     if clicked_value && on_swatch {
                         self.open_color_dialog(name, rgb);
@@ -1380,7 +1383,9 @@ impl Editor {
                     Self::value_label(p, tv, &shown, label_color);
                 } else {
                     rustudio_engine::ti::paint(p.ui.painter(), Rect::from_center_size(dots.center(), Vec2::splat(13.0)), "dots", TEXT);
-                    let open_modal = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x || q.x >= dots.min.x);
+                    let open_modal = cfg!(target_os = "android")
+                        || rustudio_core::rustudio_settings::mobile_floating_windows()
+                        || resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x || q.x >= dots.min.x);
                     if clicked_value && open_modal {
                         self.open_number_seq_dialog(name, None, spec, ns.clone());
                     }
@@ -2114,7 +2119,7 @@ impl Editor {
         // own hover away, so ask the pointer), a drag, typing, or picked.
         let over = p.ui.ctx().pointer_latest_pos().is_some_and(|q| resp.rect.contains(q));
         let held = p.ui.ctx().is_being_dragged(p.ui.id().with(("slider", name)));
-        let shown = over || held || dragging || editing || self.props.active_row.as_deref() == Some(name);
+        let shown = cfg!(target_os = "android") || over || held || dragging || editing || self.props.active_row.as_deref() == Some(name);
         if !shown {
             if mixed {
                 Self::value_label(p, v, MIXED_LABEL, MIXED_COLOR);

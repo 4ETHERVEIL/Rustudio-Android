@@ -619,6 +619,11 @@ impl CloudsGpu {
             self.missing_content = !(ok_dist && ok_adv && ok_detail && ok_noise);
             self.bsm_key = None;
         }
+        if self.missing_content {
+            self.active = false;
+            COVER.store(1.0f32.to_bits(), Ordering::Relaxed);
+            return;
+        }
         let now = rustudio_core::sim_clock::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(1.0);
         self.last = now;

@@ -121,6 +121,7 @@ struct Root {
     target: Target,
     canvas: [f32; 2],
     abs_offset: [f32; 2],
+    clip_safe: bool,
 }
 
 impl Gui {
@@ -868,8 +869,16 @@ impl Gui {
         }
     }
 
-    pub(crate) fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32) -> (Target, [f32; 2], [f32; 2]) {
+    pub(crate) fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32, safe_compat: u32) -> (Target, [f32; 2], [f32; 2]) {
         let [sl, st, sr, sb] = crate::runtime::domains::gui_input::device_safe_insets();
+        // SafeAreaCompatibility.FullscreenExtension (1): extend canvas to full viewport while keeping inset coordinates.
+        if safe_compat == 1 && !matches!(insets, Some(0) | Some(3)) {
+            return (
+                Target::Screen(rect.min),
+                [rect.width(), rect.height()],
+                [0.0, -mech::GUI_TOP_INSET],
+            );
+        }
         match insets {
             Some(0) => (
                 Target::Screen(rect.min),
@@ -1027,9 +1036,11 @@ impl Gui {
                         // ScreenGui, whose icons sit at Y scale 0.5 of it, next to the
                         // chat button.
                         let si = enum_u32(d.prop(g, "ScreenInsets"));
+                        let safe_compat = enum_u32(d.prop(g, "SafeAreaCompatibility")).unwrap_or(1);
+                        let clip_safe = boolp(d, g, "ClipToDeviceSafeArea", true) && matches!(si, Some(1) | Some(2) | None);
                         let ignore = matches!(si, Some(0) | Some(1));
                         let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
-                        let (target, canvas, abs_offset) = self.screen_root(rect, si, inset);
+                        let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, safe_compat);
                         roots.push(Root {
                             on_top: true,
                             light: 1.0,
@@ -1039,6 +1050,7 @@ impl Gui {
                             target,
                             canvas,
                             abs_offset,
+                            clip_safe,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
@@ -1077,9 +1089,11 @@ impl Gui {
                                 continue;
                             }
                             let si = enum_u32(d.prop(g, "ScreenInsets"));
+                            let safe_compat = enum_u32(d.prop(g, "SafeAreaCompatibility")).unwrap_or(1);
+                            let clip_safe = boolp(d, g, "ClipToDeviceSafeArea", true) && matches!(si, Some(1) | Some(2) | None);
                             let ignore = matches!(si, Some(0) | Some(1));
                             let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
-                            let (target, canvas, abs_offset) = self.screen_root(rect, si, inset);
+                            let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, safe_compat);
                             roots.push(Root {
                                 on_top: true,
                                 light: 1.0,
@@ -1089,6 +1103,7 @@ impl Gui {
                                 target,
                                 canvas,
                                 abs_offset,
+                                clip_safe,
                             });
                             // Nested ScreenGuis (e.g. CoreGui.ExperienceChat.bubbleChat)
                             // and BillboardGuis / SurfaceGuis inside CoreGui ScreenGuis.
@@ -1140,6 +1155,7 @@ impl Gui {
                         target: Target::Screen(rect.min),
                         canvas: [rect.width(), rect.height()],
                         abs_offset: [0.0, 0.0],
+                            clip_safe: false,
                     });
                 }
             }
@@ -1163,6 +1179,7 @@ impl Gui {
                                     target: Target::Screen(rect.min),
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
+                            clip_safe: false,
                                 });
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
@@ -1240,6 +1257,7 @@ impl Gui {
                     target,
                     canvas,
                     abs_offset: [0.0, 0.0],
+                            clip_safe: false,
                 });
             }
         }
@@ -1318,7 +1336,23 @@ impl Gui {
                 // −58 in a CoreUISafeInsets gui shows under the top bar;
                 // TopbarPlus's dropdowns hang below its TopbarSafeInsets gui).
                 match root.target {
-                    Target::Screen(o) => Rect::from_min_max(rect.min - o.to_vec2(), rect.max - o.to_vec2()),
+                    Target::Screen(o) => {
+                        let base = Rect::from_min_max(rect.min - o.to_vec2(), rect.max - o.to_vec2());
+                        if root.clip_safe {
+                            let [sl, st, sr, sb] = crate::runtime::domains::gui_input::device_safe_insets();
+                            if sl > 0.0 || st > 0.0 || sr > 0.0 || sb > 0.0 {
+                                let safe_view = Rect::from_min_max(
+                                    Pos2::new(rect.min.x + sl, rect.min.y + st),
+                                    Pos2::new((rect.max.x - sr).max(rect.min.x + sl), (rect.max.y - sb).max(rect.min.y + st)),
+                                );
+                                base.intersect(Rect::from_min_max(safe_view.min - o.to_vec2(), safe_view.max - o.to_vec2()))
+                            } else {
+                                base
+                            }
+                        } else {
+                            base
+                        }
+                    }
                     _ => canvas_rect,
                 }
             } else if clips {

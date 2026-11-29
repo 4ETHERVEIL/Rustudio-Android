@@ -2632,8 +2632,103 @@ impl Walk<'_, '_> {
                     self.scroll_bar(r, track, canvas.x, cp[0], th, st, &me, false, scrolling_enabled);
                 }
             }
+        } else if class == "CanvasGroup" && (has_corner || gradient.is_some()) {
+            let desc_start = self.items.len();
+            self.replaying += 1;
+            self.children(r, content, me);
+            self.replaying -= 1;
+            self.postprocess_canvas_group(desc_start, rect, corner, gradient);
         } else {
             self.children(r, content, me);
+        }
+    }
+
+    /// Applies a CanvasGroup's `UICorner` mask and `UIGradient` color/alpha modulation
+    /// across all descendant shapes emitted while walking the group.
+    fn postprocess_canvas_group(
+        &mut self,
+        start: usize,
+        rect: Rect,
+        corner: Option<[f32; 4]>,
+        gradient: Option<Ref>,
+    ) {
+        let d = self.input.doc;
+        let grad = gradient.map(|g| Grad::new(d, g, rect));
+        let rads = corner.map(|c| clamp_radii(rect, c)).filter(|r| r.iter().any(|v| *v >= 0.5));
+        if grad.is_none() && rads.is_none() {
+            return;
+        }
+        let mod_color = |c: Color32, p: Pos2, gr: &Grad| -> Color32 {
+            let (gc, gt) = gr.at(p);
+            let a = (1.0 - gt).clamp(0.0, 1.0);
+            Color32::from_rgba_unmultiplied(
+                ((c.r() as f32 * gc[0]).round() as u32).min(255) as u8,
+                ((c.g() as f32 * gc[1]).round() as u32).min(255) as u8,
+                ((c.b() as f32 * gc[2]).round() as u32).min(255) as u8,
+                ((c.a() as f32 * a).round() as u32).min(255) as u8,
+            )
+        };
+        for item in &mut self.items[start..] {
+            item.tess = Arc::new(std::sync::OnceLock::new());
+            if let Some(ref gr) = grad {
+                match &mut item.shape {
+                    Shape::Mesh(m) => {
+                        let mesh = Arc::make_mut(m);
+                        for v in &mut mesh.vertices {
+                            v.color = mod_color(v.color, v.pos, gr);
+                        }
+                    }
+                    Shape::Rect(rs) => {
+                        let c = rs.rect.center();
+                        rs.fill = mod_color(rs.fill, c, gr);
+                        if rs.stroke.width > 0.0 {
+                            rs.stroke.color = mod_color(rs.stroke.color, c, gr);
+                        }
+                    }
+                    Shape::Text(ts) => {
+                        if let Some(col) = ts.override_text_color {
+                            ts.override_text_color = Some(mod_color(col, ts.pos, gr));
+                        } else {
+                            let galley = Arc::make_mut(&mut ts.galley);
+                            for row in &mut galley.rows {
+                                for v in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
+                                    v.color = mod_color(v.color, ts.pos + v.pos.to_vec2(), gr);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(radii) = rads {
+                match &mut item.shape {
+                    Shape::Mesh(m) => {
+                        let clipped = clip_mesh_rounded(m, rect, radii);
+                        *m = Arc::new(clipped);
+                    }
+                    Shape::Rect(rs) => {
+                        if rs.fill != Color32::TRANSPARENT && rs.stroke.width <= 0.0 && rs.corner_radius == egui::CornerRadius::ZERO {
+                            let mut m = Mesh::default();
+                            m.add_colored_rect(rs.rect, rs.fill);
+                            let clipped = clip_mesh_rounded(&m, rect, radii);
+                            item.shape = Shape::Mesh(Arc::new(clipped));
+                        } else {
+                            rs.rect = rs.rect.intersect(rect);
+                        }
+                    }
+                    Shape::Text(ts) => {
+                        let galley = Arc::make_mut(&mut ts.galley);
+                        for row in &mut galley.rows {
+                            let local_rect = Rect::from_min_max(
+                                rect.min - ts.pos.to_vec2(),
+                                rect.max - ts.pos.to_vec2(),
+                            );
+                            let r_mut = Arc::make_mut(&mut row.row); r_mut.visuals.mesh = clip_mesh_rounded(&r_mut.visuals.mesh, local_rect, radii);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

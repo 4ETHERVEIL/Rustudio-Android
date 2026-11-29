@@ -3467,7 +3467,7 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     let a = (1.0 - y) * max(ao, 0.5) + y;
     let visibility = max(a, 0.5);
     if (SSAO_FAST_APPLY) {
-        return vec4<f32>(vec3<f32>(visibility), 1.0);
+        return vec4<f32>(vec3<f32>(visibility * visibility), 1.0);
     }
     // Native draw498 operates on sqrt(scene * exposure / 4).
     // Its blend multiplies that encoded scene; our HDR buffer is linear.

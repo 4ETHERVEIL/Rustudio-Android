@@ -1817,6 +1817,14 @@ local function query_active(q, screen)
         elseif k == "PreferredInput" then
             local ok_u, uis = pcall(function() return svc("UserInputService") end)
             if ok_u and uis and uis.PreferredInput ~= v then return false end
+        elseif k == "PreferredTextSize" then
+            local cur = Enum.PreferredTextSize and Enum.PreferredTextSize.Medium or nil
+            local ok_g, gs = pcall(function() return svc("GuiService") end)
+            if ok_g and gs then
+                local ok_p, pts = pcall(function() return gs.PreferredTextSize end)
+                if ok_p and pts ~= nil then cur = pts end
+            end
+            if cur ~= nil and v ~= cur then return false end
         end
     end
     return true
@@ -1833,11 +1841,41 @@ end
 -- child (">") steps; a compound is ClassName, .tag, #Name and :state
 -- (GuiState: hover, press, focus, nonInteractable), in any combination.
 local selector_cache = {}
+local function builtin_query_active(qname)
+    if qname == "ReducedMotionEnabled" or qname == "ReducedMotionEnabledTrue" then
+        return get["GuiService.ReducedMotionEnabled"]() == true
+    elseif qname == "ReducedMotionEnabledFalse" then
+        return get["GuiService.ReducedMotionEnabled"]() ~= true
+    elseif qname == "PreferredInputTouch" or qname == "PreferredInputKeyboardAndMouse" or qname == "PreferredInputGamepad" then
+        local want_name = qname:sub(#"PreferredInput" + 1)
+        local ok_u, uis = pcall(function() return svc("UserInputService") end)
+        if ok_u and uis and uis.PreferredInput then
+            return uis.PreferredInput.Name == want_name
+        end
+        return want_name == "KeyboardAndMouse"
+    elseif qname == "PreferredTextSizeMedium" or qname == "PreferredTextSizeLarge"
+        or qname == "PreferredTextSizeLarger" or qname == "PreferredTextSizeLargest" then
+        local want_name = qname:sub(#"PreferredTextSize" + 1)
+        local ok_g, gs = pcall(function() return svc("GuiService") end)
+        if ok_g and gs then
+            local ok_p, pts = pcall(function() return gs.PreferredTextSize end)
+            if ok_p and pts and pts.Name then return pts.Name == want_name end
+        end
+        return want_name == "Medium"
+    elseif qname == "ViewportDisplaySizeSmall" or qname == "ViewportDisplaySizeMedium" or qname == "ViewportDisplaySizeLarge" then
+        local want_name = qname:sub(#"ViewportDisplaySize" + 1)
+        local vds = get["GuiService.ViewportDisplaySize"]()
+        return vds ~= nil and vds.Name == want_name
+    end
+    return nil
+end
+
 local function parse_selector(s)
     if selector_cache[s] then return selector_cache[s] end
     local alts = {}
     for alt in string.gmatch(s, "[^,]+") do
         local steps = {}
+        local queries = nil
         local rel = "desc"
         alt = alt:gsub("::", " :: "):gsub(">", " > ")
         for tok in string.gmatch(alt, "%S+") do
@@ -1847,21 +1885,38 @@ local function parse_selector(s)
                 rel = "pseudo"
             elseif tok == "&" then
                 rel = "self"
+            elseif tok:sub(1, 1) == "@" then
+                local qn = tok:sub(2)
+                if qn ~= "" then
+                    queries = queries or {}
+                    table.insert(queries, qn)
+                end
             else
                 local c = { rel = rel, tags = {}, states = {} }
                 local rest = tok
                 if rest:sub(1, 1) == "&" then c.rel = "self" rest = rest:sub(2) end
-                c.class = rest:match("^([%a_][%w_]*)")
-                for kind, name in string.gmatch(rest, "([%.#:])([%w_%-]+)") do
-                    if kind == "." then table.insert(c.tags, name)
-                    elseif kind == "#" then c.name = name
-                    else table.insert(c.states, name:lower()) end
+                -- Strip any trailing @QueryName attached directly to a compound token
+                rest = rest:gsub("@([%w_%-]+)", function(qn)
+                    queries = queries or {}
+                    table.insert(queries, qn)
+                    return ""
+                end)
+                if rest ~= "" then
+                    c.class = rest:match("^([%a_][%w_]*)")
+                    for kind, name in string.gmatch(rest, "([%.#:])([%w_%-]+)") do
+                        if kind == "." then table.insert(c.tags, name)
+                        elseif kind == "#" then c.name = name
+                        else table.insert(c.states, name:lower()) end
+                    end
+                    table.insert(steps, c)
+                    rel = "desc"
                 end
-                table.insert(steps, c)
-                rel = "desc"
             end
         end
-        if #steps > 0 then table.insert(alts, steps) end
+        if #steps > 0 then
+            steps._queries = queries
+            table.insert(alts, steps)
+        end
     end
     selector_cache[s] = alts
     return alts
@@ -2228,6 +2283,15 @@ local function step_styles(style_rev, w, h, hover_sig)
                 end
                 return nodes
             end
+            -- Index named StyleQuery descendants across the sheet chain for @QueryName selectors.
+            local named_queries = {}
+            for _, sh in sheets do
+                for _, dsc in sh:GetDescendants() do
+                    if dsc:IsA("StyleQuery") then
+                        named_queries[dsc.Name] = dsc
+                    end
+                end
+            end
             -- Matches per rule (nested rules match inside their parent's).
             local matched = {}
             local order = table.clone(rules)
@@ -2243,6 +2307,19 @@ local function step_styles(style_rev, w, h, hover_sig)
                     local scopes = e.parent and matched[e.parent] or nil
                     if e.parent == nil or (scopes and next(scopes) ~= nil) then
                         for _, alt in parse_selector(selector) do
+                            if alt._queries then
+                                local q_ok = true
+                                for _, qn in alt._queries do
+                                    local bi = builtin_query_active(qn)
+                                    if bi ~= nil then
+                                        if not bi then q_ok = false break end
+                                    else
+                                        local nq = named_queries[qn]
+                                        if not nq or not query_active(nq, screen) then q_ok = false break end
+                                    end
+                                end
+                                if not q_ok then continue end
+                            end
                             for _, st in alt do
                                 if #st.states > 0 then styles_need_hover = true end
                             end

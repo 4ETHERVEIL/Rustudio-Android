@@ -2409,7 +2409,19 @@ impl Editor {
         Vec3::new(snap(hit.x), hit.y + size.y / 2.0, snap(hit.z))
     }
 
-    pub fn insert_class(&mut self, class: &str, parent: Ref) {
+    pub fn insert_class(&mut self, class: &str, mut parent: Ref) {
+        // Clouds only render when parented under Workspace.Terrain (Roblox Studio behavior).
+        if class == "Clouds" {
+            let pclass = self.game.doc.class_of(parent);
+            if matches!(pclass.as_deref(), Some("Lighting" | "Workspace" | "DataModel")) {
+                let root = self.game.doc.dom.root_ref();
+                if let Some(ws) = self.game.doc.find_child(root, "Workspace") {
+                    if let Some(terrain) = self.game.doc.find_child(ws, "Terrain") {
+                        parent = terrain;
+                    }
+                }
+            }
+        }
         if class == "Part" {
             self.insert_part(MeshKind::Block);
             if parent != self.game.doc.default_parent() {
@@ -4465,6 +4477,11 @@ impl RustudioApp {
             || self.ed.cloud.published_banner.is_some()
             || self.ed.asset_picker.open
             || self.ed.game.account.open
+            || self.ed.props.color_dialog.is_some()
+            || self.ed.props.brick_popup.is_some()
+            || self.ed.props.ribbon_brick.is_some()
+            || self.ed.props.color_seq_dialog.is_some()
+            || self.ed.props.number_seq_dialog.is_some()
             || egui::Popup::is_any_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), dock_modal_open));
         let mut dock_rect = egui::Rect::NOTHING;
