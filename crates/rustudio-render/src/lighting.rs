@@ -206,7 +206,7 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
                 // NearIntensity = max, FarIntensity = max.
                 "DepthOfFieldEffect" => {
                     let fd = num("FocusDistance", 0.05).max(0.0);
-                    let r = num("InFocusRadius", 30.0).max(0.0);
+                    let r = num("InFocusRadius", 10.0).max(0.0);
                     let ni = num("NearIntensity", 0.75).clamp(0.0, 1.0);
                     let fi = num("FarIntensity", 0.75).clamp(0.0, 1.0);
                     e.dof = Some(match e.dof {

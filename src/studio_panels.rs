@@ -399,9 +399,6 @@ impl Editor {
                     } else {
                         classes.sort_by_key(|c| (!c.to_lowercase().starts_with(&q), c.len(), c.to_string()));
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        chosen = classes.first().map(|s| s.to_string());
-                    }
                     let suggested: &[&str] = if q.is_empty() {
                         match self.game.doc.class_of(pop.parent).as_deref() {
                             Some("Lighting") => &[
@@ -410,7 +407,12 @@ impl Editor {
                                 "SunRaysEffect", "ColorGradingEffect", "Clouds",
                             ],
                             Some("Terrain") => &["Clouds"],
-                            Some(pc) if rustudio_core::doc::is_a(pc, "BasePart") || pc == "Attachment" => &[
+                            Some("Attachment") => &[
+                                "PointLight", "SpotLight", "SurfaceLight", "ParticleEmitter",
+                                "BillboardGui", "Sound", "ProximityPrompt", "Beam", "Trail",
+                                "Fire", "Smoke", "Sparkles",
+                            ],
+                            Some(pc) if rustudio_core::doc::is_a(pc, "BasePart") => &[
                                 "PointLight", "SpotLight", "SurfaceLight", "ParticleEmitter",
                                 "Attachment", "Decal", "Texture", "SurfaceGui",
                                 "BillboardGui", "Sound", "ClickDetector", "ProximityPrompt",
@@ -420,6 +422,9 @@ impl Editor {
                     } else {
                         &[]
                     };
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        chosen = suggested.first().copied().or_else(|| classes.first().copied()).map(|s| s.to_string());
+                    }
                     egui::ScrollArea::vertical().max_height(max_list_h).show(ui, |ui| {
                         if !suggested.is_empty() {
                             ui.label(RichText::new("Suggested").color(theme::TEXT_DIM));
@@ -446,6 +451,9 @@ impl Editor {
                         }
                         let mut last = String::new();
                         for c in classes.iter().take(400) {
+                            if !suggested.is_empty() && suggested.contains(c) {
+                                continue;
+                            }
                             if q.is_empty() {
                                 let k = cat(c);
                                 if k != last {

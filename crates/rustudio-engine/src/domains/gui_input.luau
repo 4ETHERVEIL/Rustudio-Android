@@ -1702,6 +1702,9 @@ local function validate_selector(sel)
     if trimmed:find("::%s*$") or trimmed:find("::%s*,") then
         return "Expected pseudo-instance class after '::'"
     end
+    if trimmed:find("@%s*$") or trimmed:find("@%s*,") or trimmed:find("@[^%w_%-]") then
+        return "Expected query name after '@'"
+    end
     return ""
 end
 get["StyleRule.SelectorError"] = function(r)
@@ -1894,14 +1897,15 @@ local function parse_selector(s)
             else
                 local c = { rel = rel, tags = {}, states = {} }
                 local rest = tok
-                if rest:sub(1, 1) == "&" then c.rel = "self" rest = rest:sub(2) end
+                local had_self = rest:sub(1, 1) == "&"
+                if had_self then c.rel = "self" rest = rest:sub(2) end
                 -- Strip any trailing @QueryName attached directly to a compound token
                 rest = rest:gsub("@([%w_%-]+)", function(qn)
                     queries = queries or {}
                     table.insert(queries, qn)
                     return ""
                 end)
-                if rest ~= "" then
+                if rest ~= "" or had_self then
                     c.class = rest:match("^([%a_][%w_]*)")
                     for kind, name in string.gmatch(rest, "([%.#:])([%w_%-]+)") do
                         if kind == "." then table.insert(c.tags, name)
@@ -2320,7 +2324,8 @@ local function step_styles(style_rev, w, h, hover_sig)
                                 end
                                 if not q_ok then continue end
                             end
-                            for _, st in alt do
+                            for si = 1, #alt do
+                                local st = alt[si]
                                 if #st.states > 0 then styles_need_hover = true end
                             end
                             local last = alt[#alt]

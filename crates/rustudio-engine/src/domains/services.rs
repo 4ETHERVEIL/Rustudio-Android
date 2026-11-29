@@ -2309,7 +2309,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!((class, key), ("CustomEventReceiver", "Source")) || class == "UserGameSettings"
-        || class == "Lighting"
+        || (class == "Lighting" && !matches!(key, "Name" | "Parent" | "Archivable"))
         || crate::runtime::domains::settings_host::is_item_class(class)
         || key == "Sandboxed"
 }

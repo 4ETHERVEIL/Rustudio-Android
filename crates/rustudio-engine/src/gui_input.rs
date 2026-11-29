@@ -869,21 +869,36 @@ impl Gui {
         }
     }
 
-    pub(crate) fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32, safe_compat: u32) -> (Target, [f32; 2], [f32; 2]) {
-        let [sl, st, sr, sb] = crate::runtime::domains::gui_input::device_safe_insets();
-        // SafeAreaCompatibility.FullscreenExtension (1): extend canvas to full viewport while keeping inset coordinates.
-        if safe_compat == 1 && !matches!(insets, Some(0) | Some(3)) {
-            return (
-                Target::Screen(rect.min),
-                [rect.width(), rect.height()],
-                [0.0, -mech::GUI_TOP_INSET],
-            );
+    /// Computes effective device safe insets relative to `rect` inside `win_rect`.
+    /// Returns `[0; 4]` in Edit mode so docked Studio viewports are never clipped by phone cutouts.
+    pub(crate) fn effective_safe_insets(playing: bool, rect: Rect, win_rect: Rect) -> [f32; 4] {
+        if !playing {
+            return [0.0; 4];
         }
+        let [raw_l, raw_t, raw_r, raw_b] = crate::runtime::domains::gui_input::device_safe_insets();
+        [
+            (win_rect.min.x + raw_l - rect.min.x).max(0.0),
+            (win_rect.min.y + raw_t - rect.min.y).max(0.0),
+            (rect.max.x - (win_rect.max.x - raw_r)).max(0.0),
+            (rect.max.y - (win_rect.max.y - raw_b)).max(0.0),
+        ]
+    }
+
+    pub(crate) fn screen_root(
+        &self,
+        rect: Rect,
+        insets: Option<u32>,
+        inset: f32,
+        safe_insets: [f32; 4],
+        playing: bool,
+    ) -> (Target, [f32; 2], [f32; 2]) {
+        let [sl, st, sr, sb] = safe_insets;
+        let top_ref = if playing { mech::GUI_TOP_INSET } else { 0.0 };
         match insets {
             Some(0) => (
                 Target::Screen(rect.min),
                 [rect.width(), rect.height()],
-                [0.0, -mech::GUI_TOP_INSET],
+                [0.0, -top_ref],
             ),
             Some(1) => {
                 let w = (rect.width() - sl - sr).max(0.0);
@@ -891,7 +906,7 @@ impl Gui {
                 (
                     Target::Screen(Pos2::new(rect.left() + sl, rect.top() + st)),
                     [w, h],
-                    [sl, st - mech::GUI_TOP_INSET],
+                    [sl, st - top_ref],
                 )
             }
             Some(3) => {
@@ -905,7 +920,7 @@ impl Gui {
                 (
                     Target::Screen(rect.min + egui::vec2(min_x, min_y)),
                     [max_x - min_x, max_y - min_y],
-                    [min_x, min_y - mech::GUI_TOP_INSET],
+                    [min_x, min_y - top_ref],
                 )
             }
             _ => {
@@ -915,7 +930,7 @@ impl Gui {
                 (
                     Target::Screen(Pos2::new(rect.left() + sl, rect.top() + top)),
                     [w, h],
-                    [sl, top - mech::GUI_TOP_INSET],
+                    [sl, top - top_ref],
                 )
             }
         }
@@ -1036,11 +1051,13 @@ impl Gui {
                         // ScreenGui, whose icons sit at Y scale 0.5 of it, next to the
                         // chat button.
                         let si = enum_u32(d.prop(g, "ScreenInsets"));
-                        let safe_compat = enum_u32(d.prop(g, "SafeAreaCompatibility")).unwrap_or(1);
-                        let clip_safe = boolp(d, g, "ClipToDeviceSafeArea", true) && matches!(si, Some(1) | Some(2) | None);
-                        let ignore = matches!(si, Some(0) | Some(1));
+                        let eff_safe = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
+                        let clip_safe = inp.playing
+                            && boolp(d, g, "ClipToDeviceSafeArea", true)
+                            && matches!(si, Some(1) | Some(2) | None);
+                        let ignore = !inp.playing || matches!(si, Some(0) | Some(1));
                         let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
-                        let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, safe_compat);
+                        let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, eff_safe, inp.playing);
                         roots.push(Root {
                             on_top: true,
                             light: 1.0,
@@ -1089,15 +1106,17 @@ impl Gui {
                                 continue;
                             }
                             let si = enum_u32(d.prop(g, "ScreenInsets"));
-                            let safe_compat = enum_u32(d.prop(g, "SafeAreaCompatibility")).unwrap_or(1);
-                            let clip_safe = boolp(d, g, "ClipToDeviceSafeArea", true) && matches!(si, Some(1) | Some(2) | None);
-                            let ignore = matches!(si, Some(0) | Some(1));
+                            let eff_safe = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
+                            let clip_safe = inp.playing
+                                && boolp(d, g, "ClipToDeviceSafeArea", true)
+                                && matches!(si, Some(1) | Some(2) | None);
+                            let ignore = !inp.playing || matches!(si, Some(0) | Some(1));
                             let inset = if ignore { 0.0 } else { mech::GUI_TOP_INSET };
-                            let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, safe_compat);
+                            let (target, canvas, abs_offset) = self.screen_root(rect, si, inset, eff_safe, inp.playing);
                             roots.push(Root {
                                 on_top: true,
                                 light: 1.0,
-                                order: 1_000_000 + num(d, g, "DisplayOrder", 0.0) as i64,
+                                order: 2_000_000 + num(d, g, "DisplayOrder", 0.0) as i64,
                                 dist: 0.0,
                                 gui: g,
                                 target,
@@ -1339,7 +1358,7 @@ impl Gui {
                     Target::Screen(o) => {
                         let base = Rect::from_min_max(rect.min - o.to_vec2(), rect.max - o.to_vec2());
                         if root.clip_safe {
-                            let [sl, st, sr, sb] = crate::runtime::domains::gui_input::device_safe_insets();
+                            let [sl, st, sr, sb] = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
                             if sl > 0.0 || st > 0.0 || sr > 0.0 || sb > 0.0 {
                                 let safe_view = Rect::from_min_max(
                                     Pos2::new(rect.min.x + sl, rect.min.y + st),

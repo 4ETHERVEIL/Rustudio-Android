@@ -2418,6 +2418,7 @@ impl Editor {
                 if let Some(ws) = self.game.doc.find_child(root, "Workspace") {
                     if let Some(terrain) = self.game.doc.find_child(ws, "Terrain") {
                         parent = terrain;
+                        self.info("Inserted Clouds under Workspace.Terrain (required for rendering)");
                     }
                 }
             }
@@ -5132,8 +5133,12 @@ impl Editor {
         const GAP: f32 = 12.0; // between the bar's buttons (TopBar Constants Padding)
         const TOP_MARGIN: f32 = BAR_H - BUTTON - 2.0 * BUTTON_PAD; // TopBarTopMargin
         const SIDE: f32 = 16.0; // ScreenSideOffset
-        let y = rect.min.y + TOP_MARGIN + (BAR_H - TOP_MARGIN - BUTTON) * 0.5;
-        let x = rect.max.x - SIDE - BUTTON - slot as f32 * (BUTTON + GAP);
+        let [_, raw_t, raw_r, _] = rustudio_engine::runtime::domains::gui_input::device_safe_insets();
+        let win = ui.ctx().viewport_rect();
+        let st = (win.min.y + raw_t - rect.min.y).max(0.0);
+        let sr = (rect.max.x - (win.max.x - raw_r)).max(0.0);
+        let y = rect.min.y + TOP_MARGIN.max(st) + (BAR_H - TOP_MARGIN - BUTTON) * 0.5;
+        let x = rect.max.x - SIDE.max(sr) - BUTTON - slot as f32 * (BUTTON + GAP);
         let r = Rect::from_min_size(Pos2::new(x, y), egui::vec2(BUTTON, BUTTON));
         self.game.touch.zones.ui.push(r);
         let resp = ui.interact(r, ui.id().with(id), egui::Sense::click()).on_hover_text(tip);

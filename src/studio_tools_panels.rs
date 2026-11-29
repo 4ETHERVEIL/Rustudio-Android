@@ -547,8 +547,8 @@ impl Editor {
             if panel == ToolPanel::CommandBar {
                 let rect = ctx.content_rect();
                 win = win.default_pos(egui::pos2(
-                    (rect.center().x - 310.0).max(rect.min.x + 12.0),
-                    (rect.max.y - 160.0).max(rect.min.y + 40.0),
+                    (rect.center().x - clamped_def.x * 0.5).max(rect.min.x + 12.0),
+                    (rect.max.y - clamped_def.y - 24.0).max(rect.min.y + 40.0),
                 ));
             }
             let resp = win.show(ctx, |ui| match panel {
@@ -567,8 +567,9 @@ impl Editor {
                 ToolPanel::AlignmentTool => self.align_tool_panel_ui(ui),
                 ToolPanel::StyleEditor => self.style_editor_panel_ui(ui),
             });
-            if focus {
-                if let Some(r) = resp {
+            if let Some(r) = resp {
+                self.mobile_window_rects.push(r.response.rect);
+                if focus {
                     ctx.move_to_top(r.response.layer_id);
                 }
             }

@@ -375,6 +375,7 @@ impl ColorSequenceDialog {
 }
 
 pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog, frame: u64) -> ColorSeqOut {
+    let mut consumed_key = false;
     let mut out = ColorSeqOut::None;
     let mut dirty = false;
     let (compact, title_h, total_sz, init_pos) = responsive_modal_layout(ctx, COLOR_SEQ_DIALOG_SIZE);
@@ -619,9 +620,11 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                     }
                     d.edit = None;
                     hresp.surrender_focus();
+                    consumed_key = true;
                 } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     d.edit = None;
                     hresp.surrender_focus();
+                    consumed_key = true;
                 }
             }
             if hresp.lost_focus() {
@@ -658,6 +661,11 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
                         }
                         d.time_edit = None;
                         tresp.surrender_focus();
+                        consumed_key = true;
+                    } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        d.time_edit = None;
+                        tresp.surrender_focus();
+                        consumed_key = true;
                     }
                 }
                 if tresp.lost_focus() {
@@ -724,7 +732,7 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
     if matches!(out, ColorSeqOut::None) && dirty {
         out = ColorSeqOut::Changed(d.sequence());
     }
-    if frame > d.opened_frame && d.edit.is_none() && d.time_edit.is_none() && matches!(out, ColorSeqOut::None) {
+    if !consumed_key && frame > d.opened_frame && d.edit.is_none() && d.time_edit.is_none() && matches!(out, ColorSeqOut::None) {
         let (esc, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
         if esc {
             out = ColorSeqOut::Cancel;
@@ -836,6 +844,7 @@ impl NumberSequenceDialog {
 }
 
 pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDialog, frame: u64) -> NumberSeqOut {
+    let mut consumed_key = false;
     let mut out = NumberSeqOut::None;
     let mut dirty = false;
     let (compact, title_h, total_sz, init_pos) = responsive_modal_layout(ctx, NUMBER_SEQ_DIALOG_SIZE);
@@ -928,29 +937,26 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
             let cresp = ui.interact(canvas.expand(8.0), ui.id().with("nseq_canvas"), Sense::click_and_drag());
             if cresp.drag_started() || cresp.clicked() {
                 if let Some(pos) = cresp.interact_pointer_pos() {
-                    let mut hit: Option<(usize, DragPart)> = None;
-                    if d.spec.allow_envelope {
+                    let mut hit: Option<(usize, DragPart)> = d
+                        .keypoints
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            let da = (map(a.time, a.value) - pos).length();
+                            let db = (map(b.time, b.value) - pos).length();
+                            da.total_cmp(&db)
+                        })
+                        .filter(|(_, k)| (map(k.time, k.value) - pos).length() <= 18.0)
+                        .map(|(i, _)| (i, DragPart::Node));
+                    if hit.is_none() && d.spec.allow_envelope {
                         let sk = d.keypoints[d.selected];
                         let top_h = map(sk.time, sk.value + sk.envelope);
                         let bot_h = map(sk.time, sk.value - sk.envelope);
-                        if (pos - top_h).length() <= 12.0 {
+                        if (pos - top_h).length() <= 14.0 {
                             hit = Some((d.selected, DragPart::EnvTop));
-                        } else if (pos - bot_h).length() <= 12.0 {
+                        } else if (pos - bot_h).length() <= 14.0 {
                             hit = Some((d.selected, DragPart::EnvBot));
                         }
-                    }
-                    if hit.is_none() {
-                        hit = d
-                            .keypoints
-                            .iter()
-                            .enumerate()
-                            .min_by(|(_, a), (_, b)| {
-                                let da = (map(a.time, a.value) - pos).length();
-                                let db = (map(b.time, b.value) - pos).length();
-                                da.total_cmp(&db)
-                            })
-                            .filter(|(_, k)| (map(k.time, k.value) - pos).length() <= 18.0)
-                            .map(|(i, _)| (i, DragPart::Node));
                     }
                     if let Some((idx, part)) = hit {
                         d.selected = idx;
@@ -1031,6 +1037,11 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
                             }
                             d.edit_field = None;
                             resp.surrender_focus();
+                            consumed_key = true;
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            d.edit_field = None;
+                            resp.surrender_focus();
+                            consumed_key = true;
                         }
                     }
                     if resp.lost_focus() {
@@ -1076,7 +1087,7 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
     if matches!(out, NumberSeqOut::None) && dirty {
         out = NumberSeqOut::Changed(d.sequence());
     }
-    if frame > d.opened_frame && d.edit_field.is_none() && matches!(out, NumberSeqOut::None) {
+    if !consumed_key && frame > d.opened_frame && d.edit_field.is_none() && matches!(out, NumberSeqOut::None) {
         let (esc, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
         if esc {
             out = NumberSeqOut::Cancel;

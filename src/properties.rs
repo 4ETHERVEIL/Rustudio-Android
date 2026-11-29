@@ -2166,7 +2166,10 @@ impl Editor {
                 .doc
                 .selection
                 .iter()
-                .filter_map(|r| self.game.doc.prop(*r, name).map(|v| (*r, v)))
+                .filter_map(|r| {
+                    let cls = self.game.doc.class_of(*r)?;
+                    self.read_prop_value(*r, &cls, name).map(|v| (*r, v))
+                })
                 .collect();
             self.props.slider_drag = Some(SliderDrag { prop: name.to_string(), originals });
             self.props.active_row = Some(name.to_string());
@@ -2305,12 +2308,23 @@ impl Editor {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
         if let Some(mut pop) = self.props.brick_popup.take() {
             let first = self.game.doc.selection.first().copied();
-            let brick_of = |r: Ref| match self.game.doc.prop(r, &pop.prop) {
-                Some(Variant::BrickColor(b)) => Some(b),
-                _ => match self.game.doc.prop(r, "Color") {
-                    Some(Variant::Color3uint8(c)) => Some(nearest_brick([c.r, c.g, c.b])),
-                    _ => None,
-                },
+            let attr_key = self.props.brick_popup_attr.clone();
+            let brick_of = |r: Ref| {
+                if let Some(ref ak) = attr_key {
+                    if let Some(Variant::Attributes(attrs)) = self.game.doc.prop(r, "Attributes") {
+                        if let Some(Variant::BrickColor(b)) = attrs.get(ak.as_str()) {
+                            return Some(*b);
+                        }
+                    }
+                    return None;
+                }
+                match self.game.doc.prop(r, &pop.prop) {
+                    Some(Variant::BrickColor(b)) => Some(b),
+                    _ => match self.game.doc.prop(r, "Color") {
+                        Some(Variant::Color3uint8(c)) => Some(nearest_brick([c.r, c.g, c.b])),
+                        _ => None,
+                    },
+                }
             };
             let current = first.and_then(|r| brick_of(r)).filter(|&b| {
                 self.game.doc.selection.iter().skip(1).all(|&r| brick_of(r) == Some(b))
@@ -2318,7 +2332,7 @@ impl Editor {
             self.ui_rects.insert("brick.popup", Rect::from_min_size(crate::color_editors::popup_origin(ctx, &pop), crate::color_editors::POPUP_SIZE));
             match brick_popup_ui(ctx, &mut pop, current, self.game.frame_no) {
                 BrickPick::None => self.props.brick_popup = Some(pop),
-                BrickPick::Close => {}
+                BrickPick::Close => { self.props.brick_popup_attr = None; }
                 BrickPick::Picked(b) => {
                     if let Some(attr_k) = self.props.brick_popup_attr.take() {
                         edits.push(Edit::SetAttr(attr_k, Variant::BrickColor(b)));
@@ -2927,6 +2941,7 @@ impl Editor {
                     p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
                     let on_swatch = cfg!(target_os = "android")
+                        || rustudio_core::rustudio_settings::mobile_floating_windows()
                         || resp.interact_pointer_pos().is_some_and(|q| q.x >= val_rect.min.x && q.x < tv.min.x + 8.0);
                     if clicked_val && on_swatch {
                         self.open_attr_color_dialog(&k, rgb);
@@ -3003,7 +3018,12 @@ impl Editor {
                         Pos2::new((val_rect.max.x - dots_w - 4.0).max(val_rect.min.x + 24.0), val_rect.center().y + 6.0),
                     );
                     let dots = Rect::from_min_max(Pos2::new(val_rect.max.x - dots_w, val_rect.min.y), val_rect.max);
-                    crate::sequence_editors::paint_number_sparkline(p.ui.painter(), bar, &ns.keypoints, spec);
+                    if mixed {
+                        p.ui.painter().rect_filled(bar, 1.0, BOX_OFF);
+                        p.ui.painter().rect_stroke(bar, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
+                    } else {
+                        crate::sequence_editors::paint_number_sparkline(p.ui.painter(), bar, &ns.keypoints, spec);
+                    }
                     rustudio_engine::ti::paint(p.ui.painter(), Rect::from_center_size(dots.center(), Vec2::splat(13.0)), "dots", TEXT);
                     if clicked_val {
                         self.open_number_seq_dialog("Attributes", Some(k.clone()), spec, ns.clone());
@@ -3028,7 +3048,7 @@ impl Editor {
                         edits.push(Edit::SetAttr(k, Variant::String(t)));
                     }
                 }
-                Variant::Float64(_) | Variant::Float32(_) | Variant::Int32(_) | Variant::Int64(_) | Variant::Vector2(_) => {
+                Variant::Float64(_) | Variant::Float32(_) | Variant::Int32(_) | Variant::Int64(_) | Variant::Vector2(_) | Variant::UDim(_) | Variant::UDim2(_) => {
                     let shown = if mixed { MIXED_LABEL.to_string() } else { value_text(&self.game.doc, &val) };
                     let init = if mixed { "" } else { shown.as_str() };
                     let col = if mixed { MIXED_COLOR } else { TEXT };
@@ -3052,8 +3072,10 @@ impl Editor {
                 Edit::Prop(name, v) if name == "CornerRadius" && self.game.doc.class_of(first).as_deref() == Some("UICorner") => {
                     let mut batch = Vec::new();
                     for &r in sel {
-                        for prop in ["CornerRadius", "TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"] {
-                            batch.push((r, ustr(prop), v.clone()));
+                        if self.game.doc.class_of(r).as_deref() == Some("UICorner") {
+                            for prop in ["CornerRadius", "TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"] {
+                                batch.push((r, ustr(prop), v.clone()));
+                            }
                         }
                     }
                     self.game.doc.set_props("Set CornerRadius", batch, None);

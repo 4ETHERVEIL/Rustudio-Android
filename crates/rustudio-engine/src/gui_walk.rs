@@ -2633,6 +2633,7 @@ impl Walk<'_, '_> {
                 }
             }
         } else if class == "CanvasGroup" && (has_corner || gradient.is_some()) {
+            self.gui.no_cache = Some("CanvasGroupFx");
             let desc_start = self.items.len();
             self.replaying += 1;
             self.children(r, content, me);
@@ -2661,10 +2662,12 @@ impl Walk<'_, '_> {
         let mod_color = |c: Color32, p: Pos2, gr: &Grad| -> Color32 {
             let (gc, gt) = gr.at(p);
             let a = (1.0 - gt).clamp(0.0, 1.0);
-            Color32::from_rgba_unmultiplied(
-                ((c.r() as f32 * gc[0]).round() as u32).min(255) as u8,
-                ((c.g() as f32 * gc[1]).round() as u32).min(255) as u8,
-                ((c.b() as f32 * gc[2]).round() as u32).min(255) as u8,
+            // Color32 stores premultiplied RGBA: scale RGB by both tint and alpha factor `a`
+            // without double-premultiplying by existing `c.a()`.
+            Color32::from_rgba_premultiplied(
+                ((c.r() as f32 * gc[0] * a).round() as u32).min(255) as u8,
+                ((c.g() as f32 * gc[1] * a).round() as u32).min(255) as u8,
+                ((c.b() as f32 * gc[2] * a).round() as u32).min(255) as u8,
                 ((c.a() as f32 * a).round() as u32).min(255) as u8,
             )
         };
@@ -2686,14 +2689,13 @@ impl Walk<'_, '_> {
                         }
                     }
                     Shape::Text(ts) => {
-                        if let Some(col) = ts.override_text_color {
-                            ts.override_text_color = Some(mod_color(col, ts.pos, gr));
-                        } else {
-                            let galley = Arc::make_mut(&mut ts.galley);
-                            for row in &mut galley.rows {
-                                for v in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
-                                    v.color = mod_color(v.color, ts.pos + v.pos.to_vec2(), gr);
-                                }
+                        let ov = ts.override_text_color.take();
+                        let galley = Arc::make_mut(&mut ts.galley);
+                        for row in &mut galley.rows {
+                            let row_off = ts.pos.to_vec2() + row.pos.to_vec2();
+                            for v in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
+                                let base = ov.unwrap_or(v.color);
+                                v.color = mod_color(base, (v.pos.to_vec2() + row_off).to_pos2(), gr);
                             }
                         }
                     }
@@ -2719,11 +2721,13 @@ impl Walk<'_, '_> {
                     Shape::Text(ts) => {
                         let galley = Arc::make_mut(&mut ts.galley);
                         for row in &mut galley.rows {
+                            let row_off = ts.pos.to_vec2() + row.pos.to_vec2();
                             let local_rect = Rect::from_min_max(
-                                rect.min - ts.pos.to_vec2(),
-                                rect.max - ts.pos.to_vec2(),
+                                rect.min - row_off,
+                                rect.max - row_off,
                             );
-                            let r_mut = Arc::make_mut(&mut row.row); r_mut.visuals.mesh = clip_mesh_rounded(&r_mut.visuals.mesh, local_rect, radii);
+                            let r_mut = Arc::make_mut(&mut row.row);
+                            r_mut.visuals.mesh = clip_mesh_rounded(&r_mut.visuals.mesh, local_rect, radii);
                         }
                     }
                     _ => {}

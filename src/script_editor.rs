@@ -2285,15 +2285,9 @@ impl Editor {
         let script_path = crate::mcp::tree::path(&self.game.doc, r);
         let script_bps = rustudio_engine::debugger::breakpoints_for(&script_path);
         let pause_snap = rustudio_engine::debugger::pause_snapshot();
-        let norm_this = rustudio_engine::debugger::normalize_source(&script_path);
         let paused_line_here = pause_snap
             .as_ref()
-            .filter(|snap| {
-                !snap.source.is_empty()
-                    && (snap.source == norm_this
-                        || snap.source.ends_with(&format!(".{norm_this}"))
-                        || norm_this.ends_with(&format!(".{}", snap.source)))
-            })
+            .filter(|snap| rustudio_engine::debugger::source_matches(&snap.source, &script_path))
             .map(|snap| snap.line);
         let is_playing_now = self.game.is_playing();
         if pause_snap.is_some() || (is_playing_now && rustudio_engine::debugger::has_any_breakpoints()) {

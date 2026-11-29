@@ -2982,9 +2982,20 @@ impl Editor {
         None
     }
 
-    fn gui_rotate_handle_pos(gui_rect: Rect) -> Pos2 {
+    /// Returns `(handle_center, stem_base)` for the 2D rotation lollipop, flipping below or
+    /// clamping inside `viewport` when the object sits against the top edge.
+    fn gui_rotate_handle_pos(gui_rect: Rect, viewport: Rect) -> (Pos2, Pos2) {
         let stem = if cfg!(target_os = "android") { 26.0 } else { 20.0 };
-        Pos2::new(gui_rect.center().x, gui_rect.top() - stem)
+        let rot_r = if cfg!(target_os = "android") { 6.0 } else { 4.5 };
+        let cx = gui_rect.center().x.clamp(viewport.left() + rot_r + 2.0, viewport.right() - rot_r - 2.0);
+        if gui_rect.top() - stem - rot_r >= viewport.top() + 2.0 {
+            (Pos2::new(cx, gui_rect.top() - stem), Pos2::new(cx, gui_rect.top()))
+        } else if gui_rect.bottom() + stem + rot_r <= viewport.bottom() - 2.0 {
+            (Pos2::new(cx, gui_rect.bottom() + stem), Pos2::new(cx, gui_rect.bottom()))
+        } else {
+            let y = (gui_rect.top() + stem).min(viewport.bottom() - rot_r - 2.0);
+            (Pos2::new(cx, y), Pos2::new(cx, gui_rect.top().max(viewport.top())))
+        }
     }
 
     /// Returns which handle (8 resize, Rotate, or AnchorPoint) contains `pos`.
@@ -2992,7 +3003,7 @@ impl Editor {
         let (r, gui_rect) = self.selected_gui_overlay_rect(viewport)?;
         let hit_r = gui_handle_hit_radius();
         let (_, size_locked) = self.gui_layout_locks(r);
-        let rot_c = Self::gui_rotate_handle_pos(gui_rect);
+        let (rot_c, _) = Self::gui_rotate_handle_pos(gui_rect, viewport);
         if (pos - rot_c).length() <= hit_r {
             return Some(GuiHandle::Rotate);
         }
@@ -3003,8 +3014,19 @@ impl Editor {
                 }
             }
         }
-        // Do not hijack center-of-button drags with the AnchorPoint dot on touch;
-        // AnchorPoint is edited cleanly via the UI ribbon Anchor menu or Properties panel.
+        // Do not hijack center-of-button drags with the AnchorPoint dot on Android touch;
+        // on desktop mouse, allow direct AnchorPoint dragging.
+        #[cfg(not(target_os = "android"))]
+        {
+            let anchor = match self.game.doc.prop(r, "AnchorPoint") {
+                Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
+                _ => Vec2::ZERO,
+            };
+            let ap = gui_rect.min + Vec2::new(gui_rect.width() * anchor.x, gui_rect.height() * anchor.y);
+            if (pos - ap).length() <= hit_r * 0.75 {
+                return Some(GuiHandle::AnchorPoint);
+            }
+        }
         None
     }
 
@@ -3455,9 +3477,9 @@ impl Editor {
                 painter.rect_stroke(hr, 1.5, Stroke::new(1.5, blue), egui::StrokeKind::Outside);
             }
         }
-        // Rotation lollipop handle above top-center.
-        let rot_c = Self::gui_rotate_handle_pos(gui_rect);
-        painter.line_segment([Pos2::new(gui_rect.center().x, gui_rect.top()), rot_c], Stroke::new(1.5, blue));
+        // Rotation lollipop handle (flips below or clamps inside viewport near top edge).
+        let (rot_c, rot_base) = Self::gui_rotate_handle_pos(gui_rect, viewport);
+        painter.line_segment([rot_base, rot_c], Stroke::new(1.5, blue));
         let rot_r = if cfg!(target_os = "android") { 6.0 } else { 4.5 };
         painter.circle_filled(rot_c, rot_r, Color32::WHITE);
         painter.circle_stroke(rot_c, rot_r, Stroke::new(1.5, blue));
@@ -3512,11 +3534,13 @@ impl Editor {
         let Some((_, gui_rect)) = self.selected_gui_overlay_rect(viewport) else {
             return;
         };
-        let hit_r = gui_handle_hit_radius();
-        let bottom_gap = hit_r + 8.0;
+        let handle_half = if cfg!(target_os = "android") { 6.0 } else { 4.0 };
         let rot_stem = if cfg!(target_os = "android") { 26.0 } else { 20.0 };
-        let top_gap = rot_stem + hit_r + 8.0;
-        let bar_w = 278.0f32.min((viewport.width() - 12.0).max(120.0));
+        let (rot_c, _) = Self::gui_rotate_handle_pos(gui_rect, viewport);
+        let rot_below = rot_c.y > gui_rect.bottom();
+        let bottom_gap = if rot_below { rot_stem + 12.0 } else { handle_half + 8.0 };
+        let top_gap = if rot_below { handle_half + 8.0 } else { rot_stem + 12.0 };
+        let bar_w = 300.0f32.min((viewport.width() - 12.0).max(120.0));
         let bar_h = 30.0f32;
         let x = (gui_rect.center().x - bar_w * 0.5)
             .clamp(viewport.left() + 6.0, (viewport.right() - bar_w - 6.0).max(viewport.left() + 6.0));
@@ -3525,7 +3549,7 @@ impl Editor {
         } else if gui_rect.top() - top_gap - bar_h >= viewport.top() + 4.0 {
             gui_rect.top() - top_gap - bar_h
         } else {
-            viewport.top() + 6.0
+            (viewport.bottom() - bar_h - 10.0).max(viewport.top() + 6.0)
         };
         let area_resp = egui::Area::new(egui::Id::new("gui_quick_actions_bar"))
             .order(egui::Order::Foreground)

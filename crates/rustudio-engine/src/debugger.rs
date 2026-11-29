@@ -60,10 +60,10 @@ thread_local! {
     static WORKER_THREAD: Cell<bool> = const { Cell::new(false) };
     static WORKER_GEN: Cell<u64> = const { Cell::new(0) };
     static PAUSE_ELAPSED_MS: Cell<u64> = const { Cell::new(0) };
+    static LOCAL_STEPPING: Cell<bool> = const { Cell::new(false) };
 }
 
 static SESSION_GEN: AtomicU64 = AtomicU64::new(1);
-static DEBUGGER_STEPPING: AtomicBool = AtomicBool::new(false);
 
 pub fn set_worker_thread(on: bool) {
     WORKER_THREAD.with(|w| w.set(on));
@@ -236,7 +236,7 @@ pub fn abort_pause() {
     SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     ABORTING.store(true, Ordering::Release);
     PAUSE_NEXT.store(false, Ordering::Release);
-    DEBUGGER_STEPPING.store(false, Ordering::Release);
+    LOCAL_STEPPING.with(|ls| ls.set(false));
     if let Ok(mut sm) = step_state().lock() {
         *sm = StepMode::None;
     }
@@ -255,7 +255,7 @@ pub fn reset_for_play() {
     WORKER_GEN.with(|wg| wg.set(g));
     ABORTING.store(false, Ordering::Release);
     PAUSE_NEXT.store(false, Ordering::Release);
-    DEBUGGER_STEPPING.store(false, Ordering::Release);
+    LOCAL_STEPPING.with(|ls| ls.set(false));
     if let Ok(mut sm) = step_state().lock() {
         *sm = StepMode::None;
     }
@@ -326,9 +326,28 @@ fn has_matching_breakpoint(norm_src: &str, line: usize) -> bool {
     false
 }
 
+/// Returns true if a runtime paused source matches an editor script path
+/// (including `StarterGui`/`StarterPlayerScripts`/`StarterCharacterScripts`/`StarterPack` clones).
+pub fn source_matches(snap_source: &str, editor_source: &str) -> bool {
+    if snap_source.is_empty() || editor_source.is_empty() {
+        return false;
+    }
+    let norm_ed = normalize_source(editor_source);
+    let norm_snap = normalize_source(snap_source);
+    for cand in starter_aliases(&norm_snap) {
+        if cand == norm_ed
+            || cand.ends_with(&format!(".{norm_ed}"))
+            || norm_ed.ends_with(&format!(".{cand}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn arm_pause_next_if_requested(lua: &Lua) {
-    if PAUSE_NEXT.load(Ordering::Acquire) && is_worker_thread() {
-        DEBUGGER_STEPPING.store(true, Ordering::Release);
+    if PAUSE_NEXT.load(Ordering::Acquire) && is_current_worker() {
+        LOCAL_STEPPING.with(|ls| ls.set(true));
         unsafe {
             let _ = lua.exec_raw::<()>((), |state| {
                 ffi::lua_singlestep(state, 1);
@@ -354,23 +373,12 @@ pub fn arm_function_breakpoints(lua: &Lua, func: &Function, source: &str) {
     if lines.is_empty() {
         return;
     }
-    let mut snapped = Vec::new();
     unsafe {
         let _ = lua.exec_raw::<()>(func.clone(), |state| {
             for &line in &lines {
-                let target = ffi::lua_breakpoint(state, -1, line as c_int, 1);
-                if target > 0 {
-                    snapped.push(target as usize);
-                }
+                let _ = ffi::lua_breakpoint(state, -1, line as c_int, 1);
             }
         });
-    }
-    if !snapped.is_empty() {
-        let mut map = breakpoints_map().lock().unwrap_or_else(|e| e.into_inner());
-        let set = map.entry(norm).or_default();
-        for t in snapped {
-            set.insert(t);
-        }
     }
 }
 
@@ -485,7 +493,7 @@ unsafe fn capture_snapshot(state: *mut ffi::lua_State, top_source: String, top_l
 unsafe fn current_source_and_line(state: *mut ffi::lua_State, ar: *mut ffi::lua_Debug) -> (String, usize) {
     unsafe {
         let mut info: ffi::lua_Debug = std::mem::zeroed();
-        let what = b"sl ".as_ptr() as *const c_char;
+        let what = b"sl\0".as_ptr() as *const c_char;
         if ffi::lua_getinfo(state, 0, what, &mut info) != 0 {
             let src = normalize_source(&cstr_to_string(info.source));
             let line = if !ar.is_null() && (*ar).currentline > 0 {
@@ -554,7 +562,7 @@ unsafe fn pause_here(state: *mut ffi::lua_State, ar: *mut ffi::lua_Debug) {
                 if let Ok(mut sm) = step_state().lock() {
                     *sm = StepMode::None;
                 }
-                if DEBUGGER_STEPPING.swap(false, Ordering::AcqRel) {
+                if LOCAL_STEPPING.with(|ls| ls.replace(false)) {
                     ffi::lua_singlestep(state, 0);
                 }
             }
@@ -562,7 +570,7 @@ unsafe fn pause_here(state: *mut ffi::lua_State, ar: *mut ffi::lua_Debug) {
                 if let Ok(mut sm) = step_state().lock() {
                     *sm = StepMode::Into;
                 }
-                DEBUGGER_STEPPING.store(true, Ordering::Release);
+                LOCAL_STEPPING.with(|ls| ls.set(true));
                 ffi::lua_singlestep(state, 1);
             }
             StepAction::StepOver => {
@@ -572,7 +580,7 @@ unsafe fn pause_here(state: *mut ffi::lua_State, ar: *mut ffi::lua_Debug) {
                         origin_line: line as i32,
                     };
                 }
-                DEBUGGER_STEPPING.store(true, Ordering::Release);
+                LOCAL_STEPPING.with(|ls| ls.set(true));
                 ffi::lua_singlestep(state, 1);
             }
             StepAction::StepOut => {
@@ -581,7 +589,7 @@ unsafe fn pause_here(state: *mut ffi::lua_State, ar: *mut ffi::lua_Debug) {
                         target_depth: (depth - 1).max(0),
                     };
                 }
-                DEBUGGER_STEPPING.store(true, Ordering::Release);
+                LOCAL_STEPPING.with(|ls| ls.set(true));
                 ffi::lua_singlestep(state, 1);
             }
         }
@@ -603,7 +611,7 @@ unsafe extern "C-unwind" fn on_debug_break(state: *mut ffi::lua_State, ar: *mut 
 
 unsafe extern "C-unwind" fn on_debug_step(state: *mut ffi::lua_State, ar: *mut ffi::lua_Debug) {
     if ABORTING.load(Ordering::Relaxed) || !is_current_worker() {
-        if DEBUGGER_STEPPING.swap(false, Ordering::AcqRel) {
+        if LOCAL_STEPPING.with(|ls| ls.replace(false)) {
             unsafe { ffi::lua_singlestep(state, 0) };
         }
         return;
@@ -613,7 +621,7 @@ unsafe extern "C-unwind" fn on_debug_step(state: *mut ffi::lua_State, ar: *mut f
             pause_here(state, ar);
             return;
         }
-        if !DEBUGGER_STEPPING.load(Ordering::Acquire) {
+        if !LOCAL_STEPPING.with(|ls| ls.get()) {
             // Single-stepping was enabled by script_profiler::exact, not the debugger.
             return;
         }
@@ -622,7 +630,7 @@ unsafe extern "C-unwind" fn on_debug_step(state: *mut ffi::lua_State, ar: *mut f
         let cur_line = if !ar.is_null() { (*ar).currentline } else { 0 };
         let should_stop = match mode {
             StepMode::None => {
-                if DEBUGGER_STEPPING.swap(false, Ordering::AcqRel) {
+                if LOCAL_STEPPING.with(|ls| ls.replace(false)) {
                     ffi::lua_singlestep(state, 0);
                 }
                 false
