@@ -434,7 +434,8 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
                 let y = (q.y - field.min.y).clamp(0.0, field.height() - 1.0) as i32;
                 let hue = 360 - x * 360 / (field.width() as i32 - 1);
                 let sat = 255 - y * 255 / (field.height() as i32 - 1);
-                d.set_hsv(hue, sat, d.hsv.2);
+                let val = if d.hsv.2 == 0 { 255 } else { d.hsv.2 };
+                d.set_hsv(hue, sat, val);
                 if d.rgb != prev {
                     out = DialogOut::Changed(d.rgb);
                 }

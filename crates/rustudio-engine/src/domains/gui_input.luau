@@ -938,7 +938,7 @@ local function gain(box, click_pos)
     if old_s == nil then old_s = -1 end
     cursor[box] = target
     selstart[box] = -1
-    G.sync_tb_sel(box, target, -1)
+    G.sync_tb_sel(box, target, -1, false)
     if old_c ~= target then changed(box, "CursorPosition") end
     if old_s ~= -1 then changed(box, "SelectionStart") end
     check_gui_state(box)
@@ -954,7 +954,7 @@ local function lose(box, enter, input)
     if old_s == nil then old_s = -1 end
     cursor[box] = -1
     selstart[box] = -1
-    G.sync_tb_sel(box, -1, -1)
+    G.sync_tb_sel(box, -1, -1, false)
     if old_c ~= -1 then changed(box, "CursorPosition") end
     if old_s ~= -1 then changed(box, "SelectionStart") end
     check_gui_state(box)

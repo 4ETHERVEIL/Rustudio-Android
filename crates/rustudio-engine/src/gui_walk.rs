@@ -2204,8 +2204,9 @@ impl Walk<'_, '_> {
             let short = rect.width().min(rect.height());
             let base_u = udim(d, c, "CornerRadius");
             let base = base_u[0] * short + base_u[1] * me.scale;
+            let inst_props = d.dom.get_by_ref(c).map(|i| &i.properties);
             let read_c = |prop: &str| -> f32 {
-                if d.prop(c, prop).is_some() {
+                if inst_props.is_some_and(|p| p.contains_key(&rbx_dom_weak::ustr(prop))) {
                     let u = udim(d, c, prop);
                     u[0] * short + u[1] * me.scale
                 } else {
@@ -3210,6 +3211,19 @@ impl Walk<'_, '_> {
         let tt = num(d, r, "TextTransparency", 0.0);
         let focused = self.gui.focus == Some(r);
         let is_textbox = class == "TextBox";
+        let raw_text = if is_textbox && focused {
+            if let Some((tr, ref pending)) = self.gui.tb_text {
+                if tr == r {
+                    pending.clone()
+                } else {
+                    raw_text
+                }
+            } else {
+                raw_text
+            }
+        } else {
+            raw_text
+        };
         let is_placeholder = is_textbox && raw_text.is_empty();
         // Roblox shows PlaceholderText whenever Text is empty, even while focused.
         let mut text = if is_placeholder {
@@ -3453,10 +3467,7 @@ impl Walk<'_, '_> {
         };
         // Sync script cursor/selection writes so drawing reflects live CursorPosition/SelectionStart.
         let (tb_cur, tb_sel) = if focused {
-            let sh = super::share();
-            let c = sh.tb_cursor.get(&r).copied().unwrap_or(self.gui.tb_cursor);
-            let s = sh.tb_sel.get(&r).copied().unwrap_or(self.gui.tb_sel);
-            (c, s)
+            (self.gui.tb_cursor, self.gui.tb_sel)
         } else {
             (-1, -1)
         };
@@ -3789,7 +3800,13 @@ impl Walk<'_, '_> {
             let tap_c = if c.a() < 255 && c.a() > 0 {
                 let a_norm = c.a() as f32 / 255.0;
                 let per_tap = 1.0 - (1.0 - a_norm).powf(1.0 / 3.0);
-                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (per_tap * 255.0).round().clamp(1.0, 255.0) as u8)
+                let scale = per_tap / a_norm;
+                Color32::from_rgba_premultiplied(
+                    ((c.r() as f32 * scale).round() as u32).min(255) as u8,
+                    ((c.g() as f32 * scale).round() as u32).min(255) as u8,
+                    ((c.b() as f32 * scale).round() as u32).min(255) as u8,
+                    (per_tap * 255.0).round().clamp(1.0, 255.0) as u8,
+                )
             } else {
                 c
             };

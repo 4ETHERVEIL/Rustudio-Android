@@ -5143,15 +5143,15 @@ impl Editor {
         self.game.touch.zones.ui.push(r);
         let resp = ui.interact(r, ui.id().with(id), egui::Sense::click()).on_hover_text(tip);
         let painter = ui.painter_at(rect);
-        // (iconBase.png: black at 0.5, corners 8 of its 32)
-        painter.rect_filled(r, 8.0, Color32::from_black_alpha(128));
+        const RADIUS: f32 = BUTTON * 0.5;
+        painter.rect_filled(r, RADIUS, Color32::from_black_alpha(128));
         glyph(&painter, r);
         // IconButton's StateOverlay: black at 0.3 while pressed, white at 0.1 while hovered.
         let down_on = resp.is_pointer_button_down_on();
         if down_on {
-            painter.rect_filled(r, 8.0, Color32::from_black_alpha(77));
+            painter.rect_filled(r, RADIUS, Color32::from_black_alpha(77));
         } else if resp.hovered() {
-            painter.rect_filled(r, 8.0, Color32::from_white_alpha(26));
+            painter.rect_filled(r, RADIUS, Color32::from_white_alpha(26));
         }
         // A click, or a press on it let go over it: egui's click needs the
         // release within 0.8 s and 6 points of the press, and a game's long

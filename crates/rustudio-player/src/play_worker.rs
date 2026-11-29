@@ -1109,7 +1109,8 @@ impl Game {
             Receive::Stopped => return,
         }
         let dt = (dt + std::mem::take(&mut threaded.deferred_dt)).min(rustudio_core::mech::MAX_FRAME_DT);
-        let wait_for_publication = std::mem::take(&mut threaded.follow_local_input) || textbox_edit;
+        let follow_input = std::mem::take(&mut threaded.follow_local_input);
+        let wait_for_publication = (!cfg!(target_os = "android") && follow_input) || textbox_edit;
         let edits = threaded.queued_edits.take().expect("edits scanned at this boundary");
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");

@@ -1606,7 +1606,17 @@ impl Gui {
                     // A UIScale under the GUI itself scales offsets and text, not
                     // the canvas (Studio: RoundResultsGui at 1.5 keeps its
                     // full-screen Background, labels 1.5x, still centred).
-                    let root_scale = root_ui_scale(d, g);
+                    let mut root_scale = root_ui_scale(d, g);
+                    // In docked Play mode on landscape phones, CoreGui.RobloxGui's desktop SettingsHub
+                    // (~600pt tall) overflows short viewports (~400pt). Scale offsets/text proportionally
+                    // while keeping scale-based backdrops full-viewport.
+                    if w.input.playing
+                        && canvas[1] > 1.0
+                        && canvas[1] < 560.0
+                        && d.dom.get_by_ref(g).is_some_and(|i| i.name == "RobloxGui")
+                    {
+                        root_scale *= (canvas[1] / 600.0).clamp(0.62, 1.0);
+                    }
                     w.children(
                         g,
                         padded(d, g, canvas_rect, root_scale),
@@ -2183,11 +2193,15 @@ impl Gui {
                             let caret = self.textbox_pos_from_screen(top.r, t.pos);
                             if self.focus != Some(top.r) {
                                 self.focus = Some(top.r);
+                                self.tb_text = None;
+                                self.tb_doc_base = None;
                                 self.tb_sel = -1;
+                                self.tb_held_key = None;
                                 if let Some(c) = caret {
                                     self.tb_cursor = c as i32;
                                 }
                                 let mut sh = super::share();
+                                sh.tb_focus_click = caret.map(|cp| (top.r, cp));
                                 sh.focus_events.push((top.r, true, false, Some((1, x, y))));
                                 sh.focus = Some(top.r);
                                 if let Some(c) = caret {
@@ -2201,6 +2215,13 @@ impl Gui {
                                 let mut sh = super::share();
                                 sh.tb_cursor.insert(top.r, c as i32);
                                 sh.tb_sel.insert(top.r, -1);
+                                drop(sh);
+                                self.events.push(GuiEvent::TextBoxUpdate {
+                                    r: top.r,
+                                    text: None,
+                                    cursor: Some(c as i32),
+                                    selection: Some(-1),
+                                });
                             }
                         }
                     }
@@ -2943,6 +2964,8 @@ impl Gui {
         let Some(f) = self.focus else { return false };
         if !doc.exists(f) {
             self.focus = None;
+            self.tb_text = None;
+            self.tb_doc_base = None;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
@@ -2953,8 +2976,31 @@ impl Gui {
             sh.tb_sel.insert(f, -1);
             return false;
         }
-        // Keep live cursor valid against the document's current Text.
-        let cur_text = text_prop(doc, f, "Text");
+        // Use UI-authoritative `tb_text` while edits are in flight to the Play worker so a
+        // stale mirrored `doc` snapshot (>16ms worker frame) never clamps `tb_cursor` back to 1.
+        let doc_text = text_prop(doc, f, "Text");
+        let cur_text = if let (Some((tr, pending)), Some((br, base))) = (self.tb_text.clone(), self.tb_doc_base.clone()) {
+            if tr == f && br == f {
+                if doc_text == pending {
+                    self.tb_doc_base = Some((f, doc_text));
+                    pending
+                } else if doc_text != base {
+                    self.tb_text = Some((f, doc_text.clone()));
+                    self.tb_doc_base = Some((f, doc_text.clone()));
+                    doc_text
+                } else {
+                    pending
+                }
+            } else {
+                self.tb_text = Some((f, doc_text.clone()));
+                self.tb_doc_base = Some((f, doc_text.clone()));
+                doc_text
+            }
+        } else {
+            self.tb_text = Some((f, doc_text.clone()));
+            self.tb_doc_base = Some((f, doc_text.clone()));
+            doc_text
+        };
         let editable = boolp(doc, f, "TextEditable", true);
         let multi_line = boolp(doc, f, "MultiLine", false);
         let clear_on_focus = boolp(doc, f, "ClearTextOnFocus", true);
@@ -3087,6 +3133,9 @@ impl Gui {
                 break;
             }
             if out.changed_cursor || out.changed_selection || out.changed_text {
+                if out.changed_text {
+                    self.tb_text = Some((f, state.text.clone()));
+                }
                 self.tb_cursor = state.cursor;
                 self.tb_sel = state.selection_start;
                 self.tb_blink = now_s;

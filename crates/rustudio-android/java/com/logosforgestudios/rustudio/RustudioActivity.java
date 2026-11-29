@@ -1331,16 +1331,33 @@ public class RustudioActivity extends NativeActivity {
         // Android routes hardware keyboard shortcuts through the Java View hierarchy
         // instead of NativeActivity's AInputQueue. Forward them directly to Rust so
         // Ctrl+C/V/X/A/Z/Y/S/D/F/M, F5, Shift+F5, Alt+S, and Esc always work.
-        if (imeView != null && imeView.hasFocus() && event != null) {
+        if (event != null) {
             int action = event.getAction();
             int code = event.getKeyCode();
-            if (action == KeyEvent.ACTION_DOWN && isShortcutKeyEvent(event)) {
-                activeShortcutKeys.add(code);
-                nativeHardwareKey(code, event.getMetaState(), true, event.getRepeatCount() > 0);
-                return true;
-            } else if (action == KeyEvent.ACTION_UP && (isShortcutKeyEvent(event) || activeShortcutKeys.remove(code))) {
-                activeShortcutKeys.remove(code);
-                nativeHardwareKey(code, event.getMetaState(), false, false);
+            if (imeView != null && imeView.hasFocus()) {
+                if (action == KeyEvent.ACTION_DOWN && isShortcutKeyEvent(event)) {
+                    activeShortcutKeys.add(code);
+                    nativeHardwareKey(code, event.getMetaState(), true, event.getRepeatCount() > 0);
+                    return true;
+                } else if (action == KeyEvent.ACTION_UP && (isShortcutKeyEvent(event) || activeShortcutKeys.remove(code))) {
+                    activeShortcutKeys.remove(code);
+                    nativeHardwareKey(code, event.getMetaState(), false, false);
+                    return true;
+                }
+            } else if ((action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)
+                    && code != KeyEvent.KEYCODE_BACK
+                    && code != KeyEvent.KEYCODE_HOME
+                    && code != KeyEvent.KEYCODE_VOLUME_UP
+                    && code != KeyEvent.KEYCODE_VOLUME_DOWN
+                    && code != KeyEvent.KEYCODE_VOLUME_MUTE
+                    && code != KeyEvent.KEYCODE_POWER) {
+                // Fast-path non-IME hardware keys directly on the Java UI thread so
+                // Android's InputDispatcher never stalls 1-KeyEvent-per-frame on AInputQueue
+                // when spamming WASD keys in Playtest. Drop redundant OS repeats outside IME.
+                if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() > 0) {
+                    return true;
+                }
+                nativeHardwareKey(code, event.getMetaState(), action == KeyEvent.ACTION_DOWN, false);
                 return true;
             }
         }

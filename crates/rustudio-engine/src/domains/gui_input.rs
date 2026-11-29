@@ -942,7 +942,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "sync_tb_sel",
-        lua.create_function(|_, (inst, cur, sel): (Value, Option<i32>, Option<i32>)| {
+        lua.create_function(|_, (inst, cur, sel, from_script): (Value, Option<i32>, Option<i32>, Option<bool>)| {
             if let Some(r) = opt_inst(&inst) {
                 let mut sh = crate::gui::share();
                 if let Some(c) = cur {
@@ -951,7 +951,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 if let Some(s) = sel {
                     sh.tb_sel.insert(r, s);
                 }
-                sh.tb_script_sel.push((r, cur, sel));
+                if from_script.unwrap_or(true) {
+                    sh.tb_script_sel.push((r, cur, sel));
+                }
             }
             Ok(())
         })?,

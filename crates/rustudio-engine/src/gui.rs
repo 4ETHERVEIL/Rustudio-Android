@@ -573,6 +573,10 @@ pub struct Gui {
     /// Live editing cursor (1-based UTF-8 byte offset, or -1 unfocused) & selection anchor.
     tb_cursor: i32,
     tb_sel: i32,
+    /// UI-authoritative TextBox text while edits are in flight to the Play worker, plus
+    /// the last mirrored `doc` text observed (so stale worker snapshots never clamp `tb_cursor`).
+    pub(super) tb_text: Option<(Ref, String)>,
+    pub(super) tb_doc_base: Option<(Ref, String)>,
     /// Horizontal scroll offset (canvas px) per unwrapped TextBox.
     tb_scroll: HashMap<Ref, f32>,
     /// Last laid-out glyph geometry per drawn TextBox (for mouse click/drag hit-testing).
