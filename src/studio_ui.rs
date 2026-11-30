@@ -299,6 +299,7 @@ pub const VIEW: &[M] = &[
     I("Performance Overlay", "", "perf_overlay"),
     I("Editor Virtual Joystick", "", "editor_joystick"),
     I("Floating Mobile Windows", "", "mobile_floating_windows"),
+    I("Virtual Mouse Pointer", "", "virtual_mouse"),
     S,
     I("Show View Selector", "", "view_selector"),
     I("Show Wind Direction", "", "wind_direction"),

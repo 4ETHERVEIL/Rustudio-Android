@@ -321,6 +321,8 @@ pub struct Editor {
     pub editor_joystick: crate::editor_joystick::EditorJoystick,
     /// Right-side touch-drag camera rotation controller for Edit mode.
     pub touch_look: crate::editor_joystick::TouchLookController,
+    /// Draggable on-screen virtual mouse touchpad overlay.
+    pub virtual_mouse: crate::virtual_mouse::VirtualMousePad,
     /// Screen rects occupied by in-viewport floating mobile windows this frame.
     pub mobile_window_rects: Vec<egui::Rect>,
     pub mobile_drag_rects: Vec<egui::Rect>,
@@ -418,6 +420,9 @@ pub struct RustudioApp {
     /// egui points), last poll timestamp, and last viewport size.
     #[cfg(target_os = "android")]
     android_insets: ([f32; 4], Option<Instant>, egui::Vec2),
+    /// Last applied Android display cutout mode ("safe_pad" | "avoid" | "fullscreen_ignore").
+    #[cfg(target_os = "android")]
+    last_cutout_mode: &'static str,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -577,6 +582,7 @@ impl RustudioApp {
             joystick_config: crate::editor_joystick::JoystickConfig::default(),
             editor_joystick: crate::editor_joystick::EditorJoystick::new(),
             touch_look: crate::editor_joystick::TouchLookController::new(),
+            virtual_mouse: crate::virtual_mouse::VirtualMousePad::new(),
             mobile_window_rects: Vec::new(),
             mobile_drag_rects: Vec::new(),
             perf_overlay: crate::perf_overlay::PerfOverlay::default(),
@@ -771,6 +777,8 @@ impl RustudioApp {
             text_bar: Default::default(),
             #[cfg(target_os = "android")]
             android_insets: ([0.0; 4], None, egui::Vec2::ZERO),
+            #[cfg(target_os = "android")]
+            last_cutout_mode: "",
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
         }
@@ -3654,6 +3662,8 @@ impl eframe::App for RustudioApp {
             // is open.
             let start_page = (self.ed.start.visible && self.ed.game.doc.id == self.ed.start.doc_id)
                 || self.bootstrapper.is_active();
+            let kb_open = self.keyboard.height(ctx) > 0.0;
+            self.ed.virtual_mouse.process_touches(ctx, raw, &self.ed.game.touch.zones, kb_open);
             self.ed.game.touch.set_enabled(!start_page, raw);
             self.ed.game.touch.filter(ctx, raw, self.ed.game.frame_no);
             // (the clipboard first: it swaps egui-winit's pastes, Ctrl+V,
@@ -3937,8 +3947,49 @@ impl RustudioApp {
                 }
             }
             self.poll_android_insets(&ctx);
+            let cutout_mode = rustudio_core::rustudio_settings::display_cutout_mode();
+            if cutout_mode != self.last_cutout_mode {
+                self.last_cutout_mode = cutout_mode;
+                crate::android::jni::set_display_cutout_mode(cutout_mode == "avoid");
+            }
             self.ed.keyboard_cover = self.keyboard.cover(&ctx);
             self.keyboard.shrink(ui);
+            if cutout_mode == "safe_pad" && !self.play_fills_screen() && !self.ed.harness.run.no_ui {
+                let ppp = ctx.pixels_per_point().max(0.5);
+                let px = crate::android::jni::display_cutout_insets();
+                let cut_l = (px[0].max(0) as f32) / ppp;
+                let cut_t = (px[1].max(0) as f32) / ppp;
+                let cut_r = (px[2].max(0) as f32) / ppp;
+                let cut_b = if self.keyboard.room(&ctx) > 0.0 { 0.0 } else { (px[3].max(0) as f32) / ppp };
+                if cut_l > 0.5 {
+                    egui::Panel::left("cutout_pad_left")
+                        .exact_size(cut_l)
+                        .resizable(false)
+                        .frame(egui::Frame::new().fill(theme::BG))
+                        .show(ui, |_| {});
+                }
+                if cut_r > 0.5 {
+                    egui::Panel::right("cutout_pad_right")
+                        .exact_size(cut_r)
+                        .resizable(false)
+                        .frame(egui::Frame::new().fill(theme::BG))
+                        .show(ui, |_| {});
+                }
+                if cut_t > 0.5 {
+                    egui::Panel::top("cutout_pad_top")
+                        .exact_size(cut_t)
+                        .resizable(false)
+                        .frame(egui::Frame::new().fill(theme::BG))
+                        .show(ui, |_| {});
+                }
+                if cut_b > 0.5 {
+                    egui::Panel::bottom("cutout_pad_bottom")
+                        .exact_size(cut_b)
+                        .resizable(false)
+                        .frame(egui::Frame::new().fill(theme::BG))
+                        .show(ui, |_| {});
+                }
+            }
         }
         // Files opened from Finder (double-click, Open With, the Dock icon).
         #[cfg(target_os = "macos")]
@@ -4252,8 +4303,18 @@ impl RustudioApp {
             #[cfg(target_os = "android")]
             let top_notch: i8 = {
                 let screen = ctx.viewport_rect();
-                if screen.height() > screen.width() {
-                    self.android_insets.0[1].max(24.0).round().clamp(0.0, i8::MAX as f32) as i8
+                let mode = rustudio_core::rustudio_settings::display_cutout_mode();
+                let already_padded = if mode == "safe_pad" {
+                    let ppp = ctx.pixels_per_point().max(0.5);
+                    (crate::android::jni::display_cutout_insets()[1].max(0) as f32) / ppp
+                } else {
+                    0.0
+                };
+                if screen.height() > screen.width() && mode != "fullscreen_ignore" {
+                    (self.android_insets.0[1].max(24.0) - already_padded)
+                        .max(0.0)
+                        .round()
+                        .clamp(0.0, i8::MAX as f32) as i8
                 } else {
                     0
                 }
@@ -4528,6 +4589,10 @@ impl RustudioApp {
         let min_reqs = std::mem::take(&mut self.ed.ui.minimize_requests);
         for tab in min_reqs {
             if tab == Tab::Viewport { continue; }
+            if tab == Tab::AnimEditor {
+                self.ed.ui.anim.anim_open = false;
+                self.ed.stop_anim_preview();
+            }
             crate::panels::record_homes(&self.dock, &mut self.panels.homes);
             if let Some(loc) = self.dock.find_tab(&tab) {
                 self.dock.remove_tab(loc);
@@ -4831,6 +4896,23 @@ impl RustudioApp {
             || egui::Popup::is_any_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
         rustudio_engine::touch_input::set_modal_open(end_modal_open);
+        #[cfg(target_os = "android")]
+        let (vm_kb_open, vm_safe_rect) = {
+            let kb = self.keyboard.height(&ctx);
+            let mut r = ctx.content_rect();
+            if rustudio_core::rustudio_settings::display_cutout_mode() == "safe_pad" {
+                let ppp = ctx.pixels_per_point().max(0.5);
+                let px = crate::android::jni::display_cutout_insets();
+                r.min.x += (px[0].max(0) as f32) / ppp;
+                r.min.y += (px[1].max(0) as f32) / ppp;
+                r.max.x -= (px[2].max(0) as f32) / ppp;
+                r.max.y -= (px[3].max(0) as f32) / ppp;
+            }
+            (kb > 0.0, r)
+        };
+        #[cfg(not(target_os = "android"))]
+        let (vm_kb_open, vm_safe_rect) = (false, ctx.content_rect());
+        self.ed.virtual_mouse.show(&ctx, vm_safe_rect, vm_kb_open, &mut self.ed.game.touch.zones);
         self.watchdog.stage("dock UI", "harness and screenshot readback");
         self.finish_frame(&ctx, frame_start, dt);
         // The soft keyboard follows what there is to type into; egui-winit
@@ -5007,6 +5089,11 @@ impl RustudioApp {
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
         ed.mcp_windows(ctx);
+        #[cfg(target_os = "android")]
+        let vm_kb_open = self.keyboard.height(ctx) > 0.0;
+        #[cfg(not(target_os = "android"))]
+        let vm_kb_open = false;
+        self.ed.virtual_mouse.show(ctx, ctx.content_rect(), vm_kb_open, &mut self.ed.game.touch.zones);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
         // The soft keyboard over a game's TextBox (the chat), as in `frame`.

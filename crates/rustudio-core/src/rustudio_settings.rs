@@ -392,6 +392,49 @@ pub const OPTS: &[Opt] = &[
         ]),
     },
     Opt {
+        key: "virtual_mouse",
+        cat: "Interface",
+        label: "Virtual mouse pointer",
+        desc: "Shows a draggable on-screen touchpad with LMB/RMB/MMB buttons and a virtual mouse cursor.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "virtual_mouse_sensitivity",
+        cat: "Interface",
+        label: "Virtual mouse sensitivity",
+        desc: "Pointer movement speed multiplier for the on-screen virtual touchpad.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_SENSITIVITY",
+        kind: OptKind::Choice(&[
+            ("0.5x", "0.5x"),
+            ("0.75x", "0.75x"),
+            ("1.0x", "1.0x"),
+            ("1.25x", "1.25x"),
+            ("1.5x", "1.5x"),
+            ("2.0x", "2.0x"),
+        ]),
+    },
+    Opt {
+        key: "virtual_mouse_auto_hide",
+        cat: "Interface",
+        label: "Auto-hide virtual mouse",
+        desc: "Automatically hides the on-screen virtual touchpad while a physical mouse or the soft keyboard is active.",
+        env: "RUSTUDIO_VIRTUAL_MOUSE_AUTO_HIDE",
+        kind: OptKind::Bool,
+    },
+    Opt {
+        key: "display_cutout_mode",
+        cat: "Interface",
+        label: "Display cutout mode",
+        desc: "Controls how the app frames around Android punch-hole cameras and notches.",
+        env: "RUSTUDIO_DISPLAY_CUTOUT_MODE",
+        kind: OptKind::Choice(&[
+            ("safe_pad", "Extend & pad UI (Recommended)"),
+            ("avoid", "Avoid cutout (letterbox)"),
+            ("fullscreen_ignore", "Full bleed (ignore cutout)"),
+        ]),
+    },
+    Opt {
         key: "solver",
         cat: "Physics",
         label: "Physics solver",
@@ -1018,6 +1061,8 @@ fn choice_default_for(key: &str, _weak: bool, android: bool) -> Option<&'static 
     match key {
         "quality" => Some("custom"),
         "present" => Some(if android { "novsync" } else { "mailbox" }),
+        "virtual_mouse_sensitivity" => Some("1.0x"),
+        "display_cutout_mode" => Some("safe_pad"),
         _ => None,
     }
 }
@@ -1157,6 +1202,55 @@ pub fn show_view_selector() -> bool {
 
 pub fn set_show_view_selector(on: bool) {
     set_bool("show_view_selector", on);
+}
+
+pub fn virtual_mouse_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE").as_deref(),
+        saved("virtual_mouse").as_ref(),
+        bool_default("virtual_mouse"),
+    )
+}
+
+pub fn set_virtual_mouse_enabled(on: bool) {
+    set_bool("virtual_mouse", on);
+}
+
+pub fn virtual_mouse_sensitivity_id() -> &'static str {
+    performance_value("virtual_mouse_sensitivity")
+}
+
+pub fn virtual_mouse_sensitivity() -> f32 {
+    let raw = virtual_mouse_sensitivity_id().trim().trim_end_matches(|c: char| c == 'x' || c == 'X');
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+}
+
+pub fn set_virtual_mouse_sensitivity(id: &str) {
+    set_choice("virtual_mouse_sensitivity", id, "1.0x");
+}
+
+pub fn virtual_mouse_auto_hide() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIRTUAL_MOUSE_AUTO_HIDE").as_deref(),
+        saved("virtual_mouse_auto_hide").as_ref(),
+        bool_default("virtual_mouse_auto_hide"),
+    )
+}
+
+pub fn set_virtual_mouse_auto_hide(on: bool) {
+    set_bool("virtual_mouse_auto_hide", on);
+}
+
+pub fn display_cutout_mode() -> &'static str {
+    match performance_value("display_cutout_mode") {
+        "avoid" => "avoid",
+        "fullscreen_ignore" => "fullscreen_ignore",
+        _ => "safe_pad",
+    }
+}
+
+pub fn set_display_cutout_mode(id: &str) {
+    set_choice("display_cutout_mode", id, "safe_pad");
 }
 
 pub fn view_distance_choice() -> &'static str {
@@ -1303,6 +1397,10 @@ pub fn shown(o: &Opt) -> Shown {
         "editor_joystick" => Shown::Bool(joystick_enabled()),
         "show_view_selector" => Shown::Bool(show_view_selector()),
         "ui_scale" => Shown::Choice(ui_scale_choice_index()),
+        "virtual_mouse" => Shown::Bool(virtual_mouse_enabled()),
+        "virtual_mouse_sensitivity" => Shown::Choice(performance_choice("virtual_mouse_sensitivity")),
+        "virtual_mouse_auto_hide" => Shown::Bool(virtual_mouse_auto_hide()),
+        "display_cutout_mode" => Shown::Choice(performance_choice("display_cutout_mode")),
         key if o.cat == "Performance" && matches!(o.kind, OptKind::Choice(_)) => Shown::Choice(performance_choice(key)),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
@@ -1347,7 +1445,7 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
 /// Roblox's CoreScripts start on).
 pub fn bool_default(key: &str) -> bool {
     match key {
-        "live_data" | "project_any_path" | "builtin_plugins" | "perf_overlay" => false,
+        "live_data" | "project_any_path" | "builtin_plugins" | "perf_overlay" | "virtual_mouse" => false,
         "mobile_floating_windows" | "editor_joystick" => cfg!(target_os = "android"),
         _ => true,
     }

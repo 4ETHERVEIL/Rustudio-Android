@@ -120,13 +120,17 @@ pub struct Zones {
     pub joystick_touch: Option<TouchId>,
     /// An activated plugin requested exclusive mouse (1-finger drags emit Primary instead of Look).
     pub plugin_exclusive_mouse: bool,
+    /// On-screen virtual mouse touchpad rect (intercepted before Touch::filter).
+    pub virtual_mouse_pad: Option<Rect>,
+    /// Edge-docked restore pill when the virtual mouse touchpad is collapsed.
+    pub virtual_mouse_pill: Option<Rect>,
     /// `Editor::frame_no` when these were written; older zones are stale.
     pub frame: u64,
 }
 
 impl Default for Zones {
     fn default() -> Self {
-        Self { viewport: Rect::NOTHING, playing: false, game: false, ui: Vec::new(), direct_drag: Vec::new(), stick: None, jump: None, handle_hover: false, joystick: None, joystick_touch: None, plugin_exclusive_mouse: false, frame: 0 }
+        Self { viewport: Rect::NOTHING, playing: false, game: false, ui: Vec::new(), direct_drag: Vec::new(), stick: None, jump: None, handle_hover: false, joystick: None, joystick_touch: None, plugin_exclusive_mouse: false, virtual_mouse_pad: None, virtual_mouse_pill: None, frame: 0 }
     }
 }
 
@@ -325,6 +329,8 @@ impl Touch {
             && !Self::modal_active(ctx)
             && self.zones.viewport.contains(pos)
             && !self.zones.joystick.is_some_and(|r| r.contains(pos))
+            && !self.zones.virtual_mouse_pad.is_some_and(|r| r.contains(pos))
+            && !self.zones.virtual_mouse_pill.is_some_and(|r| r.contains(pos))
             && !self.zones.ui.iter().any(|r| r.contains(pos))
             && !self.zones.direct_drag.iter().any(|r| r.contains(pos))
             && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)

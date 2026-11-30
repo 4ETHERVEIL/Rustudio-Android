@@ -104,6 +104,15 @@ pub struct Handle {
 }
 
 #[derive(Debug, Clone)]
+struct JointDragState {
+    rig_r: Ref,
+    motor: Ref,
+    part1_name: String,
+    start_transform: Xform,
+    current_transform: Xform,
+}
+
+#[derive(Debug, Clone)]
 pub struct GizmoDrag {
     undo_parts: Option<Vec<(Ref, Xform, Vec3)>>,
     undo_pivots: Option<Vec<crate::part_drag::PivotSnapshot>>,
@@ -122,6 +131,8 @@ pub struct GizmoDrag {
     /// Collisions: the last amount that didn't overlap anything
     /// (`_lastGoodGeometricTransform`).
     last_good: f32,
+    /// Active Animation Editor joint-space drag (updates Motor6D.Transform + live FK).
+    joint_drag: Option<JointDragState>,
 }
 
 pub fn fly_boost_at(held: f32) -> f32 {
@@ -332,6 +343,20 @@ impl Editor {
         if parts.is_empty() {
             return None;
         }
+        if self.ui.anim.anim_open
+            && matches!(self.tool, Tool::Rotate | Tool::Move | Tool::Transform)
+            && parts.len() == 1
+        {
+            if let Some((pivot_pos, pivot_rot)) = self.active_rig_joint_pivot(parts[0]) {
+                let half = self
+                    .game
+                    .scene
+                    .get(parts[0])
+                    .map(|sp| sp.size * 0.5)
+                    .unwrap_or(Vec3::splat(0.5));
+                return Some((pivot_pos, pivot_rot, half));
+            }
+        }
         if self.game.doc.selection.len() == 1 {
             if let Some(pivot) = crate::part_drag::editor_model_pivot(&self.game.doc, self.game.doc.selection[0]) {
                 let (mn, mx) = self.selection_bounds()?;
@@ -485,6 +510,21 @@ impl Editor {
             .into_iter()
             .filter_map(|r| self.game.scene.get(r).map(|sp| (r, sp.xf, sp.size)))
             .collect();
+        let joint_drag = if self.ui.anim.anim_open
+            && matches!(handle.tool, Tool::Rotate | Tool::Move)
+            && parts.len() == 1
+        {
+            self.begin_rig_joint_drag(parts[0].0)
+                .map(|(rig_r, motor, _part1, part1_name, start_transform)| JointDragState {
+                    rig_r,
+                    motor,
+                    part1_name,
+                    start_transform,
+                    current_transform: start_transform,
+                })
+        } else {
+            None
+        };
         let ray = self.game.cam.ray(rect, p);
         let dir = axes.col(handle.axis) * handle.sign;
         let start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
@@ -504,6 +544,7 @@ impl Editor {
             parts,
             amount: 0.0,
             last_good: 0.0,
+            joint_drag,
         });
     }
 
@@ -540,6 +581,33 @@ impl Editor {
             Tool::Select | Tool::None | Tool::Transform => return,
         };
         drag.amount = wanted;
+        if let Some(jd) = drag.joint_drag.clone() {
+            let e_axis = match h.axis {
+                0 => Vec3::X,
+                1 => Vec3::Y,
+                _ => Vec3::Z,
+            };
+            let new_xf = match h.tool {
+                Tool::Rotate => {
+                    let r_local = Mat3::from_axis_angle(e_axis, wanted.to_radians());
+                    Xform {
+                        pos: r_local * jd.start_transform.pos,
+                        rot: r_local * jd.start_transform.rot,
+                    }
+                }
+                Tool::Move => Xform {
+                    pos: jd.start_transform.pos + e_axis * (h.sign * wanted),
+                    rot: jd.start_transform.rot,
+                },
+                _ => jd.start_transform,
+            };
+            drag.last_good = wanted;
+            if let Some(jd_mut) = drag.joint_drag.as_mut() {
+                jd_mut.current_transform = new_xf;
+            }
+            self.apply_live_joint_transform(jd.rig_r, jd.motor, new_xf);
+            return;
+        }
         let drag = drag.clone();
         let make = |d: f32| gizmo_updates(&drag, dir, d, symmetric, uniform);
         // Collisions: stop short of overlapping (TransformHandlesImplementation
@@ -590,6 +658,16 @@ impl Editor {
 
     pub(crate) fn finish_drag(&mut self) {
         let Some(drag) = self.drag.take() else { return };
+        if let Some(jd) = drag.joint_drag {
+            if drag.amount.abs() > 1e-5 {
+                self.commit_joint_pose_edit(jd.rig_r, &jd.part1_name, jd.current_transform);
+            }
+            if let Some(rend) = self.game.renderer.as_mut() {
+                rend.invalidate_shadows();
+            }
+            self.game.lighting.refresh_lightgrid_now();
+            return;
+        }
         let mut changes = Vec::new();
         for (r, xf, size) in drag.undo_parts.as_ref().unwrap_or(&drag.parts) {
             let old_cf = Some(Variant::CFrame(xf.to_cframe()));
@@ -1042,6 +1120,8 @@ impl Editor {
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
                 plugin_exclusive_mouse: !driving && self.plugins.active_plugin_exclusive_mouse(),
+                virtual_mouse_pad: self.game.touch.zones.virtual_mouse_pad,
+                virtual_mouse_pill: self.game.touch.zones.virtual_mouse_pill,
                 frame: self.game.frame_no,
             };
         }
@@ -1266,6 +1346,19 @@ impl Editor {
                 if let Some(h) = self.handle_at(&handles, p) {
                     self.start_drag(rect, h, p);
                 } else if alt {
+                } else if self.ui.anim.anim_open
+                    && self
+                        .pick(rect, p, false)
+                        .or_else(|| self.pick_rig_joint_pivot(rect, p))
+                        .is_some_and(|r| self.is_active_rig_part(r))
+                {
+                    if let Some(r) = self
+                        .pick(rect, p, false)
+                        .or_else(|| self.pick_rig_joint_pivot(rect, p))
+                    {
+                        self.select(vec![r]);
+                        self.on_viewport_select_rig_part(r);
+                    }
                 } else if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
                     && self.start_part_drag(rect, p, ctrl || shift)
                 {
@@ -1319,16 +1412,21 @@ impl Editor {
                     let hit = self.game
                         .gui
                         .object_at(p)
-                        .or_else(|| self.pick(rect, p, ctx.input(|i| i.modifiers.alt)));
+                        .or_else(|| self.pick(rect, p, ctx.input(|i| i.modifiers.alt)))
+                        .or_else(|| self.pick_rig_joint_pivot(rect, p));
                     match (hit, ctrl || shift) {
                         (Some(r), true) => {
                             if let Some(pos) = self.game.doc.selection.iter().position(|s| *s == r) {
                                 self.game.doc.selection.remove(pos);
                             } else {
                                 self.game.doc.selection.push(r);
+                                self.on_viewport_select_rig_part(r);
                             }
                         }
-                        (Some(r), false) => self.select(vec![r]),
+                        (Some(r), false) => {
+                            self.select(vec![r]);
+                            self.on_viewport_select_rig_part(r);
+                        }
                         (None, false) => self.game.doc.selection.clear(),
                         (None, true) => {}
                     }
@@ -1682,11 +1780,112 @@ impl Editor {
         }
     }
 
+    /// Picks the nearest active rig joint pivot marker within screen-space hit radius (returns `joint.part1`).
+    fn pick_rig_joint_pivot(&self, rect: Rect, p: Pos2) -> Option<Ref> {
+        if !self.ui.anim.anim_open {
+            return None;
+        }
+        let rig_r = self.ui.anim.active_rig_ref()?;
+        if !self.game.doc.exists(rig_r) {
+            return None;
+        }
+        let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+        let hit_r = if cfg!(target_os = "android") { 18.0 } else { 11.0 };
+        let mut best: Option<(f32, Ref)> = None;
+        for j in &rig.joints {
+            if !self
+                .game
+                .doc
+                .class_of(j.motor)
+                .is_some_and(|c| matches!(c.as_str(), "Motor6D" | "AnimationConstraint"))
+            {
+                continue;
+            }
+            let Some(p0) = self.game.scene.get(j.part0) else {
+                continue;
+            };
+            let pivot = p0.xf.apply(j.c0.pos);
+            if let Some(sp) = self.game.cam.project(rect, pivot) {
+                let d = (sp - p).length();
+                if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, j.part1));
+                }
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
+    /// Draws subtle 3D joint pivot markers and skeleton sticks for the active Animation Editor rig.
+    fn draw_rig_skeleton_overlay(&self, painter: &egui::Painter, rect: Rect) {
+        let Some(rig_r) = self.ui.anim.active_rig_ref() else {
+            return;
+        };
+        if !self.game.doc.exists(rig_r) {
+            return;
+        }
+        let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+        let sel_joint_name = self.ui.anim.selected_joint_name();
+        let stick_col = Color32::from_rgba_unmultiplied(110, 210, 255, 130);
+        let stick_sel_col = Color32::from_rgba_unmultiplied(255, 212, 82, 210);
+        let pivot_fill = Color32::from_rgba_unmultiplied(90, 215, 255, 210);
+        let pivot_sel_fill = Color32::from_rgb(255, 212, 82);
+        let pivot_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(12, 20, 30, 220));
+        let pivot_sel_stroke = Stroke::new(1.5, Color32::BLACK);
+
+        for j in &rig.joints {
+            if !self
+                .game
+                .doc
+                .class_of(j.motor)
+                .is_some_and(|c| matches!(c.as_str(), "Motor6D" | "AnimationConstraint"))
+            {
+                continue;
+            }
+            let Some(p0) = self.game.scene.get(j.part0) else {
+                continue;
+            };
+            let Some(p1) = self.game.scene.get(j.part1) else {
+                continue;
+            };
+            let pivot_w = p0.xf.apply(j.c0.pos);
+            let is_sel = self.game.doc.selection.contains(&j.part1)
+                || sel_joint_name.is_some_and(|n| {
+                    self.game
+                        .doc
+                        .dom
+                        .get_by_ref(j.part1)
+                        .is_some_and(|i| i.name == n)
+                });
+            let Some(piv_s) = self.game.cam.project(rect, pivot_w) else {
+                continue;
+            };
+            if let Some(p0_s) = self.game.cam.project(rect, p0.xf.pos) {
+                painter.line_segment([p0_s, piv_s], Stroke::new(1.25, stick_col));
+            }
+            if let Some(p1_s) = self.game.cam.project(rect, p1.xf.pos) {
+                let stroke = if is_sel {
+                    Stroke::new(2.0, stick_sel_col)
+                } else {
+                    Stroke::new(1.5, stick_col)
+                };
+                painter.line_segment([piv_s, p1_s], stroke);
+            }
+            if is_sel {
+                painter.circle(piv_s, 5.0, pivot_sel_fill, pivot_sel_stroke);
+            } else {
+                painter.circle(piv_s, 3.5, pivot_fill, pivot_stroke);
+            }
+        }
+    }
+
     fn draw_selection(&self, painter: &egui::Painter, rect: Rect) {
         // Studio Settings > Selection: Selection Color, Selection Line Thickness.
         let refs = self.selected_parts_shared();
         self.draw_outline_union(painter, rect, &refs,
             Stroke::new(crate::studio_settings::selection_outline_px(), crate::studio_settings::color("Studio", "Select Color", theme::SELECT)), true);
+        if self.ui.anim.anim_open {
+            self.draw_rig_skeleton_overlay(painter, rect);
+        }
     }
 
     /// Releasing the box keeps what it held (with Shift / Ctrl, added to
