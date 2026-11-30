@@ -1713,7 +1713,8 @@ impl Editor {
             },
             "mesh" => match rustudio_core::mesh::parse(&bytes) {
                 Ok(m) if m.positions.len() >= 3 => {
-                    let size = ((m.max - m.min) * import_scale).max(Vec3::splat(0.001));
+                    let raw_size = (m.max - m.min).max(Vec3::splat(0.001));
+                    let size = (raw_size * import_scale).max(Vec3::splat(0.001));
                     let centre = (m.max + m.min) * 0.5;
                     let pos = centre * import_scale + placement_offset(m.min, m.max);
                     let mesh_id = format!("rbxtemp://rustudio/import/mesh/{seq}");
@@ -1731,8 +1732,8 @@ impl Editor {
                         .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
                         .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
                         .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                        .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
-                        .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
+                        .with_property("InitialSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                        .with_property("MeshSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
                         .with_property(
                             "CFrame",
                             CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
@@ -1741,37 +1742,72 @@ impl Editor {
                     let r = self.game.doc.insert(target_parent, builder);
                     if let Some(skin) = &m.skin {
                         if !skin.bones.is_empty() {
-                            let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
-                            for b in &skin.bones {
-                                let parent_ref = b
-                                    .parent
-                                    .and_then(|pi| bone_refs.get(pi).copied())
-                                    .unwrap_or(r);
-                                let (local_rot, local_pos) = if let Some(pi) = b.parent {
-                                    if let Some(pb) = skin.bones.get(pi) {
+                            let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
+                            let mut remaining: Vec<usize> = (0..skin.bones.len()).collect();
+                            while !remaining.is_empty() {
+                                let mut progressed = false;
+                                let mut next_rem = Vec::new();
+                                for idx in remaining {
+                                    let b = &skin.bones[idx];
+                                    let ready = match b.parent {
+                                        Some(pi) if pi < skin.bones.len() && pi != idx => bone_refs[pi].is_some(),
+                                        _ => true,
+                                    };
+                                    if !ready {
+                                        next_rem.push(idx);
+                                        continue;
+                                    }
+                                    progressed = true;
+                                    let parent_ref = b
+                                        .parent
+                                        .and_then(|pi| bone_refs.get(pi).and_then(|o| *o))
+                                        .unwrap_or(r);
+                                    let (local_rot, local_pos) = if let Some(pi) = b.parent.filter(|&pi| pi < skin.bones.len() && pi != idx && bone_refs[pi].is_some()) {
+                                        let pb = &skin.bones[pi];
                                         let inv_rot = pb.rot.transpose();
                                         (inv_rot * b.rot, inv_rot * (b.pos - pb.pos) * import_scale)
                                     } else {
                                         (b.rot, (b.pos - centre) * import_scale)
+                                    };
+                                    let cf = CFrame::new(
+                                        Vector3::new(local_pos.x, local_pos.y, local_pos.z),
+                                        Matrix3::new(
+                                            Vector3::new(local_rot.x_axis.x, local_rot.y_axis.x, local_rot.z_axis.x),
+                                            Vector3::new(local_rot.x_axis.y, local_rot.y_axis.y, local_rot.z_axis.y),
+                                            Vector3::new(local_rot.x_axis.z, local_rot.y_axis.z, local_rot.z_axis.z),
+                                        ),
+                                    );
+                                    let br = self.game.doc.insert(
+                                        parent_ref,
+                                        InstanceBuilder::new("Bone")
+                                            .with_name(b.name.clone())
+                                            .with_property("CFrame", cf),
+                                    );
+                                    bone_refs[idx] = Some(br);
+                                }
+                                if !progressed {
+                                    for idx in next_rem {
+                                        let b = &skin.bones[idx];
+                                        let local_pos = (b.pos - centre) * import_scale;
+                                        let cf = CFrame::new(
+                                            Vector3::new(local_pos.x, local_pos.y, local_pos.z),
+                                            Matrix3::new(
+                                                Vector3::new(b.rot.x_axis.x, b.rot.y_axis.x, b.rot.z_axis.x),
+                                                Vector3::new(b.rot.x_axis.y, b.rot.y_axis.y, b.rot.z_axis.y),
+                                                Vector3::new(b.rot.x_axis.z, b.rot.y_axis.z, b.rot.z_axis.z),
+                                            ),
+                                        );
+                                        let br = self.game.doc.insert(
+                                            r,
+                                            InstanceBuilder::new("Bone")
+                                                .with_name(b.name.clone())
+                                                .with_property("CFrame", cf),
+                                        );
+                                        bone_refs[idx] = Some(br);
                                     }
-                                } else {
-                                    (b.rot, (b.pos - centre) * import_scale)
-                                };
-                                let cf = CFrame::new(
-                                    Vector3::new(local_pos.x, local_pos.y, local_pos.z),
-                                    Matrix3::new(
-                                        Vector3::new(local_rot.x_axis.x, local_rot.y_axis.x, local_rot.z_axis.x),
-                                        Vector3::new(local_rot.x_axis.y, local_rot.y_axis.y, local_rot.z_axis.y),
-                                        Vector3::new(local_rot.x_axis.z, local_rot.y_axis.z, local_rot.z_axis.z),
-                                    ),
-                                );
-                                let br = self.game.doc.insert(
-                                    parent_ref,
-                                    InstanceBuilder::new("Bone")
-                                        .with_name(b.name.clone())
-                                        .with_property("CFrame", cf),
-                                );
-                                bone_refs.push(br);
+                                    break;
+                                }
+                                remaining = next_rem;
                             }
                             if let Some(c) = container {
                                 let ac = self.game.doc.insert(c, InstanceBuilder::new("AnimationController").with_name("AnimationController"));
@@ -1851,7 +1887,8 @@ impl Editor {
                                     made.push(None);
                                     continue;
                                 }
-                                let size = ((hi - lo) * import_scale).max(Vec3::splat(0.001));
+                                let raw_size = (hi - lo).max(Vec3::splat(0.001));
+                                let size = (raw_size * import_scale).max(Vec3::splat(0.001));
                                 let centre = (hi + lo) * 0.5;
                                 let pos = centre * import_scale + offset;
                                 let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
@@ -1861,8 +1898,8 @@ impl Editor {
                                     .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
                                     .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
                                     .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                                    .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
-                                    .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
+                                    .with_property("InitialSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                                    .with_property("MeshSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
                                     .with_property(
                                         "CFrame",
                                         CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
@@ -2054,32 +2091,70 @@ impl Editor {
                         }
                         let part_ref = self.game.doc.insert(target_parent, builder);
                         if let Some(skin) = &m.skin {
-                            let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
-                            for bone in &skin.bones {
-                                let b_parent = bone
-                                    .parent
-                                    .and_then(|pi| bone_refs.get(pi).copied())
-                                    .unwrap_or(part_ref);
-                                let (lrot, lpos) = if bone.parent.is_some() {
-                                    (bone.local_rot, bone.local_pos * import_scale)
-                                } else {
-                                    (bone.rot, (bone.pos - centre) * import_scale)
-                                };
-                                let cf = CFrame::new(
-                                    Vector3::new(lpos.x, lpos.y, lpos.z),
-                                    Matrix3::new(
-                                        Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
-                                        Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
-                                        Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
-                                    ),
-                                );
-                                let br = self.game.doc.insert(
-                                    b_parent,
-                                    InstanceBuilder::new("Bone")
-                                        .with_name(bone.name.clone())
-                                        .with_property("CFrame", cf),
-                                );
-                                bone_refs.push(br);
+                            let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
+                            let mut remaining: Vec<usize> = (0..skin.bones.len()).collect();
+                            while !remaining.is_empty() {
+                                let mut progressed = false;
+                                let mut next_rem = Vec::new();
+                                for idx in remaining {
+                                    let bone = &skin.bones[idx];
+                                    let ready = match bone.parent {
+                                        Some(pi) if pi < skin.bones.len() && pi != idx => bone_refs[pi].is_some(),
+                                        _ => true,
+                                    };
+                                    if !ready {
+                                        next_rem.push(idx);
+                                        continue;
+                                    }
+                                    progressed = true;
+                                    let b_parent = bone
+                                        .parent
+                                        .and_then(|pi| bone_refs.get(pi).and_then(|o| *o))
+                                        .unwrap_or(part_ref);
+                                    let (lrot, lpos) = if bone.parent.is_some_and(|pi| pi < skin.bones.len() && pi != idx && bone_refs[pi].is_some()) {
+                                        (bone.local_rot, bone.local_pos * import_scale)
+                                    } else {
+                                        (bone.rot, (bone.pos - centre) * import_scale)
+                                    };
+                                    let cf = CFrame::new(
+                                        Vector3::new(lpos.x, lpos.y, lpos.z),
+                                        Matrix3::new(
+                                            Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
+                                            Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
+                                            Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
+                                        ),
+                                    );
+                                    let br = self.game.doc.insert(
+                                        b_parent,
+                                        InstanceBuilder::new("Bone")
+                                            .with_name(bone.name.clone())
+                                            .with_property("CFrame", cf),
+                                    );
+                                    bone_refs[idx] = Some(br);
+                                }
+                                if !progressed {
+                                    for idx in next_rem {
+                                        let bone = &skin.bones[idx];
+                                        let lpos = (bone.pos - centre) * import_scale;
+                                        let cf = CFrame::new(
+                                            Vector3::new(lpos.x, lpos.y, lpos.z),
+                                            Matrix3::new(
+                                                Vector3::new(bone.rot.x_axis.x, bone.rot.y_axis.x, bone.rot.z_axis.x),
+                                                Vector3::new(bone.rot.x_axis.y, bone.rot.y_axis.y, bone.rot.z_axis.y),
+                                                Vector3::new(bone.rot.x_axis.z, bone.rot.y_axis.z, bone.rot.z_axis.z),
+                                            ),
+                                        );
+                                        let br = self.game.doc.insert(
+                                            part_ref,
+                                            InstanceBuilder::new("Bone")
+                                                .with_name(bone.name.clone())
+                                                .with_property("CFrame", cf),
+                                        );
+                                        bone_refs[idx] = Some(br);
+                                    }
+                                    break;
+                                }
+                                remaining = next_rem;
                             }
                         }
                         if import_pbr && (m.normal_texture.is_some() || m.metallic_roughness_texture.is_some()) {
@@ -3376,6 +3451,14 @@ impl Editor {
     /// and records camera state without mutating `doc.path` or `doc.title`.
     fn auto_save_active_place_tab(&mut self, target_title: &str) {
         let Some(out_id) = self.active_place_tab else { return };
+        let loaded_id = self
+            .live_team_create_ids()
+            .map(|(_, pid)| pid)
+            .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id))
+            .unwrap_or(0);
+        if loaded_id != out_id {
+            return;
+        }
         let is_live_tc = self.live_team_create_ids().is_some();
         let (cache_path, out_title) = {
             let Some(entry) = self.open_places.iter_mut().find(|p| p.place_id == out_id) else {
