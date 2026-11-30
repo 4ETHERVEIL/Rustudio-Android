@@ -107,4 +107,4 @@ This repository doesn't redistribute Roblox Studio or its content. Studio's buil
 
 ## License
 
-MIT License (see [LICENSE-MIT](LICENSE-MIT)). Vendored crates in `vendor/` keep their own licenses.
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`, see [LICENSE](LICENSE)). Original upstream baseline portions retain their MIT copyright and permission notice in [LICENSE-MIT](LICENSE-MIT); vendored crates in `vendor/` keep their own licenses.
