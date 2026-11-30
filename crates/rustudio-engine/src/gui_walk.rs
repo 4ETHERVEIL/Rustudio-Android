@@ -2198,6 +2198,52 @@ impl Walk<'_, '_> {
             ..Default::default()
         };
 
+        // Cull off-screen GuiObjects inside an axis-aligned ancestor clip rect:
+        // still record layout so scripts read accurate AbsolutePosition/AbsoluteSize,
+        // and preserve invalidation reads (already recorded above).
+        if dn.clip != Rect::EVERYTHING && me.aff.is_id() {
+            let mut max_stroke_pad = num(d, r, "BorderSizePixel", 0.0).max(0.0) * me.scale;
+            for s in children(d, r) {
+                match d.class_of(s).as_deref() {
+                    Some("UIStroke") if boolp(d, s, "Enabled", true) => {
+                        let sizing = enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0);
+                        let raw_th = num(d, s, "Thickness", 1.0).max(0.0);
+                        let th = if sizing == 1 {
+                            raw_th * rect.width().min(rect.height())
+                        } else {
+                            raw_th * me.scale
+                        };
+                        let bo = udim(d, s, "BorderOffset");
+                        let bo_px = (bo[0] * rect.width().min(rect.height()) + bo[1] * me.scale).abs();
+                        max_stroke_pad = max_stroke_pad.max(th + bo_px);
+                    }
+                    Some("UIShadow") if boolp(d, s, "Enabled", true) => {
+                        let blur = num(d, s, "BlurRadius", 8.0).max(0.0) * me.scale;
+                        let spread = num(d, s, "Spread", 0.0).max(0.0) * me.scale;
+                        let off = vec2(d, s, "Offset", [0.0, 4.0]);
+                        let off_max = off[0].abs().max(off[1].abs()) * me.scale;
+                        max_stroke_pad = max_stroke_pad.max(blur + spread + off_max);
+                    }
+                    _ => {}
+                }
+            }
+            if !rect.expand(max_stroke_pad + 2.0).intersects(dn.clip) {
+                self.gui.layout.insert(r, gb);
+                self.boxes.push((r, gb));
+                let scrolling = class == "ScrollingFrame";
+                let clips_desc = boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup";
+                if clips_desc {
+                    return;
+                }
+                let mut content = padded(d, r, rect, me.scale);
+                if class == "Frame" && matches!(enum_u32(d.prop(r, "Style")).unwrap_or(0), 1 | 4 | 5) {
+                    content = content.shrink(17.0 * me.scale);
+                }
+                self.children(r, content, me);
+                return;
+            }
+        }
+
         let items_before = self.items.len();
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
         let mut corner: Option<[f32; 4]> = child_of_class(d, r, "UICorner").map(|c| {
@@ -2634,7 +2680,6 @@ impl Walk<'_, '_> {
                 }
             }
         } else if class == "CanvasGroup" && (has_corner || gradient.is_some()) {
-            self.gui.no_cache = Some("CanvasGroupFx");
             let desc_start = self.items.len();
             self.replaying += 1;
             self.children(r, content, me);

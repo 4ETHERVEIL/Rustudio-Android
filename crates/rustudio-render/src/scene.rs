@@ -719,7 +719,7 @@ impl Scene {
                     self.terrain_dirty = true;
                 }
                 doc::Mark::Prop(r, name) => {
-                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
+                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
                         rig = true;

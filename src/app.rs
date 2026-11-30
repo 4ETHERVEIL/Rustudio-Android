@@ -454,6 +454,8 @@ pub struct RustudioApp {
     last_cutout_mode: &'static str,
     #[cfg(target_os = "android")]
     ribbon_focused_id: Option<egui::Id>,
+    discord_rpc: crate::discord_rpc::DiscordRpc,
+    discord_prompt_open: bool,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -818,6 +820,8 @@ impl RustudioApp {
             last_cutout_mode: "",
             #[cfg(target_os = "android")]
             ribbon_focused_id: None,
+            discord_rpc: crate::discord_rpc::DiscordRpc::default(),
+            discord_prompt_open: !rustudio_core::rustudio_settings::discord_prompt_seen(),
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
         }
@@ -4490,7 +4494,10 @@ impl RustudioApp {
             // rate so animation playback and timeline scrubbing never freeze or stutter.
             let anim_plugin_open = ed.plugin_ui.has_open_animation_widget();
             if anim_plugin_open {
-                ctx.request_repaint();
+                // Cap idle animation-plugin repaints to ~30 Hz (33 ms) so Mali-G52
+                // does not burn full 60 Hz frame budgets while idle; user input and
+                // DOM mutations still trigger immediate repaints.
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
             } else {
                 ctx.request_repaint_after(PLUGIN_IDLE_INTERVAL);
             }
@@ -4513,6 +4520,95 @@ impl RustudioApp {
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
+        {
+            let ctx = ui.ctx().clone();
+            let place_name = if self.ed.start.visible {
+                None
+            } else if let Some(c) = self.ed.game.doc.cloud.as_ref() {
+                let n = if !c.name.trim().is_empty() {
+                    c.name.as_str()
+                } else {
+                    c.experience.as_str()
+                };
+                (!n.trim().is_empty()).then_some(n)
+            } else {
+                self.ed
+                    .game
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+            };
+            self.discord_rpc.tick(
+                rustudio_core::rustudio_settings::discord_rpc_enabled(),
+                place_name,
+            );
+            if self.discord_prompt_open && !self.ed.harness.run.no_ui {
+                let mut connect = false;
+                let mut skip = false;
+                egui::Modal::new(egui::Id::new("discord_connect_first_run"))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::PANEL_DARK)
+                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .corner_radius(10.0)
+                            .inner_margin(20.0),
+                    )
+                    .show(&ctx, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(
+                            egui::RichText::new("Connect Discord Rich Presence?")
+                                .size(16.0)
+                                .strong()
+                                .color(theme::TEXT),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Show your friends what you're building in RustudioAndroid on your Discord profile (e.g. \"Editing Baseplate\"). You can change this anytime in Studio Settings → Interface.",
+                            )
+                            .size(12.5)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Connect Discord")
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(88, 101, 242))
+                                        .min_size(egui::vec2(132.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    connect = true;
+                                }
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(egui::Button::new("Not Now").min_size(egui::vec2(84.0, 30.0)))
+                                    .clicked()
+                                {
+                                    skip = true;
+                                }
+                            });
+                        });
+                    });
+                if connect {
+                    rustudio_core::rustudio_settings::set_discord_rpc_enabled(true);
+                    rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                    self.discord_prompt_open = false;
+                    self.ed.info("Discord Rich Presence enabled");
+                } else if skip {
+                    rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                    self.discord_prompt_open = false;
+                }
+            }
+        }
         let ctx = ui.ctx().clone();
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
         // The panels end above the soft keyboard while a field is typed in
@@ -5004,9 +5100,19 @@ impl RustudioApp {
                 #[cfg(target_os = "android")]
                 {
                     let tb_rect = toolbar_resp.response.rect;
+                    let pointer_in_ribbon = ctx.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .or_else(|| i.pointer.press_origin())
+                            .is_some_and(|p| tb_rect.contains(p))
+                    });
                     self.ribbon_focused_id = ctx.memory(|m| m.focused()).filter(|fid| {
-                        ctx.read_response(*fid)
-                            .is_some_and(|r| tb_rect.intersects(r.rect))
+                        match ctx.read_response(*fid) {
+                            Some(r) => tb_rect.intersects(r.rect),
+                            // Preserve focus across DragValue's 1-frame Button -> TextEdit
+                            // handoff when the newly focused TextEdit has not rendered yet.
+                            None => pointer_in_ribbon || self.ribbon_focused_id == Some(*fid),
+                        }
                     });
                 }
                 #[cfg(not(target_os = "android"))]

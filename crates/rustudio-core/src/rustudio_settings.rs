@@ -499,6 +499,14 @@ pub const OPTS: &[Opt] = &[
         ]),
     },
     Opt {
+        key: "discord_rpc",
+        cat: "Interface",
+        label: "Discord Rich Presence",
+        desc: "Show your active Rustudio project on Discord (RustudioAndroid - Place Name).",
+        env: "RUSTUDIO_DISCORD_RPC",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "solver",
         cat: "Physics",
         label: "Physics solver",
@@ -1442,6 +1450,30 @@ pub fn set_display_cutout_mode(id: &str) {
     set_choice("display_cutout_mode", id, "safe_pad");
 }
 
+pub fn discord_rpc_enabled() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_DISCORD_RPC").as_deref(),
+        saved("discord_rpc").as_ref(),
+        bool_default("discord_rpc"),
+    )
+}
+
+pub fn set_discord_rpc_enabled(on: bool) {
+    set_bool("discord_rpc", on);
+}
+
+pub fn discord_prompt_seen() -> bool {
+    resolve_bool_opt(
+        None,
+        saved("discord_prompt_seen").as_ref(),
+        bool_default("discord_prompt_seen"),
+    )
+}
+
+pub fn set_discord_prompt_seen(seen: bool) {
+    set_bool("discord_prompt_seen", seen);
+}
+
 pub fn view_distance_choice() -> &'static str {
     performance_value("view_distance")
 }
@@ -1599,6 +1631,7 @@ pub fn shown(o: &Opt) -> Shown {
         "virtual_mouse_opacity" => Shown::Int(virtual_mouse_opacity_pct()),
         "virtual_mouse_reset_layout" => Shown::Action,
         "display_cutout_mode" => Shown::Choice(performance_choice("display_cutout_mode")),
+        "discord_rpc" => Shown::Bool(discord_rpc_enabled()),
         key if o.cat == "Performance" && matches!(o.kind, OptKind::Choice(_)) => Shown::Choice(performance_choice(key)),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
@@ -1651,7 +1684,9 @@ pub fn bool_default(key: &str) -> bool {
         | "builtin_plugins"
         | "perf_overlay"
         | "virtual_mouse"
-        | "virtual_mouse_natural_scroll" => false,
+        | "virtual_mouse_natural_scroll"
+        | "discord_rpc"
+        | "discord_prompt_seen" => false,
         "mobile_floating_windows" | "editor_joystick" => cfg!(target_os = "android"),
         _ => true,
     }

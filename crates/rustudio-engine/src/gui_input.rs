@@ -2398,7 +2398,22 @@ impl Gui {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
-        let pointer = self.pointer_override.or(resp.hover_pos()).filter(|p| rect.contains(*p));
+        let pointer_active = self.dragging.is_some()
+            || self.scrollbar_drag.is_some()
+            || self.pressed[0].is_some()
+            || self.pressed[1].is_some()
+            || ctx.input(|i| {
+                i.pointer.primary_down()
+                    || i.pointer.secondary_down()
+                    || i.pointer.any_pressed()
+                    || i.pointer.any_released()
+            });
+        let raw_pointer = self.pointer_override.or(resp.hover_pos()).or_else(|| {
+            pointer_active
+                .then(|| ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+                .flatten()
+        });
+        let pointer = raw_pointer.filter(|p| rect.contains(*p));
         let under: Vec<Hit> = match pointer {
             Some(p) => self
                 .hits
@@ -2458,11 +2473,11 @@ impl Gui {
         }
         let (lx, ly) = pointer.map(gui_xy).unwrap_or((0.0, 0.0));
         if moved {
-            if let (Some(d), Some(p)) = (self.dragging, pointer) {
+            if let (Some(d), Some(p)) = (self.dragging, pointer.or(raw_pointer)) {
                 let (x, y) = gui_xy(p);
                 super::share().drags.push((d, 1, x, y));
             }
-            if let (Some(tb), Some(p)) = (self.tb_selecting, pointer) {
+            if let (Some(tb), Some(p)) = (self.tb_selecting, pointer.or(raw_pointer)) {
                 if self.focus == Some(tb) && ctx.input(|i| i.pointer.primary_down()) {
                     if let Some(pos) = self.textbox_pos_from_screen(tb, p) {
                         if let Some(layout) = self.tb_layouts.get(&tb) {
@@ -2509,10 +2524,12 @@ impl Gui {
             ));
             self.events.push(GuiEvent::GuiStateChanged(*r));
         }
-        self.hovered = now;
         {
             let mut sh = super::share();
-            sh.hovered = self.hovered.clone();
+            for r in self.hovered.difference(&now) {
+                sh.hovered.remove(r);
+            }
+            sh.hovered.extend(now.iter().copied());
             sh.buttons = ctx.input(|i| {
                 [
                     i.pointer.primary_down(),
@@ -2521,6 +2538,7 @@ impl Gui {
                 ]
             });
         }
+        self.hovered = now;
 
         let mut took = top.is_some() && (resp.clicked() || resp.secondary_clicked());
         if let Some(mut drag) = self.scrollbar_drag {
@@ -2555,7 +2573,26 @@ impl Gui {
                 egui::PointerButton::Secondary => 2,
                 _ => continue,
             };
-            let Some(p) = pointer else { continue };
+            let p = if pressed {
+                let Some(p) = pointer else { continue };
+                p
+            } else {
+                match pointer {
+                    Some(p) => p,
+                    None => {
+                        let idx = if b == 1 { 0 } else { 1 };
+                        let had_active = self.pressed[idx].is_some()
+                            || (b == 1
+                                && (self.dragging.is_some()
+                                    || self.scrollbar_drag.is_some()
+                                    || self.tb_selecting.is_some()));
+                        if !had_active {
+                            continue;
+                        }
+                        raw_pointer.unwrap_or(rect.center())
+                    }
+                }
+            };
             {
                 let mut sh = super::share();
                 sh.mouse_edges.push((b, pressed, top.is_some()));
@@ -2911,12 +2948,40 @@ impl Gui {
             }
         });
         // Scripts' TextBox:CaptureFocus / ReleaseFocus (they fired the events).
+        // Only consume focus/selection requests for TextBoxes owned by this Gui
+        // (plus `None` clear requests), so `plugin_ui.core.keyboard` cannot steal
+        // `CaptureFocus()` meant for a `DockWidgetPluginGui` TextBox.
         let (focus_reqs, script_sels) = {
             let mut sh = super::share();
-            (
-                std::mem::take(&mut sh.focus_req),
-                std::mem::take(&mut sh.tb_script_sel),
-            )
+            let mut mine_req = Vec::new();
+            let mut keep_req = Vec::new();
+            for req in sh.focus_req.drain(..) {
+                let take = match req {
+                    None => true,
+                    Some(r) => self.layout.contains_key(&r) || self.hits.iter().any(|h| h.r == r),
+                };
+                if take {
+                    mine_req.push(req);
+                } else {
+                    keep_req.push(req);
+                }
+            }
+            sh.focus_req = keep_req;
+            let mut mine_sel = Vec::new();
+            let mut keep_sel = Vec::new();
+            for sel in sh.tb_script_sel.drain(..) {
+                let r = sel.0;
+                if self.focus == Some(r)
+                    || self.layout.contains_key(&r)
+                    || self.hits.iter().any(|h| h.r == r)
+                {
+                    mine_sel.push(sel);
+                } else {
+                    keep_sel.push(sel);
+                }
+            }
+            sh.tb_script_sel = keep_sel;
+            (mine_req, mine_sel)
         };
         for req in focus_reqs {
             if req.is_some() && req != self.focus {
@@ -3339,7 +3404,7 @@ impl Gui {
     /// can route drags on them directly into `Mode::Press` instead of `Mode::Scroll`.
     pub fn direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
         let mut out = Vec::new();
-        let has_scrolling = self.hits.iter().any(|h| h.scrolling);
+        let scrolling_hits: Vec<&Hit> = self.hits.iter().filter(|h| h.scrolling).collect();
         for h in &self.hits {
             if h.scrolling || h.textbox {
                 continue;
@@ -3364,17 +3429,13 @@ impl Gui {
             if !r.is_positive() {
                 continue;
             }
-            if !is_slider_or_drag && has_scrolling {
-                let inside_scroll = self.hits.iter().any(|sf| {
-                    sf.scrolling
-                        && point_in_quad(&sf.quad, r.center())
+            if !is_slider_or_drag && !scrolling_hits.is_empty() {
+                let inside_scroll = scrolling_hits.iter().any(|sf| {
+                    point_in_quad(&sf.quad, r.center())
                         && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
                 });
                 if inside_scroll {
-                    let compact = r.height() <= 32.0 || r.width() <= 32.0;
-                    if !compact {
-                        continue;
-                    }
+                    continue;
                 }
             }
             out.push(r);

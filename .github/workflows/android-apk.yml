@@ -199,17 +199,25 @@ jobs:
           name: raw-apk-x64
           path: dist
 
-      - name: Compile fresh classes.dex
+      - name: Compile fresh classes.dex (with Discord Social SDK JARs)
         run: |
           set -euo pipefail
           ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
           D8="$ANDROID_HOME/build-tools/33.0.2/d8"
-          mkdir -p /tmp/java-classes /tmp/dex-out
+          mkdir -p /tmp/java-classes /tmp/dex-out dist/dex
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
             crates/rustudio-android/java/com/logosforgestudios/rustudio/RustudioActivity.java
+          DISCORD_JARS=()
+          if [ -f crates/rustudio-android/discord_sdk/discord_partner_sdk.jar ]; then
+            DISCORD_JARS+=(crates/rustudio-android/discord_sdk/discord_partner_sdk.jar)
+          fi
+          if [ -f crates/rustudio-android/discord_sdk/libwebrtc.jar ]; then
+            DISCORD_JARS+=(crates/rustudio-android/discord_sdk/libwebrtc.jar)
+          fi
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
-            /tmp/java-classes/com/logosforgestudios/rustudio/*.class
-          cp /tmp/dex-out/classes.dex dist/classes.dex
+            /tmp/java-classes/com/logosforgestudios/rustudio/*.class "${DISCORD_JARS[@]}"
+          cp /tmp/dex-out/classes*.dex dist/dex/
+          ls -lh dist/dex/
 
       - name: Merge arm64 + x64 into Universal APK, 4KB align & sign
         id: pack
@@ -227,7 +235,7 @@ jobs:
           MERGED="dist/merged-universal.apk"
           FINAL="dist/rustudio-v${VER}-universal-release.apk"
 
-          python3 - "$ARM64" "$X64" "$MERGED" "dist/classes.dex" << 'PY'
+          python3 - "$ARM64" "$X64" "$MERGED" "dist/dex" << 'PY'
           import sys, zipfile
           arm64_apk, x64_apk, dst, dex_path = sys.argv[1:5]
           stored = (".so", ".arsc", "classes.dex")
@@ -261,11 +269,22 @@ jobs:
                   zout.writestr(zi, zx64.read(n))
                   written.add(n)
 
-              # Pack fresh uncompressed classes.dex
-              zi = zipfile.ZipInfo("classes.dex")
-              zi.compress_type = zipfile.ZIP_STORED
-              with open(dex_path, "rb") as f:
-                  zout.writestr(zi, f.read())
+              # Bundle Discord Social SDK native libraries (uncompressed for 4KB alignment)
+              import pathlib
+              for abi in ("arm64-v8a", "x86_64"):
+                  so_src = pathlib.Path(f"crates/rustudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
+                  dst_name = f"lib/{abi}/libdiscord_partner_sdk.so"
+                  if so_src.is_file() and dst_name not in written:
+                      zi = zipfile.ZipInfo(dst_name)
+                      zi.compress_type = zipfile.ZIP_STORED
+                      zout.writestr(zi, so_src.read_bytes())
+                      written.add(dst_name)
+
+              # Pack fresh uncompressed classes*.dex
+              for dex_file in sorted(pathlib.Path(dex_path).glob("classes*.dex")):
+                  zi = zipfile.ZipInfo(dex_file.name)
+                  zi.compress_type = zipfile.ZIP_STORED
+                  zout.writestr(zi, dex_file.read_bytes())
           PY
 
           "$ZIPALIGN" -p -f 4 "$MERGED" "$FINAL"
@@ -292,7 +311,7 @@ jobs:
           fi
 
           "$APKSIGNER" verify --verbose "$FINAL"
-          rm -f "$ARM64" "$X64" "$MERGED" "dist/classes.dex"
+          rm -rf "$ARM64" "$X64" "$MERGED" "dist/dex"
 
       - name: Verify Universal APK contents (arm64-v8a + x86_64)
         run: |

@@ -694,6 +694,17 @@ public class RustudioActivity extends NativeActivity {
         captureView.setClickable(false);
         addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
         installCapturedPointerListenerIfNeeded(captureView);
+        initDiscordSocialSdk();
+    }
+
+    private void initDiscordSocialSdk() {
+        try {
+            Class<?> initClass = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
+            java.lang.reflect.Method setActivity = initClass.getMethod("setEngineActivity", android.app.Activity.class);
+            setActivity.invoke(null, this);
+        } catch (Throwable ignored) {
+            // Optional SDK; app continues normally if Discord Social SDK classes are absent.
+        }
     }
 
     private boolean hasAnyPhysicalHardwareMouse() {

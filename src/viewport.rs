@@ -1406,7 +1406,12 @@ impl Editor {
             self.game.vf_scene.sync(&mut self.game.doc);
         }
         let vp_pick = rustudio_core::bench::scope("vp_pick");
-        let pointer = resp.hover_pos();
+        let pointer = resp.hover_pos().or_else(|| {
+            self.drag
+                .is_some()
+                .then(|| ctx.input(|i| i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten()))
+                .flatten()
+        });
         let handles = if pointer.is_some() || resp.drag_started_by(PointerButton::Primary) {
             self.handles(rect)
         } else {

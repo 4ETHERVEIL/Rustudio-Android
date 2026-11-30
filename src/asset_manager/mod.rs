@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 const EXPERIENCE_RESCAN: Duration = Duration::from_secs(1);
 
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_account::cloud::CloudPlace;
+use rustudio_account::cloud::{CloudPlace, PlaceConfig, PlaceUpdate};
 use rustudio_core::doc::Document;
 use serde::{Deserialize, Serialize};
 
@@ -276,7 +276,7 @@ impl AssetEntry {
             creator_verified: false,
             created: String::new(),
             updated: String::new(),
-            description: String::new(),
+            description: p.description.clone(),
             is_start_place,
             usages: Vec::new(),
             is_creation: true,
@@ -484,6 +484,7 @@ pub struct InventoryCache {
 #[derive(Debug, Clone, Default)]
 pub struct PlacesCache {
     pub universe_id: u64,
+    pub root_place_id: Option<u64>,
     pub places: Vec<AssetEntry>,
     pub loading: bool,
     pub error: Option<String>,
@@ -511,6 +512,21 @@ pub enum Msg {
     UploadFinished {
         index: usize,
         result: Result<u64, String>,
+    },
+    PlaceCreated {
+        universe_id: u64,
+        name: String,
+        result: Result<u64, String>,
+    },
+    PlaceConfigLoaded {
+        place_id: u64,
+        result: Result<PlaceConfig, String>,
+    },
+    PlaceUpdated {
+        universe_id: u64,
+        place_id: u64,
+        name: String,
+        result: Result<(), String>,
     },
 }
 
@@ -647,6 +663,8 @@ pub struct AssetManager {
     pub view_popup: bool,
     pub folder_dialog: Option<FolderDialog>,
     pub import_modal: Option<ImportModal>,
+    pub create_place_modal: Option<CreatePlaceModal>,
+    pub edit_place_modal: Option<EditPlaceModal>,
     pub actions: Vec<Action>,
     pub log: Vec<(bool, String)>,
     pub dirty_since: Option<Instant>,
@@ -660,6 +678,28 @@ pub struct ImportModal {
     pub target_group: Option<u64>,
     pub target_folder: Option<String>,
     pub uploading: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePlaceModal {
+    pub universe_id: u64,
+    pub name: String,
+    pub description: String,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditPlaceModal {
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub name: String,
+    pub description: String,
+    pub max_player_count: u32,
+    pub allow_copying: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub error: Option<String>,
 }
 
 impl Default for AssetManager {
@@ -706,6 +746,8 @@ impl Default for AssetManager {
             view_popup: false,
             folder_dialog: None,
             import_modal: None,
+            create_place_modal: None,
+            edit_place_modal: None,
             actions: Vec::new(),
             log: Vec::new(),
             dirty_since: None,
@@ -763,6 +805,8 @@ impl AssetManager {
         self.groups_loading = false;
         self.inventories.clear();
         self.places = PlacesCache::default();
+        self.create_place_modal = None;
+        self.edit_place_modal = None;
         if new_signed {
             self.fetch_groups();
         }
@@ -828,6 +872,86 @@ impl AssetManager {
         self.pool.spawn(move |_| {
             let res = api::fetch_places(&sess, universe_id);
             Some(Msg::Places { universe_id, result: res })
+        });
+    }
+
+    pub fn sync_root_place_id(&mut self, root_place_id: Option<u64>) {
+        if self.places.root_place_id == root_place_id {
+            return;
+        }
+        self.places.root_place_id = root_place_id;
+        for (i, p) in self.places.places.iter_mut().enumerate() {
+            p.is_start_place = root_place_id.map_or(i == 0, |root| p.id == root);
+        }
+    }
+
+    pub fn open_create_place_modal(&mut self, universe_id: u64) {
+        if universe_id == 0 || !self.signed_in {
+            return;
+        }
+        self.create_place_modal = Some(CreatePlaceModal {
+            universe_id,
+            name: String::new(),
+            description: String::new(),
+            submitting: false,
+            error: None,
+        });
+    }
+
+    pub fn open_edit_place_modal(&mut self, universe_id: u64, entry: &AssetEntry) {
+        if !self.signed_in {
+            return;
+        }
+        let place_id = entry.id;
+        let has_session = self.session.is_some();
+        self.edit_place_modal = Some(EditPlaceModal {
+            universe_id,
+            place_id,
+            name: entry.name.clone(),
+            description: entry.description.clone(),
+            max_player_count: 50,
+            allow_copying: false,
+            loading: has_session,
+            saving: false,
+            error: if has_session {
+                None
+            } else {
+                Some("Sign in to edit place settings.".into())
+            },
+        });
+        if let Some(sess) = self.session.as_ref().map(|s| s.downloader()) {
+            self.pool.spawn(move |_| {
+                let result = api::fetch_place_config(&sess, place_id);
+                Some(Msg::PlaceConfigLoaded { place_id, result })
+            });
+        }
+    }
+
+    pub fn submit_create_place(&mut self, universe_id: u64, name: String, description: String) {
+        let Some(sess) = self.session.as_ref().map(|s| s.downloader()) else {
+            if let Some(m) = &mut self.create_place_modal {
+                m.submitting = false;
+                m.error = Some("Sign in to create a place.".into());
+            }
+            return;
+        };
+        self.pool.spawn(move |_| {
+            let result = api::create_place(&sess, universe_id, &name, &description);
+            Some(Msg::PlaceCreated { universe_id, name, result })
+        });
+    }
+
+    pub fn submit_update_place(&mut self, universe_id: u64, place_id: u64, name: String, patch: PlaceUpdate) {
+        let Some(sess) = self.session.as_ref().map(|s| s.downloader()) else {
+            if let Some(m) = &mut self.edit_place_modal {
+                m.saving = false;
+                m.error = Some("Sign in to save place settings.".into());
+            }
+            return;
+        };
+        self.pool.spawn(move |_| {
+            let result = api::update_place(&sess, place_id, &patch);
+            Some(Msg::PlaceUpdated { universe_id, place_id, name, result })
         });
     }
 
@@ -911,10 +1035,14 @@ impl AssetManager {
                         match result {
                             Ok(list) => {
                                 self.places.error = None;
+                                let root_id = self.places.root_place_id;
                                 self.places.places = list
                                     .iter()
                                     .enumerate()
-                                    .map(|(i, p)| AssetEntry::from_place(p, i == 0))
+                                    .map(|(i, p)| {
+                                        let is_start = root_id.map_or(i == 0, |root| p.id == root);
+                                        AssetEntry::from_place(p, is_start)
+                                    })
                                     .collect();
                             }
                             Err(e) => {
@@ -1003,6 +1131,61 @@ impl AssetManager {
                         self.mark_dirty();
                     }
                 }
+                Msg::PlaceCreated { universe_id, name, result } => match result {
+                    Ok(new_place_id) => {
+                        self.create_place_modal = None;
+                        self.log.push((false, format!("Created place \"{name}\" (Place ID {new_place_id})")));
+                        self.ensure_places(universe_id, true);
+                    }
+                    Err(e) => {
+                        if let Some(m) = &mut self.create_place_modal {
+                            m.submitting = false;
+                            m.error = Some(e.clone());
+                        }
+                        self.log.push((true, format!("Create place failed: {e}")));
+                    }
+                },
+                Msg::PlaceConfigLoaded { place_id, result } => {
+                    if let Some(m) = &mut self.edit_place_modal {
+                        if m.place_id == place_id {
+                            m.loading = false;
+                            match result {
+                                Ok(cfg) => {
+                                    m.name = cfg.name;
+                                    m.description = cfg.description;
+                                    m.max_player_count = cfg.max_player_count.clamp(1, 700);
+                                    m.allow_copying = cfg.allow_copying;
+                                    if m.universe_id == 0 && cfg.universe_id > 0 {
+                                        m.universe_id = cfg.universe_id;
+                                    }
+                                    m.error = None;
+                                }
+                                Err(e) => {
+                                    m.error = Some(format!("Could not load place settings: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::PlaceUpdated { universe_id, place_id, name, result } => match result {
+                    Ok(()) => {
+                        self.edit_place_modal = None;
+                        self.log.push((false, format!("Updated place \"{name}\" (Place ID {place_id})")));
+                        let target_universe = if universe_id > 0 { universe_id } else { self.places.universe_id };
+                        if target_universe > 0 {
+                            self.ensure_places(target_universe, true);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(m) = &mut self.edit_place_modal {
+                            if m.place_id == place_id {
+                                m.saving = false;
+                                m.error = Some(e.clone());
+                            }
+                        }
+                        self.log.push((true, format!("Update place failed: {e}")));
+                    }
+                },
             }
         }
         changed
