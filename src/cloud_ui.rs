@@ -4993,7 +4993,7 @@ pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTer
     let dom = if bytes.starts_with(b"<roblox!") {
         rbx_binary::from_reader(bytes).ok()?
     } else {
-        rbx_xml::from_reader_default(bytes).ok()?
+        rustudio_core::doc::Document::decode_xml(bytes).ok()?
     };
     let mut out = SavedPlaceTerrain::default();
     if let Some(ws) = dom.root().children().iter().filter_map(|r| dom.get_by_ref(*r)).find(|i| i.class.as_str() == "Workspace") {

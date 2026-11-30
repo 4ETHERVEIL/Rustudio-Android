@@ -1307,6 +1307,29 @@ impl Document {
         }
     }
 
+    /// Decodes a Roblox XML place/model (`.rbxlx` / `.rbxmx`) with automatic
+    /// fallback sanitization for malformed entities, unescaped `&`/`<`, illegal
+    /// XML 1.0 control characters, non-UTF-8 bytes, malformed comments, trailing
+    /// junk, and sparse/reordered composite property tags.
+    pub fn decode_xml(bytes: &[u8]) -> Result<WeakDom, String> {
+        let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let trimmed = trimmed
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(&trimmed[trimmed.len()..], |i| &trimmed[i..]);
+        match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
+            Ok(dom) => Ok(dom),
+            Err(first_err) => {
+                if let Some(fixed) = normalize_roblox_xml(trimmed) {
+                    rbx_xml::from_reader_default(Cursor::new(fixed))
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(first_err.to_string())
+                }
+            }
+        }
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<WeakDom, String> {
         let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let trimmed = trimmed
@@ -1318,19 +1341,7 @@ impl Document {
                 || trimmed.starts_with(b"<?xml")
                 || trimmed.starts_with(b"<!--"));
         if xml {
-            match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
-                Ok(dom) => Ok(dom),
-                Err(first_err) => {
-                    // Fallback for Roblox Cloud / legacy XML places whose composite property
-                    // tags omit default components, reorder child elements, or include attributes/comments.
-                    if let Some(fixed) = normalize_roblox_xml(trimmed) {
-                        rbx_xml::from_reader_default(Cursor::new(fixed))
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Err(first_err.to_string())
-                    }
-                }
-            }
+            Self::decode_xml(trimmed)
         } else {
             rbx_binary::from_reader(Cursor::new(bytes)).map_err(|e| e.to_string())
         }
@@ -2677,51 +2688,319 @@ impl Document {
 ///
 /// Preserves `<![CDATA[...]]>`, `<ProtectedString>`, `<string>`,
 /// `<BinaryString>`, and `<!-- ... -->` comments completely untouched.
-fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+fn is_valid_xml_char(cp: u32) -> bool {
+    matches!(cp, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+fn html_entity_to_numeric(name: &str) -> Option<&'static str> {
+    match name {
+        "nbsp" => Some("&#160;"),
+        "copy" => Some("&#169;"),
+        "reg" => Some("&#174;"),
+        "trade" => Some("&#8482;"),
+        "mdash" => Some("&#8212;"),
+        "ndash" => Some("&#8211;"),
+        "hellip" => Some("&#8230;"),
+        "lsquo" => Some("&#8216;"),
+        "rsquo" => Some("&#8217;"),
+        "ldquo" => Some("&#8220;"),
+        "rdquo" => Some("&#8221;"),
+        "bull" => Some("&#8226;"),
+        "deg" => Some("&#176;"),
+        "times" => Some("&#215;"),
+        "divide" => Some("&#247;"),
+        "laquo" => Some("&#171;"),
+        "raquo" => Some("&#187;"),
+        "middot" => Some("&#183;"),
+        "plusmn" => Some("&#177;"),
+        _ => None,
+    }
+}
+
+/// Sanitizes XML text (or attribute text) by:
+/// - stripping illegal XML 1.0 control characters,
+/// - escaping bare/malformed `&` sequences into `&amp;`,
+/// - converting common HTML named entities into valid numeric XML entities,
+/// - dropping illegal numeric character references (e.g. `&#0;`, `&#x1;`) and
+///   replacing UTF-16 surrogates with U+FFFD,
+/// - optionally escaping stray `<` into `&lt;`.
+fn sanitize_xml_text_into(src: &str, escape_lt: bool, out: &mut String, changed: &mut bool) {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'&' {
+            let rem = &src[i + 1..];
+            let semi_rel = rem.as_bytes().iter().take(16).position(|&c| c == b';');
+            if let Some(semi) = semi_rel {
+                let ent = &rem[..semi];
+                let full_len = 1 + semi + 1;
+                if matches!(ent, "amp" | "lt" | "gt" | "quot" | "apos") {
+                    out.push_str(&src[i..i + full_len]);
+                    i += full_len;
+                    continue;
+                }
+                if let Some(num) = ent.strip_prefix('#') {
+                    let parsed = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                        (!hex.is_empty() && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+                            .then(|| u32::from_str_radix(hex, 16).ok())
+                            .flatten()
+                    } else {
+                        (!num.is_empty() && num.bytes().all(|c| c.is_ascii_digit()))
+                            .then(|| num.parse::<u32>().ok())
+                            .flatten()
+                    };
+                    if let Some(cp) = parsed {
+                        if is_valid_xml_char(cp) {
+                            out.push_str(&src[i..i + full_len]);
+                        } else if (0xD800..=0xDFFF).contains(&cp) {
+                            out.push('\u{FFFD}');
+                            *changed = true;
+                        } else {
+                            *changed = true;
+                        }
+                        i += full_len;
+                        continue;
+                    }
+                }
+                if let Some(mapped) = html_entity_to_numeric(ent) {
+                    out.push_str(mapped);
+                    *changed = true;
+                    i += full_len;
+                    continue;
+                }
+            }
+            out.push_str("&amp;");
+            *changed = true;
+            i += 1;
+            continue;
+        }
+        if escape_lt && b == b'<' {
+            out.push_str("&lt;");
+            *changed = true;
+            i += 1;
+            continue;
+        }
+        if (b >= 0x20 && b < 0x7F) || matches!(b, b'\t' | b'\n' | b'\r') {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b < 0x20 {
+            *changed = true;
+            i += 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if is_valid_xml_char(ch as u32) {
+            out.push(ch);
+        } else {
+            *changed = true;
+        }
+        i += ch_len;
+    }
+}
+
+/// Sanitizes quoted attribute values inside an opening/self-closing tag `<tag a="..." b='...'>`.
+fn sanitize_tag_attrs_into(tag: &str, out: &mut String, changed: &mut bool) {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            out.push(q as char);
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != q {
+                end += 1;
+            }
+            sanitize_xml_text_into(&tag[start..end], true, out, changed);
+            if end < bytes.len() {
+                out.push(q as char);
+                i = end + 1;
+            } else {
+                i = end;
+            }
+        } else if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+            *changed = true;
+            i += 1;
+        } else if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = tag[i..].chars().next().unwrap();
+            if is_valid_xml_char(ch as u32) {
+                out.push(ch);
+            } else {
+                *changed = true;
+            }
+            i += ch.len_utf8();
+        }
+    }
+}
+
+/// Sanitizes an XML comment `<!-- ... -->` so internal `--` and illegal control chars
+/// never fail `xml-rs`.
+fn sanitize_comment_into(comment: &str, out: &mut String, changed: &mut bool) {
+    let body = comment
+        .strip_prefix("<!--")
+        .and_then(|s| s.strip_suffix("-->"))
+        .unwrap_or("");
+    out.push_str("<!--");
+    let mut prev_dash = false;
+    for ch in body.chars() {
+        if !is_valid_xml_char(ch as u32) {
+            *changed = true;
+            continue;
+        }
+        if ch == '-' && prev_dash {
+            out.push(' ');
+            *changed = true;
+        }
+        out.push(ch);
+        prev_dash = ch == '-';
+    }
+    if prev_dash {
+        out.push(' ');
+        *changed = true;
+    }
+    out.push_str("-->");
+}
+
+/// Strips illegal XML 1.0 control characters from a `<![CDATA[...]]>` block.
+fn sanitize_cdata_into(cdata: &str, out: &mut String, changed: &mut bool) {
+    let body = cdata
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or("");
+    out.push_str("<![CDATA[");
+    for ch in body.chars() {
+        if is_valid_xml_char(ch as u32) {
+            out.push(ch);
+        } else {
+            *changed = true;
+        }
+    }
+    out.push_str("]]>");
+}
+
+/// Finds the closing `</tag_name>` for an opaque leaf element (`string`, `ProtectedString`,
+/// `BinaryString`, `url`), skipping `<![CDATA[...]]>` sections while ignoring raw `<`
+/// characters in script/string text (such as `if a < b then`).
+fn find_leaf_close_tag(text: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let mut pos = start;
+    while pos < text.len() {
+        let rel = text[pos..].find('<')?;
+        let lt = pos + rel;
+        let rest = &text[lt..];
+        if rest.starts_with("<![CDATA[") {
+            pos = rest.find("]]>").map_or(text.len(), |i| lt + i + 3);
+            continue;
+        }
+        if rest.starts_with("</") {
+            let after = &rest[2..];
+            let trimmed = after.trim_start();
+            let ws_len = after.len() - trimmed.len();
+            if trimmed.len() >= tag_name.len()
+                && trimmed[..tag_name.len()].eq_ignore_ascii_case(tag_name)
+            {
+                let after_name = &trimmed[tag_name.len()..];
+                let after_ws = after_name.trim_start();
+                if after_ws.starts_with('>') {
+                    let close_end =
+                        lt + 2 + ws_len + tag_name.len() + (after_name.len() - after_ws.len()) + 1;
+                    return Some((lt, close_end));
+                }
+            }
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
+/// Sanitizes the inner content of a leaf string/script/binary/url element,
+/// preserving `<![CDATA[...]]>` blocks (minus illegal control chars) and
+/// escaping malformed `&` / `<` outside CDATA.
+fn sanitize_leaf_body_into(inner: &str, out: &mut String, changed: &mut bool) {
     let mut pos = 0;
-    let mut changed = false;
+    while pos < inner.len() {
+        if let Some(rel) = inner[pos..].find("<![CDATA[") {
+            let cd_start = pos + rel;
+            if cd_start > pos {
+                sanitize_xml_text_into(&inner[pos..cd_start], true, out, changed);
+            }
+            if let Some(rel_end) = inner[cd_start + 9..].find("]]>") {
+                let cd_end = cd_start + 9 + rel_end + 3;
+                sanitize_cdata_into(&inner[cd_start..cd_end], out, changed);
+                pos = cd_end;
+            } else {
+                sanitize_xml_text_into(&inner[cd_start..], true, out, changed);
+                break;
+            }
+        } else {
+            sanitize_xml_text_into(&inner[pos..], true, out, changed);
+            break;
+        }
+    }
+}
+
+fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (cow, utf8_fixed) = match std::str::from_utf8(bytes) {
+        Ok(s) => (std::borrow::Cow::Borrowed(s), false),
+        Err(_) => (String::from_utf8_lossy(bytes), true),
+    };
+    let mut text: &str = cow.as_ref();
+    let mut changed = utf8_fixed;
+
+    if let Some(last_close) = text.rfind("</roblox>") {
+        let end = last_close + "</roblox>".len();
+        if !text[end..].trim().is_empty() {
+            text = &text[..end];
+            changed = true;
+        }
+    }
+
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut pos = 0;
 
     while pos < b.len() {
         let Some(rel_lt) = text[pos..].find('<') else {
-            out.push_str(&text[pos..]);
+            sanitize_xml_text_into(&text[pos..], false, &mut out, &mut changed);
             break;
         };
         let lt = pos + rel_lt;
-        out.push_str(&text[pos..lt]);
+        if lt > pos {
+            sanitize_xml_text_into(&text[pos..lt], false, &mut out, &mut changed);
+        }
 
         let rest = &text[lt..];
-        // XML comment: preserve verbatim.
         if rest.starts_with("<!--") {
             let end = rest.find("-->").map_or(b.len(), |i| lt + i + 3);
-            out.push_str(&text[lt..end]);
+            sanitize_comment_into(&text[lt..end], &mut out, &mut changed);
             pos = end;
             continue;
         }
-        // CDATA section: preserve verbatim.
         if rest.starts_with("<![CDATA[") {
             let end = rest.find("]]>").map_or(b.len(), |i| lt + i + 3);
-            out.push_str(&text[lt..end]);
+            sanitize_cdata_into(&text[lt..end], &mut out, &mut changed);
             pos = end;
             continue;
         }
-        // Processing instruction: preserve verbatim.
         if rest.starts_with("<?") {
             let end = rest.find("?>").map_or(b.len(), |i| lt + i + 2);
             out.push_str(&text[lt..end]);
             pos = end;
             continue;
         }
-        // Declaration (e.g. <!DOCTYPE ...>): preserve verbatim.
         if rest.starts_with("<!") {
             let end = find_tag_end(text, lt).map_or(b.len(), |i| i + 1);
             out.push_str(&text[lt..end]);
             pos = end;
             continue;
         }
-        // Closing tag: preserve verbatim.
         if rest.starts_with("</") {
             let end = find_tag_end(text, lt).map_or(b.len(), |i| i + 1);
             out.push_str(&text[lt..end]);
@@ -2729,9 +3008,8 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
 
-        // Opening or self-closing tag.
         let Some(gt) = find_tag_end(text, lt) else {
-            out.push_str(rest);
+            sanitize_xml_text_into(rest, true, &mut out, &mut changed);
             break;
         };
         let open_end = gt + 1;
@@ -2740,30 +3018,30 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
         let self_closing = text[lt..gt].trim_end().ends_with('/');
 
         if self_closing || tag_name.is_empty() {
-            out.push_str(open_slice);
+            sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
             pos = open_end;
             continue;
         }
 
-        // Opaque string/script/binary elements: preserve entire body untouched.
-        if matches!(tag_name, "ProtectedString" | "string" | "BinaryString") {
-            if let Some((_inner_end, close_end)) = find_matching_close_tag(text, open_end, tag_name) {
-                out.push_str(&text[lt..close_end]);
+        if matches!(tag_name, "ProtectedString" | "string" | "BinaryString" | "url") {
+            if let Some((inner_end, close_end)) = find_leaf_close_tag(text, open_end, tag_name) {
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                sanitize_leaf_body_into(&text[open_end..inner_end], &mut out, &mut changed);
+                out.push_str(&text[inner_end..close_end]);
                 pos = close_end;
             } else {
-                out.push_str(open_slice);
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
                 pos = open_end;
             }
             continue;
         }
 
-        // Composite Roblox XML property tags to normalize.
         if is_composite_roblox_tag(tag_name) {
             if let Some((inner_end, close_end)) = find_matching_close_tag(text, open_end, tag_name) {
                 let inner = &text[open_end..inner_end];
                 if let Some(norm) = normalize_composite_inner(tag_name, inner) {
                     if norm != inner {
-                        out.push_str(open_slice);
+                        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
                         out.push_str(&norm);
                         out.push_str("</");
                         out.push_str(tag_name);
@@ -2773,13 +3051,15 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
                         continue;
                     }
                 }
-                out.push_str(&text[lt..close_end]);
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                sanitize_xml_text_into(inner, false, &mut out, &mut changed);
+                out.push_str(&text[inner_end..close_end]);
                 pos = close_end;
                 continue;
             }
         }
 
-        out.push_str(open_slice);
+        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
         pos = open_end;
     }
 
@@ -3997,6 +4277,59 @@ mod roblox_xml_normalization_tests {
     fn first_child(dom: &WeakDom) -> &rbx_dom_weak::Instance {
         let root = dom.root();
         dom.get_by_ref(root.children()[0]).unwrap()
+    }
+
+    #[test]
+    fn fixes_unescaped_ampersands_and_html_entities_in_text_and_attrs() {
+        let xml = r#"<roblox version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <string name="Name">Guns & Ammo &nbsp; &copy; &unknown; ?a=1&b=2</string>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("should recover unescaped & and HTML entities");
+        let part_ref = dom.root().children()[0];
+        let part = dom.get_by_ref(part_ref).unwrap();
+        assert_eq!(part.name, "Guns & Ammo \u{00A0} \u{00A9} &unknown; ?a=1&b=2");
+    }
+
+    #[test]
+    fn strips_illegal_control_chars_and_invalid_numeric_entities() {
+        let xml = "<roblox version=\"4\">\
+            <Item class=\"Script\" referent=\"RBX0\">\
+                <Properties>\
+                    <string name=\"Name\">Test&#0;&#x1;&#11;Part\x00\x0B</string>\
+                    <ProtectedString name=\"Source\"><![CDATA[local a = 1\x00\x08\nprint(a)]]></ProtectedString>\
+                </Properties>\
+            </Item>\
+        </roblox>";
+        let dom = Document::decode(xml.as_bytes()).expect("should strip illegal control chars & &#0;");
+        let r = dom.root().children()[0];
+        let inst = dom.get_by_ref(r).unwrap();
+        assert_eq!(inst.name, "TestPart");
+    }
+
+    #[test]
+    fn fixes_unescaped_less_than_in_non_cdata_script_and_non_utf8_and_comments() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            b"<roblox version=\"4\"><!-- bad -- comment --><Item class=\"Script\" referent=\"RBX0\"><Properties>\
+            <string name=\"Name\">Raw",
+        );
+        bytes.push(0xFF);
+        bytes.extend_from_slice(
+            b"</string><ProtectedString name=\"Source\">if a < b && c > d then print(\"ok\") end</ProtectedString>\
+            </Properties></Item></roblox>trailing junk",
+        );
+        let dom = Document::decode(&bytes).expect("should recover non-UTF-8, raw <, &&, bad comment, trailing junk");
+        let r = dom.root().children()[0];
+        let inst = dom.get_by_ref(r).unwrap();
+        assert!(inst.name.starts_with("Raw"));
+        match inst.properties.get(&rbx_dom_weak::ustr("Source")) {
+            Some(Variant::String(src)) => assert_eq!(src, "if a < b && c > d then print(\"ok\") end"),
+            other => panic!("expected Source string, got {other:?}"),
+        }
     }
 
     #[test]
