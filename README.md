@@ -107,4 +107,4 @@ This repository doesn't redistribute Roblox Studio or its content. Studio's buil
 
 ## License
 
-GNU General Public License v3.0 or later (`GPL-3.0-or-later`, see [LICENSE](LICENSE)). Original upstream baseline portions retain their MIT copyright and permission notice in [LICENSE-MIT](LICENSE-MIT); vendored crates in `vendor/` keep their own licenses.
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`, see [LICENSE](LICENSE)), with a GPLv3 Section 7 linking exception for the optional Discord Social SDK. **Rustudio-Android is not dual-licensed under MIT**: all Rustudio-Android modifications, Android port code, and distributed builds are governed strictly by `GPL-3.0-or-later`. [LICENSE-MIT](LICENSE-MIT) is retained solely to satisfy the original upstream MIT copyright and permission notice requirement for the pre-fork baseline; vendored crates in `vendor/` keep their own licenses.

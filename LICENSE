@@ -672,3 +672,16 @@ may consider it more useful to permit linking proprietary applications with
 the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
+
+---
+ADDITIONAL PERMISSION UNDER GNU GPL VERSION 3 SECTION 7 (DISCORD SOCIAL SDK)
+
+As a special exception to the GNU General Public License v3.0 or later,
+the copyright holders of Rustudio-Android give you permission to dynamically
+load, link, or bundle this Program with the proprietary Discord Social SDK
+(`libdiscord_partner_sdk.so`, `discord_partner_sdk.jar`, `libwebrtc.jar`),
+and to distribute the resulting combined executable/APK, provided that you
+obey the GNU General Public License in all respects for all of the code used
+other than the Discord Social SDK. If you modify this Program, you may extend
+this exception to your version of the Program, but you are not obligated to
+do so.

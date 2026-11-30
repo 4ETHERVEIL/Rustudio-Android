@@ -199,6 +199,21 @@ jobs:
           name: raw-apk-x64
           path: dist
 
+      - name: Fetch optional Discord Social SDK (private repo)
+        env:
+          DISCORD_SDK_TOKEN: ${{ secrets.DISCORD_SDK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DISCORD_SDK_TOKEN:-}" ]; then
+            git -c http.userAgent="rustudio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/GoyDevv/rustudio-discord-sdk.git" /tmp/discord-sdk
+            mkdir -p crates/rustudio-android/discord_sdk
+            cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/x86_64 /tmp/discord-sdk/*.jar crates/rustudio-android/discord_sdk/
+            rm -rf /tmp/discord-sdk
+            echo "Discord Social SDK fetched from private repo"
+          else
+            echo "DISCORD_SDK_TOKEN not set; building Universal APK without Discord Social SDK"
+          fi
+
       - name: Compile fresh classes.dex (with Discord Social SDK JARs)
         run: |
           set -euo pipefail
