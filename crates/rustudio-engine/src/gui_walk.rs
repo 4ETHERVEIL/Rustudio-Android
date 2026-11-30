@@ -82,6 +82,23 @@ impl<T, const N: usize> TextMemo<T, N> {
         }
         self.0[key as usize % N] = Some((key, value));
     }
+
+    fn clear(&mut self) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
+}
+
+impl TextFitCache {
+    pub(super) fn clear(&mut self) {
+        self.unwrapped.clear();
+        self.unwrapped.shrink_to_fit();
+        self.galleys.clear();
+        self.sizes.clear();
+        self.wrapped.clear();
+        self.drawn.clear();
+        self.drawn.shrink_to_fit();
+    }
 }
 
 fn text_job_hash(job: &LayoutJob, extra: impl std::hash::Hash) -> u64 {
@@ -1401,17 +1418,16 @@ impl Walk<'_, '_> {
     /// egui font size per Roblox TextSize for a family: Roblox sizes a font so
     /// a line (ascent + descent) is TextSize tall; egui sizes by the em.
     fn em_per_size(&mut self, family: &FontFamily) -> f32 {
-        let key = format!("{family:?}");
-        if let Some(k) = self.gui.em_ratio.get(&key) {
+        if let Some(k) = self.gui.em_ratio.get(family) {
             return *k;
         }
         let fam = family.clone();
         let line = self
             .ctx
-            .fonts_mut(|f| f.row_height(&FontId::new(100.0, fam)))
+            .fonts_mut(|f| f.row_height(&FontId::new(100.0, fam.clone())))
             / 100.0;
         let k = mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
-        self.gui.em_ratio.insert(key, k);
+        self.gui.em_ratio.insert(fam, k);
         k
     }
 

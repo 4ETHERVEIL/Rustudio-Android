@@ -2530,27 +2530,95 @@ impl Game {
                         roots: rustudio_engine::gui::Roots::View,
                     },
                 );
-                if !playing {
-                    let fitted = rustudio_engine::gui::Gui::edit_screen_rect(rect);
-                    if fitted != rect {
-                        let has_starter_gui = doc
-                            .find_child(doc.dom.root_ref(), "StarterGui")
-                            .filter(|&sg| !matches!(doc.prop(sg, "ShowDevelopmentGui"), Some(Variant::Bool(false))))
-                            .is_some_and(|sg| {
-                                doc.dom.descendants_of(sg).any(|inst| {
-                                    inst.class == "ScreenGui"
-                                        && !matches!(doc.prop(inst.referent(), "Enabled"), Some(Variant::Bool(false)))
-                                })
-                            });
-                        if has_starter_gui {
-                            painter.rect_stroke(
-                                fitted,
-                                0.0,
-                                egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
+                if !playing && rustudio_engine::gui::Gui::device_emulator_enabled() {
+                    let fitted = rustudio_engine::gui::Gui::active_screen_rect(rect, false);
+                    let dim = Color32::from_rgba_unmultiplied(8, 10, 14, 175);
+                    if fitted.top() > rect.top() {
+                        painter.rect_filled(
+                            Rect::from_min_max(rect.min, Pos2::new(rect.right(), fitted.top())),
+                            0.0,
+                            dim,
+                        );
                     }
+                    if fitted.bottom() < rect.bottom() {
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(rect.left(), fitted.bottom()), rect.max),
+                            0.0,
+                            dim,
+                        );
+                    }
+                    if fitted.left() > rect.left() {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(rect.left(), fitted.top()),
+                                Pos2::new(fitted.left(), fitted.bottom()),
+                            ),
+                            0.0,
+                            dim,
+                        );
+                    }
+                    if fitted.right() < rect.right() {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(fitted.right(), fitted.top()),
+                                Pos2::new(rect.right(), fitted.bottom()),
+                            ),
+                            0.0,
+                            dim,
+                        );
+                    }
+                    painter.rect_stroke(
+                        fitted,
+                        0.0,
+                        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 138, 156, 215)),
+                        egui::StrokeKind::Outside,
+                    );
+                    let cur_preset = rustudio_engine::gui::Gui::device_emulator_preset();
+                    let cur_landscape = rustudio_engine::gui::Gui::device_emulator_landscape();
+                    let (rw, rh) = rustudio_engine::gui::Gui::device_emulator_resolution();
+                    egui::Area::new(egui::Id::new("device_emulator_top_bar"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(Pos2::new(rect.left() + 6.0, rect.top() + 2.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(24, 26, 32, 235))
+                                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(56, 62, 74)))
+                                .corner_radius(egui::CornerRadius::same(5))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::ComboBox::from_id_salt("device_emulator_preset_combo")
+                                            .width(152.0)
+                                            .selected_text(rustudio_engine::gui::Gui::device_emulator_preset_label(cur_preset))
+                                            .show_ui(ui, |ui| {
+                                                let count = rustudio_engine::gui::Gui::device_emulator_preset_count();
+                                                for idx in 0..count {
+                                                    let label = rustudio_engine::gui::Gui::device_emulator_preset_label(idx);
+                                                    if ui.selectable_label(cur_preset == idx, label).clicked() {
+                                                        rustudio_engine::gui::Gui::set_device_emulator_preset(idx);
+                                                        ctx.request_repaint();
+                                                    }
+                                                }
+                                            });
+                                        let orient_label = if cur_landscape { "Landscape ↻" } else { "Portrait ↻" };
+                                        if ui.small_button(orient_label).on_hover_text("Flip Portrait / Landscape").clicked() {
+                                            rustudio_engine::gui::Gui::toggle_device_emulator_orientation();
+                                            ctx.request_repaint();
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{rw}×{rh}"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT_DIM),
+                                        );
+                                        if ui.small_button("×").on_hover_text("Close Device Emulator").clicked() {
+                                            rustudio_engine::gui::Gui::set_device_emulator_enabled(false);
+                                            ctx.request_repaint();
+                                        }
+                                    });
+                                });
+                        });
                 }
                 // The game's cursor image over the view. While LockCenter
                 // holds the mouse (shift lock, first person) Roblox draws it

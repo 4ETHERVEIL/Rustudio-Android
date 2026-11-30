@@ -110,6 +110,43 @@ pub(crate) enum Target {
     Billboard(Pos2, Vec3),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DevicePresetSpec {
+    label: &'static str,
+    width: u32,
+    height: u32,
+}
+
+const DEVICE_PRESETS: &[DevicePresetSpec] = &[
+    DevicePresetSpec { label: "Desktop 1080p (16:9)", width: 1920, height: 1080 },
+    DevicePresetSpec { label: "iPhone 15 (19.5:9)", width: 2556, height: 1179 },
+    DevicePresetSpec { label: "Pixel 7 (20:9)", width: 2400, height: 1080 },
+    DevicePresetSpec { label: "iPad Pro (4:3)", width: 2732, height: 2048 },
+];
+
+#[derive(Clone, Copy, Debug)]
+struct DeviceEmulatorConfig {
+    enabled: bool,
+    preset: usize,
+    landscape: bool,
+}
+
+impl Default for DeviceEmulatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 0,
+            landscape: true,
+        }
+    }
+}
+
+fn device_emulator_state() -> &'static std::sync::RwLock<DeviceEmulatorConfig> {
+    static STATE: std::sync::OnceLock<std::sync::RwLock<DeviceEmulatorConfig>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::RwLock::new(DeviceEmulatorConfig::default()))
+}
+
 struct Root {
     /// Drawn over the world (AlwaysOnTop, ScreenGuis), not depth-tested.
     on_top: bool,
@@ -884,19 +921,140 @@ impl Gui {
         ]
     }
 
-    /// In Edit mode, when the docked viewport is an ultra-wide strip
-    /// (`width / height > 2.2` and `height > 0.0`, e.g. landscape Android with
-    /// Ribbon + Asset Manager/Output open), fit `StarterGui` into a centered
-    /// 16:9 sub-rect so Scale-based UIs never stretch horizontally 2x-3x.
-    /// Play mode and normal viewports (`width / height <= 2.2`) are untouched.
-    pub fn edit_screen_rect(rect: Rect) -> Rect {
-        if rect.height() > 0.0 && rect.width() / rect.height() > 2.2 {
-            let target_w = (rect.height() * (16.0 / 9.0)).min(rect.width());
-            let left = rect.center().x - target_w * 0.5;
-            Rect::from_min_size(Pos2::new(left, rect.top()), egui::vec2(target_w, rect.height()))
-        } else {
-            rect
+    /// Returns whether the Edit-mode Device Emulator is currently enabled.
+    pub fn device_emulator_enabled() -> bool {
+        device_emulator_state()
+            .read()
+            .map(|c| c.enabled)
+            .unwrap_or(false)
+    }
+
+    /// Enables or disables the Edit-mode Device Emulator.
+    pub fn set_device_emulator_enabled(enabled: bool) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.enabled = enabled;
         }
+    }
+
+    /// Toggles the Edit-mode Device Emulator and returns the new state.
+    pub fn toggle_device_emulator() -> bool {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.enabled = !c.enabled;
+            c.enabled
+        } else {
+            false
+        }
+    }
+
+    /// Returns the active Device Emulator preset index.
+    pub fn device_emulator_preset() -> usize {
+        device_emulator_state()
+            .read()
+            .map(|c| c.preset.min(DEVICE_PRESETS.len().saturating_sub(1)))
+            .unwrap_or(0)
+    }
+
+    /// Sets the active Device Emulator preset index.
+    pub fn set_device_emulator_preset(idx: usize) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.preset = idx.min(DEVICE_PRESETS.len().saturating_sub(1));
+        }
+    }
+
+    /// Returns the number of built-in Device Emulator presets.
+    pub fn device_emulator_preset_count() -> usize {
+        DEVICE_PRESETS.len()
+    }
+
+    /// Returns the display label of a Device Emulator preset.
+    pub fn device_emulator_preset_label(idx: usize) -> &'static str {
+        DEVICE_PRESETS
+            .get(idx)
+            .unwrap_or(&DEVICE_PRESETS[0])
+            .label
+    }
+
+    /// Returns whether the Device Emulator is in landscape orientation.
+    pub fn device_emulator_landscape() -> bool {
+        device_emulator_state()
+            .read()
+            .map(|c| c.landscape)
+            .unwrap_or(true)
+    }
+
+    /// Sets the Device Emulator orientation (`true` = landscape, `false` = portrait).
+    pub fn set_device_emulator_landscape(landscape: bool) {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.landscape = landscape;
+        }
+    }
+
+    /// Flips Device Emulator orientation between landscape and portrait and returns the new `landscape` state.
+    pub fn toggle_device_emulator_orientation() -> bool {
+        if let Ok(mut c) = device_emulator_state().write() {
+            c.landscape = !c.landscape;
+            c.landscape
+        } else {
+            true
+        }
+    }
+
+    /// Returns the active Device Emulator logical resolution `(width, height)` in the current orientation.
+    pub fn device_emulator_resolution() -> (u32, u32) {
+        let cfg = device_emulator_state()
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default();
+        let spec = DEVICE_PRESETS
+            .get(cfg.preset)
+            .unwrap_or(&DEVICE_PRESETS[0]);
+        if cfg.landscape {
+            (spec.width, spec.height)
+        } else {
+            (spec.height, spec.width)
+        }
+    }
+
+    /// Active screen rect for `StarterGui` / `PlayerGui`.
+    /// Returns `rect` verbatim in Play mode and normal Edit mode (no permanent letterbox
+    /// or vertical line). When the user explicitly enables the Device Emulator in Edit mode,
+    /// returns a centered aspect-fitted device rect below the compact emulator top bar.
+    pub fn active_screen_rect(rect: Rect, playing: bool) -> Rect {
+        if playing || rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return rect;
+        }
+        let cfg = device_emulator_state()
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default();
+        if !cfg.enabled {
+            return rect;
+        }
+        let spec = DEVICE_PRESETS
+            .get(cfg.preset)
+            .unwrap_or(&DEVICE_PRESETS[0]);
+        let (w, h) = if cfg.landscape {
+            (spec.width as f32, spec.height as f32)
+        } else {
+            (spec.height as f32, spec.width as f32)
+        };
+        let target_aspect = (w / h.max(1.0)).max(0.1);
+        let top_bar = if rect.height() > 80.0 { 28.0 } else { 0.0 };
+        let avail = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + top_bar),
+            rect.max,
+        );
+        let avail_w = avail.width().max(1.0);
+        let avail_h = avail.height().max(1.0);
+        let (fit_w, fit_h) = if avail_w / avail_h > target_aspect {
+            (avail_h * target_aspect, avail_h)
+        } else {
+            (avail_w, avail_w / target_aspect)
+        };
+        Rect::from_center_size(
+            avail.center(),
+            egui::vec2(fit_w.round().max(1.0), fit_h.round().max(1.0)),
+        )
     }
 
     pub(crate) fn screen_root(
@@ -907,11 +1065,7 @@ impl Gui {
         safe_insets: [f32; 4],
         playing: bool,
     ) -> (Target, [f32; 2], [f32; 2]) {
-        let rect = if !playing {
-            Self::edit_screen_rect(rect)
-        } else {
-            rect
-        };
+        let rect = Self::active_screen_rect(rect, playing);
         let [sl, st, sr, sb] = safe_insets;
         let top_ref = if playing { mech::GUI_TOP_INSET } else { 0.0 };
         match insets {
@@ -1375,8 +1529,8 @@ impl Gui {
                 // TopbarPlus's dropdowns hang below its TopbarSafeInsets gui).
                 match root.target {
                     Target::Screen(o) => {
-                        let screen_clip_rect = if !inp.playing && inp.roots == Roots::View {
-                            Self::edit_screen_rect(rect)
+                        let screen_clip_rect = if inp.roots == Roots::View {
+                            Self::active_screen_rect(rect, inp.playing)
                         } else {
                             rect
                         };

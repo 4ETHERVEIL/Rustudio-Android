@@ -67,7 +67,7 @@ impl FileBadge {
             .unwrap_or_default();
         match ext.as_str() {
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "gif" => Self::Img,
-            "glb" | "gltf" | "obj" | "fbx" | "stl" | "dae" => Self::Model3D,
+            "glb" | "gltf" | "obj" | "fbx" | "stl" | "dae" | "mesh" | "zip" => Self::Model3D,
             "mp3" | "ogg" | "wav" | "flac" | "m4a" => Self::Audio,
             "rbxl" | "rbxlx" | "rbxm" | "rbxmx" => Self::Roblox,
             "lua" | "luau" => Self::Lua,

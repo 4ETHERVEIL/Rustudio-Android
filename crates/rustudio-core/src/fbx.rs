@@ -325,8 +325,16 @@ pub struct ImportNode {
     pub parent: Option<usize>,
     pub mesh: Option<Geometry>,
     pub color: Option<[f32; 3]>,
-    /// Embedded texture bytes (PNG / JPEG / ...) and file name.
+    /// Embedded or external diffuse/albedo texture bytes (PNG / JPEG / ...) and file name.
     pub texture: Option<(String, Vec<u8>)>,
+    /// Optional normal/bump map texture bytes and file name.
+    pub normal_texture: Option<(String, Vec<u8>)>,
+    /// Optional roughness map texture bytes and file name.
+    pub roughness_texture: Option<(String, Vec<u8>)>,
+    /// Optional metalness map texture bytes and file name.
+    pub metalness_texture: Option<(String, Vec<u8>)>,
+    /// Optional emissive map texture bytes and file name.
+    pub emissive_texture: Option<(String, Vec<u8>)>,
     /// True when the FBX `Model` subtype (`props[2]`) is `"LimbNode"` or `"Root"`.
     pub is_bone: bool,
     /// Optional skinning hierarchy and per-corner bone weights when bound to a `Skin` deformer.
@@ -381,9 +389,6 @@ pub(crate) fn local_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
     let rpiv = vec3_prop(p, "RotationPivot", DVec3::ZERO);
     let soff = vec3_prop(p, "ScalingOffset", DVec3::ZERO);
     let spiv = vec3_prop(p, "ScalingPivot", DVec3::ZERO);
-    let gt = vec3_prop(p, "GeometricTranslation", DVec3::ZERO);
-    let gr = vec3_prop(p, "GeometricRotation", DVec3::ZERO);
-    let gs = vec3_prop(p, "GeometricScaling", DVec3::ONE);
     DMat4::from_translation(t)
         * DMat4::from_translation(roff)
         * DMat4::from_translation(rpiv)
@@ -395,9 +400,16 @@ pub(crate) fn local_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
         * DMat4::from_translation(spiv)
         * DMat4::from_scale(s)
         * DMat4::from_translation(-spiv)
-        * DMat4::from_translation(gt)
-        * euler(gr)
-        * DMat4::from_scale(gs)
+}
+
+/// A node's non-inherited geometric offset (`GeometricTranslation`,
+/// `GeometricRotation`, `GeometricScaling`), applied only to the node's own
+/// `Geometry` and never inherited by child `Model` nodes.
+pub(crate) fn geometric_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
+    let gt = vec3_prop(p, "GeometricTranslation", DVec3::ZERO);
+    let gr = vec3_prop(p, "GeometricRotation", DVec3::ZERO);
+    let gs = vec3_prop(p, "GeometricScaling", DVec3::ONE);
+    DMat4::from_translation(gt) * euler(gr) * DMat4::from_scale(gs)
 }
 
 fn floats(n: Option<&Node>) -> Vec<f64> {
@@ -444,9 +456,10 @@ fn layer_value(
     }
 }
 
-/// Triangles of a Geometry node, transformed by `m` (normals by its rotation),
-/// together with each emitted corner's original control-point vertex index.
-fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>) {
+/// Triangles of a Geometry node, transformed by `m` (normals by its rotation,
+/// winding flipped if `m.determinant() < 0.0`), together with each emitted
+/// corner's original control-point vertex index and material index.
+fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>, Vec<usize>) {
     let verts = floats(g.child("Vertices"));
     let poly = ints(g.child("PolygonVertexIndex"));
     let nl = g.child("LayerElementNormal");
@@ -463,7 +476,11 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>) {
     );
     let uvs = floats(ul.and_then(|l| l.child("UV")));
     let u_index = ints(ul.and_then(|l| l.child("UVIndex")));
+    let ml = g.child("LayerElementMaterial");
+    let m_map = text(ml.and_then(|l| l.child("MappingInformationType")));
+    let m_vals = ints(ml.and_then(|l| l.child("Materials")));
     let nm = m.inverse().transpose();
+    let flip_winding = m.determinant() < 0.0;
     let pos = |v: usize| -> Option<Vec3> {
         let p = DVec3::new(
             *verts.get(v * 3)?,
@@ -474,6 +491,7 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>) {
     };
     let mut out = Geometry::default();
     let mut corner_cp: Vec<usize> = Vec::new();
+    let mut corner_mat: Vec<usize> = Vec::new();
     let mut face: Vec<(usize, usize)> = Vec::new(); // (vertex, corner)
     let mut polygon = 0;
     for (corner, raw) in poly.iter().enumerate() {
@@ -487,14 +505,29 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>) {
         if !last {
             continue;
         }
+        let mat_idx = match m_map.as_str() {
+            "ByPolygon" => m_vals.get(polygon).copied().unwrap_or(0).max(0) as usize,
+            "AllSame" => m_vals.first().copied().unwrap_or(0).max(0) as usize,
+            _ => m_vals
+                .get(polygon)
+                .or_else(|| m_vals.first())
+                .copied()
+                .unwrap_or(0)
+                .max(0) as usize,
+        };
         for k in 1..face.len().saturating_sub(1) {
-            let tri = [face[0], face[k], face[k + 1]];
+            let tri = if flip_winding {
+                [face[0], face[k + 1], face[k]]
+            } else {
+                [face[0], face[k], face[k + 1]]
+            };
             let ps: Option<Vec<Vec3>> = tri.iter().map(|(v, _)| pos(*v)).collect();
             let Some(ps) = ps else { continue };
             let flat = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
             for (j, (v, c)) in tri.iter().enumerate() {
                 out.positions.push(ps[j]);
                 corner_cp.push(*v);
+                corner_mat.push(mat_idx);
                 let n = layer_value(&n_map, &n_ref, &n_index, *c, *v, polygon)
                     .and_then(|i| {
                         Some(DVec3::new(
@@ -520,7 +553,7 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>) {
         face.clear();
         polygon += 1;
     }
-    (out, corner_cp)
+    (out, corner_cp, corner_mat)
 }
 
 fn subtype_str(n: &Node) -> String {
@@ -545,17 +578,267 @@ fn mat4_to_rot_pos(m: DMat4) -> (glam::Mat3, Vec3) {
     (rot, pos)
 }
 
+fn safe_fbx_external_texture(base_dir: &std::path::Path, raw: &str) -> Option<(String, Vec<u8>)> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let canon_base = base_dir.canonicalize().ok();
+    let try_read = |candidate: std::path::PathBuf, label: &str| -> Option<(String, Vec<u8>)> {
+        if !candidate.is_file() {
+            return None;
+        }
+        if let (Some(cb), Ok(ct)) = (&canon_base, candidate.canonicalize()) {
+            if !ct.starts_with(cb) {
+                return None;
+            }
+        }
+        let bytes = std::fs::read(&candidate).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some((label.to_string(), bytes))
+    };
+
+    // 1. Direct safe relative path under base_dir.
+    let rel_path = std::path::Path::new(&normalized);
+    let is_safe_rel = !rel_path.is_absolute()
+        && rel_path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+    if is_safe_rel {
+        if let Some(hit) = try_read(base_dir.join(rel_path), &normalized) {
+            return Some(hit);
+        }
+    }
+
+    // 2. Fallback: look up just the basename in base_dir, *.fbm/, or textures/.
+    let basename = normalized.rsplit('/').next().filter(|s| !s.is_empty())?;
+    if basename == "." || basename == ".." || basename.contains('/') {
+        return None;
+    }
+    if let Some(hit) = try_read(base_dir.join(basename), basename) {
+        return Some(hit);
+    }
+    for sub in ["textures", "Textures"] {
+        if let Some(hit) = try_read(base_dir.join(sub).join(basename), basename) {
+            return Some(hit);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(base_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("fbm"))
+            {
+                if let Some(hit) = try_read(p.join(basename), basename) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_fbx_texture_node(
+    tex_id: i64,
+    by_id: &HashMap<i64, &Node>,
+    children: &HashMap<i64, Vec<i64>>,
+    base_dir: Option<&std::path::Path>,
+    depth: usize,
+) -> Option<(String, Vec<u8>)> {
+    if depth > 4 {
+        return None;
+    }
+    let node = by_id.get(&tex_id).copied()?;
+    if node.name == "LayeredTexture" {
+        if let Some(kids) = children.get(&tex_id) {
+            for &k in kids {
+                if let Some(found) = resolve_fbx_texture_node(k, by_id, children, base_dir, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        return None;
+    }
+    if node.name != "Texture" {
+        return None;
+    }
+    // 1. Embedded Video.Content.
+    let mut video_paths: Vec<String> = Vec::new();
+    for v in children
+        .get(&tex_id)
+        .into_iter()
+        .flatten()
+        .filter(|v| by_id.get(v).is_some_and(|n| n.name == "Video"))
+    {
+        let vn = by_id[v];
+        let v_rel = text(vn.child("RelativeFilename"));
+        let v_file = text(vn.child("FileName"));
+        if let Some(Prop::Raw(bytes)) = vn.child("Content").and_then(|c| c.props.first()) {
+            if !bytes.is_empty() {
+                let label = if !v_rel.is_empty() { v_rel } else { v_file };
+                return Some((label, bytes.clone()));
+            }
+        }
+        if !v_rel.is_empty() {
+            video_paths.push(v_rel);
+        }
+        if !v_file.is_empty() {
+            video_paths.push(v_file);
+        }
+    }
+    // 2. External relative/sibling/.fbm texture lookup when base_dir is provided.
+    if let Some(dir) = base_dir {
+        let mut candidates = Vec::new();
+        let t_rel = text(node.child("RelativeFilename"));
+        let t_file = text(node.child("FileName"));
+        if !t_rel.is_empty() {
+            candidates.push(t_rel);
+        }
+        if !t_file.is_empty() {
+            candidates.push(t_file);
+        }
+        candidates.extend(video_paths);
+        for c in candidates {
+            if let Some(found) = safe_fbx_external_texture(dir, &c) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct FbxMaterialExtract {
+    color: Option<[f32; 3]>,
+    texture: Option<(String, Vec<u8>)>,
+    normal_texture: Option<(String, Vec<u8>)>,
+    roughness_texture: Option<(String, Vec<u8>)>,
+    metalness_texture: Option<(String, Vec<u8>)>,
+    emissive_texture: Option<(String, Vec<u8>)>,
+}
+
+fn extract_fbx_material(
+    mat_id: i64,
+    by_id: &HashMap<i64, &Node>,
+    children: &HashMap<i64, Vec<i64>>,
+    op_children: &HashMap<i64, Vec<(i64, String)>>,
+    base_dir: Option<&std::path::Path>,
+) -> FbxMaterialExtract {
+    let mut out = FbxMaterialExtract::default();
+    let Some(mat_node) = by_id.get(&mat_id).copied() else {
+        return out;
+    };
+    let mp = mat_node.props70();
+    if let Some(c) = mp.get("DiffuseColor").filter(|c| c.len() >= 3) {
+        out.color = Some([
+            c[0].as_f64().unwrap_or(1.0) as f32,
+            c[1].as_f64().unwrap_or(1.0) as f32,
+            c[2].as_f64().unwrap_or(1.0) as f32,
+        ]);
+    }
+    let mut claimed_non_diffuse: HashSet<i64> = HashSet::new();
+    if let Some(ops) = op_children.get(&mat_id) {
+        for (child_id, prop_name) in ops {
+            let p_low = prop_name.to_ascii_lowercase();
+            let Some(tex) = resolve_fbx_texture_node(*child_id, by_id, children, base_dir, 0) else {
+                continue;
+            };
+            if p_low.contains("normal") || p_low.contains("bump") {
+                claimed_non_diffuse.insert(*child_id);
+                if out.normal_texture.is_none() {
+                    out.normal_texture = Some(tex);
+                }
+            } else if p_low.contains("rough") || p_low.contains("shininess") || p_low.contains("gloss") {
+                claimed_non_diffuse.insert(*child_id);
+                if out.roughness_texture.is_none() {
+                    out.roughness_texture = Some(tex);
+                }
+            } else if p_low.contains("metal") {
+                claimed_non_diffuse.insert(*child_id);
+                if out.metalness_texture.is_none() {
+                    out.metalness_texture = Some(tex);
+                }
+            } else if p_low.contains("emissive") || p_low.contains("emission") || p_low.contains("emit") {
+                claimed_non_diffuse.insert(*child_id);
+                if out.emissive_texture.is_none() {
+                    out.emissive_texture = Some(tex);
+                }
+            } else if p_low.contains("diffuse")
+                || p_low.contains("basecolor")
+                || p_low.contains("base_color")
+                || p_low.contains("albedo")
+                || p_low.contains("color")
+            {
+                if out.texture.is_none() {
+                    out.texture = Some(tex);
+                }
+            }
+        }
+    }
+    // Fallback for OO-connected textures (legacy exporters without OP property names).
+    if out.texture.is_none() {
+        for &child_id in children.get(&mat_id).into_iter().flatten() {
+            if claimed_non_diffuse.contains(&child_id) {
+                continue;
+            }
+            if let Some(tex) = resolve_fbx_texture_node(child_id, by_id, children, base_dir, 0) {
+                out.texture = Some(tex);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The nodes Roblox's importer would make from an FBX file.
 pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
+    import_with_base_dir(bytes, None)
+}
+
+/// The nodes Roblox's importer would make from an FBX file, resolving external
+/// relative textures and sibling `.fbm/` folders against `base_dir` when
+/// embedded `Video.Content` is absent.
+pub fn import_with_base_dir(
+    bytes: &[u8],
+    base_dir: Option<&std::path::Path>,
+) -> Result<Vec<ImportNode>, String> {
     let (_, top) = parse(bytes)?;
     let find = |name: &str| top.iter().find(|n| n.name == name);
     let objects = find("Objects").ok_or("FBX: no Objects section")?;
     // Unit scale: the file counts centimetres × UnitScaleFactor; a metre is a stud.
-    let unit = find("GlobalSettings")
+    let global_props = find("GlobalSettings")
         .map(|g| g.props70())
-        .and_then(|p| p.get("UnitScaleFactor").and_then(|v| v.first()?.as_f64()))
+        .unwrap_or_default();
+    let unit = global_props
+        .get("UnitScaleFactor")
+        .and_then(|v| v.first()?.as_f64())
         .unwrap_or(1.0);
+    let up_axis = global_props
+        .get("UpAxis")
+        .and_then(|v| v.first()?.as_i64())
+        .unwrap_or(1);
+    let up_sign = global_props
+        .get("UpAxisSign")
+        .and_then(|v| v.first()?.as_i64())
+        .unwrap_or(1);
+    let up_fix = match (up_axis, up_sign) {
+        (2, s) if s >= 0 => DMat4::from_rotation_x(-std::f64::consts::FRAC_PI_2),
+        (2, _) => DMat4::from_rotation_x(std::f64::consts::FRAC_PI_2),
+        (0, s) if s >= 0 => DMat4::from_rotation_z(std::f64::consts::FRAC_PI_2),
+        (0, _) => DMat4::from_rotation_z(-std::f64::consts::FRAC_PI_2),
+        (1, s) if s < 0 => DMat4::from_rotation_z(std::f64::consts::PI),
+        _ => DMat4::IDENTITY,
+    };
     let to_roblox = DMat4::from_rotation_y(std::f64::consts::PI)
+        * up_fix
         * DMat4::from_scale(DVec3::splat(unit / 100.0));
 
     let mut by_id: HashMap<i64, &Node> = HashMap::new();
@@ -564,9 +847,10 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             by_id.insert(id, o);
         }
     }
-    // Object-object links: child → parent, and parent → children (in file order).
+    // Object-object and object-property links: child → parent, parent → children, and OP property names.
     let mut parent: HashMap<i64, i64> = HashMap::new();
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut op_children: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
     if let Some(c) = find("Connections") {
         for l in c.children("C") {
             let (Some(a), Some(b)) = (
@@ -577,6 +861,14 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             };
             parent.entry(a).or_insert(b);
             children.entry(b).or_default().push(a);
+            if l.props.first().and_then(|p| p.as_str()) == Some(b"OP") {
+                if let Some(prop_name) = l.props.get(3).and_then(|p| p.as_str()) {
+                    op_children
+                        .entry(b)
+                        .or_default()
+                        .push((a, String::from_utf8_lossy(prop_name).into_owned()));
+                }
+            }
         }
     }
     let is = |id: i64, class: &str| by_id.get(&id).is_some_and(|n| n.name == class);
@@ -827,15 +1119,18 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         // Collect ALL Geometry children attached to this Model (not just the first).
         let geo_ids: Vec<i64> = kids.iter().copied().filter(|k| is(*k, "Geometry")).collect();
         let mut combined_geo = Geometry::default();
-        // Per-geometry (geometry_id, corner_range, corner_control_points) for skinning.
+        let mut combined_mats: Vec<usize> = Vec::new();
+        // Per-geometry (geometry_id, corner_control_points) for skinning.
         let mut geo_chunks: Vec<(i64, Vec<usize>)> = Vec::new();
-        let xform = to_roblox * world;
+        // GeometricTranslation/Rotation/Scaling apply only to this node's own Geometry.
+        let xform = to_roblox * world * geometric_matrix(&props);
         for g_id in &geo_ids {
-            let (g_part, cp_indices) = geometry_with_control_points(by_id[g_id], xform);
+            let (g_part, cp_indices, mat_indices) = geometry_with_control_points(by_id[g_id], xform);
             if !g_part.positions.is_empty() {
                 combined_geo.positions.extend(g_part.positions);
                 combined_geo.normals.extend(g_part.normals);
                 combined_geo.uvs.extend(g_part.uvs);
+                combined_mats.extend(mat_indices);
                 geo_chunks.push((*g_id, cp_indices));
             }
         }
@@ -1050,53 +1345,93 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             None
         };
 
-        let mut color = None;
-        let mut texture = None;
-        if let Some(mat) = kids.iter().find(|k| is(**k, "Material")) {
-            let mp = by_id[mat].props70();
-            if let Some(c) = mp.get("DiffuseColor").filter(|c| c.len() >= 3) {
-                color = Some([
-                    c[0].as_f64().unwrap_or(1.0) as f32,
-                    c[1].as_f64().unwrap_or(1.0) as f32,
-                    c[2].as_f64().unwrap_or(1.0) as f32,
-                ]);
-            }
-            // Material ← Texture ← Video (embedded Content).
-            for t in children
-                .get(mat)
-                .into_iter()
-                .flatten()
-                .filter(|t| is(**t, "Texture"))
-            {
-                for v in children
-                    .get(t)
-                    .into_iter()
-                    .flatten()
-                    .filter(|v| is(**v, "Video"))
-                {
-                    let vn = by_id[v];
-                    if let Some(Prop::Raw(bytes)) =
-                        vn.child("Content").and_then(|c| c.props.first())
-                    {
-                        if !bytes.is_empty() {
-                            texture = Some((text(vn.child("RelativeFilename")), bytes.clone()));
-                        }
-                    }
+        let mat_ids: Vec<i64> = kids.iter().copied().filter(|k| is(*k, "Material")).collect();
+        let has_mesh = !combined_geo.positions.is_empty();
+        let is_bone = !has_mesh && all_bone_ids.contains(&id);
+
+        // Determine distinct material indices used by this mesh's corners.
+        let mut distinct_mats: Vec<usize> = Vec::new();
+        if has_mesh && mat_ids.len() > 1 {
+            for &mi in &combined_mats {
+                if !distinct_mats.contains(&mi) {
+                    distinct_mats.push(mi);
                 }
             }
         }
-        let has_mesh = !combined_geo.positions.is_empty();
-        let is_bone = !has_mesh && all_bone_ids.contains(&id);
-        out.push(ImportNode {
-            name: obj_name(node),
-            parent: up,
-            mesh: if has_mesh { Some(combined_geo) } else { None },
-            color,
-            texture,
-            is_bone,
-            skin: if has_mesh { skin } else { None },
-        });
-        let me = out.len() - 1;
+
+        let me = if has_mesh && mat_ids.len() > 1 && distinct_mats.len() > 1 {
+            let base_name = obj_name(node);
+            let first_idx = out.len();
+            for &m_idx in &distinct_mats {
+                let mut sub_geo = Geometry::default();
+                let mut sub_cb = Vec::new();
+                let mut sub_cw = Vec::new();
+                let n_corners = combined_geo.positions.len();
+                for ci in 0..n_corners {
+                    if combined_mats.get(ci).copied().unwrap_or(0) == m_idx {
+                        sub_geo.positions.push(combined_geo.positions[ci]);
+                        sub_geo.normals.push(combined_geo.normals[ci]);
+                        sub_geo.uvs.push(combined_geo.uvs[ci]);
+                        if let Some(sk) = &skin {
+                            sub_cb.push(sk.corner_bones[ci]);
+                            sub_cw.push(sk.corner_weights[ci]);
+                        }
+                    }
+                }
+                if sub_geo.positions.is_empty() {
+                    continue;
+                }
+                let mat_id = mat_ids.get(m_idx).or_else(|| mat_ids.first()).copied();
+                let mat_extract = mat_id
+                    .map(|mid| extract_fbx_material(mid, &by_id, &children, &op_children, base_dir))
+                    .unwrap_or_default();
+                let mat_label = mat_id
+                    .and_then(|mid| by_id.get(&mid).map(|n| obj_name(n)))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("mat{m_idx}"));
+                let sub_skin = skin.as_ref().map(|sk| FbxSkin {
+                    bones: sk.bones.clone(),
+                    corner_bones: sub_cb,
+                    corner_weights: sub_cw,
+                });
+                out.push(ImportNode {
+                    name: format!("{base_name}_{mat_label}"),
+                    parent: up,
+                    mesh: Some(sub_geo),
+                    color: mat_extract.color,
+                    texture: mat_extract.texture,
+                    normal_texture: mat_extract.normal_texture,
+                    roughness_texture: mat_extract.roughness_texture,
+                    metalness_texture: mat_extract.metalness_texture,
+                    emissive_texture: mat_extract.emissive_texture,
+                    is_bone: false,
+                    skin: sub_skin,
+                });
+            }
+            first_idx
+        } else {
+            let single_mat_idx = combined_mats.first().copied().unwrap_or(0);
+            let mat_extract = mat_ids
+                .get(single_mat_idx)
+                .or_else(|| mat_ids.first())
+                .copied()
+                .map(|mid| extract_fbx_material(mid, &by_id, &children, &op_children, base_dir))
+                .unwrap_or_default();
+            out.push(ImportNode {
+                name: obj_name(node),
+                parent: up,
+                mesh: if has_mesh { Some(combined_geo) } else { None },
+                color: mat_extract.color,
+                texture: mat_extract.texture,
+                normal_texture: mat_extract.normal_texture,
+                roughness_texture: mat_extract.roughness_texture,
+                metalness_texture: mat_extract.metalness_texture,
+                emissive_texture: mat_extract.emissive_texture,
+                is_bone,
+                skin: if has_mesh { skin } else { None },
+            });
+            out.len() - 1
+        };
         for k in kids.iter().rev().filter(|k| is(**k, "Model")) {
             if !visited.contains(k) {
                 stack.push((*k, Some(me), world));
@@ -1507,7 +1842,8 @@ mod tests {
         let mut props = HashMap::new();
         props.insert("GeometricTranslation".to_string(), vec![Prop::Float(10.0), Prop::Float(20.0), Prop::Float(30.0)]);
         props.insert("GeometricScaling".to_string(), vec![Prop::Float(2.0), Prop::Float(2.0), Prop::Float(2.0)]);
-        let m = local_matrix(&props);
+        assert!((local_matrix(&props).transform_point3(DVec3::new(1.0, 2.0, 3.0)) - DVec3::new(1.0, 2.0, 3.0)).length() < 1e-9);
+        let m = geometric_matrix(&props);
         let pt = m.transform_point3(DVec3::new(1.0, 2.0, 3.0));
         assert!((pt - DVec3::new(12.0, 24.0, 36.0)).length() < 1e-9);
     }
@@ -1765,5 +2101,303 @@ mod tests {
         assert_eq!(skin.bones[i_pelvis].parent, Some(i_root));
         assert_eq!(skin.bones[i_spine].parent, Some(i_pelvis));
         assert_eq!(skin.bones[i_thigh].parent, Some(i_pelvis));
+    }
+
+    /// Minimal binary FBX builder helper for unit tests.
+    struct TestNode {
+        name: &'static str,
+        props: Vec<Prop>,
+        kids: Vec<TestNode>,
+    }
+
+    fn tn(name: &'static str, props: Vec<Prop>, kids: Vec<TestNode>) -> TestNode {
+        TestNode { name, props, kids }
+    }
+
+    fn pack_test_fbx(top: &[TestNode]) -> Vec<u8> {
+        fn write(node: &TestNode, out: &mut Vec<u8>) {
+            let start = out.len();
+            out.extend_from_slice(&[0; 12]);
+            out.push(node.name.len() as u8);
+            out.extend_from_slice(node.name.as_bytes());
+            let props_at = out.len();
+            for p in &node.props {
+                match p {
+                    Prop::Int(i) => {
+                        out.push(b'L');
+                        out.extend_from_slice(&i.to_le_bytes());
+                    }
+                    Prop::Float(f) => {
+                        out.push(b'D');
+                        out.extend_from_slice(&f.to_le_bytes());
+                    }
+                    Prop::Str(s) => {
+                        out.push(b'S');
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    Prop::Raw(r) => {
+                        out.push(b'R');
+                        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+                        out.extend_from_slice(r);
+                    }
+                    Prop::Floats(v) => {
+                        out.push(b'd');
+                        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&((v.len() * 8) as u32).to_le_bytes());
+                        for f in v {
+                            out.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                    Prop::Ints(v) => {
+                        out.push(b'i');
+                        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&((v.len() * 4) as u32).to_le_bytes());
+                        for i in v {
+                            out.extend_from_slice(&(*i as i32).to_le_bytes());
+                        }
+                    }
+                    Prop::Bool(b) => {
+                        out.push(b'C');
+                        out.push(if *b { 1 } else { 0 });
+                    }
+                }
+            }
+            let prop_len = (out.len() - props_at) as u32;
+            for k in &node.kids {
+                write(k, out);
+            }
+            if !node.kids.is_empty() {
+                out.extend_from_slice(&[0; 13]);
+            }
+            let end = out.len() as u32;
+            out[start..start + 4].copy_from_slice(&end.to_le_bytes());
+            out[start + 4..start + 8].copy_from_slice(&(node.props.len() as u32).to_le_bytes());
+            out[start + 8..start + 12].copy_from_slice(&prop_len.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&[0x1a, 0x00]);
+        out.extend_from_slice(&7400u32.to_le_bytes());
+        for t in top {
+            write(t, &mut out);
+        }
+        out.extend_from_slice(&[0; 13]);
+        out
+    }
+
+    #[test]
+    fn fbx_op_diffuse_and_normal_separation() {
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let diff_bytes = b"DIFFUSE_TEX_DATA".to_vec();
+        let norm_bytes = b"NORMAL_TEX_DATA".to_vec();
+
+        let fbx = pack_test_fbx(&[
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("MeshGeo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn("Model", vec![Prop::Int(20), cn("MeshModel", "Model"), s("Mesh")], vec![]),
+                    tn("Material", vec![Prop::Int(30), cn("Mat", "Material"), s("")], vec![]),
+                    tn("Texture", vec![Prop::Int(40), cn("DiffTex", "Texture"), s("")], vec![]),
+                    tn("Texture", vec![Prop::Int(41), cn("NormTex", "Texture"), s("")], vec![]),
+                    tn(
+                        "Video",
+                        vec![Prop::Int(50), cn("DiffVid", "Video"), s("Clip")],
+                        vec![
+                            tn("RelativeFilename", vec![s("diffuse.png")], vec![]),
+                            tn("Content", vec![Prop::Raw(diff_bytes.clone())], vec![]),
+                        ],
+                    ),
+                    tn(
+                        "Video",
+                        vec![Prop::Int(51), cn("NormVid", "Video"), s("Clip")],
+                        vec![
+                            tn("RelativeFilename", vec![s("normal.png")], vec![]),
+                            tn("Content", vec![Prop::Raw(norm_bytes.clone())], vec![]),
+                        ],
+                    ),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(30), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OP"), Prop::Int(40), Prop::Int(30), s("DiffuseColor")], vec![]),
+                    tn("C", vec![s("OP"), Prop::Int(41), Prop::Int(30), s("NormalMap")], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(50), Prop::Int(40)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(51), Prop::Int(41)], vec![]),
+                ],
+            ),
+        ]);
+
+        let nodes = import(&fbx).expect("import OP diffuse+normal fbx");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].texture.as_ref().map(|(_, b)| b.as_slice()),
+            Some(diff_bytes.as_slice())
+        );
+        assert_eq!(
+            nodes[0].normal_texture.as_ref().map(|(_, b)| b.as_slice()),
+            Some(norm_bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn fbx_layered_texture_chain() {
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let layered_bytes = b"LAYERED_DIFFUSE_BYTES".to_vec();
+
+        let fbx = pack_test_fbx(&[
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("Geo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn("Model", vec![Prop::Int(20), cn("LayeredMesh", "Model"), s("Mesh")], vec![]),
+                    tn("Material", vec![Prop::Int(30), cn("Mat", "Material"), s("")], vec![]),
+                    tn("LayeredTexture", vec![Prop::Int(35), cn("LT", "LayeredTexture"), s("")], vec![]),
+                    tn("Texture", vec![Prop::Int(40), cn("Tex", "Texture"), s("")], vec![]),
+                    tn(
+                        "Video",
+                        vec![Prop::Int(50), cn("Vid", "Video"), s("Clip")],
+                        vec![
+                            tn("RelativeFilename", vec![s("layered.png")], vec![]),
+                            tn("Content", vec![Prop::Raw(layered_bytes.clone())], vec![]),
+                        ],
+                    ),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(30), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OP"), Prop::Int(35), Prop::Int(30), s("DiffuseColor")], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(40), Prop::Int(35)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(50), Prop::Int(40)], vec![]),
+                ],
+            ),
+        ]);
+
+        let nodes = import(&fbx).expect("import LayeredTexture fbx");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].texture.as_ref().map(|(_, b)| b.as_slice()),
+            Some(layered_bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn fbx_geometric_offset_not_inherited_by_children() {
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let p3 = |name: &str, v: [f64; 3]| {
+            tn(
+                "P",
+                vec![
+                    s(name),
+                    s("Vector3D"),
+                    s("Vector"),
+                    s(""),
+                    Prop::Float(v[0]),
+                    Prop::Float(v[1]),
+                    Prop::Float(v[2]),
+                ],
+                vec![],
+            )
+        };
+
+        let fbx = pack_test_fbx(&[
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("ParentGeo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(11), cn("ChildGeo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn(
+                        "Model",
+                        vec![Prop::Int(20), cn("Parent", "Model"), s("Mesh")],
+                        vec![tn(
+                            "Properties70",
+                            vec![],
+                            vec![
+                                p3("Lcl Translation", [100.0, 0.0, 0.0]),
+                                p3("GeometricTranslation", [0.0, 500.0, 0.0]),
+                            ],
+                        )],
+                    ),
+                    tn(
+                        "Model",
+                        vec![Prop::Int(21), cn("Child", "Model"), s("Mesh")],
+                        vec![],
+                    ),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(21), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(11), Prop::Int(21)], vec![]),
+                ],
+            ),
+        ]);
+
+        let nodes = import(&fbx).expect("import geometric offset fbx");
+        let parent_node = nodes.iter().find(|n| n.name == "Parent").unwrap();
+        let child_node = nodes.iter().find(|n| n.name == "Child").unwrap();
+        // Parent's own vertex 0 = Lcl (100, 0, 0) + Geometric (0, 500, 0) -> Roblox (-1, 5, 0)
+        let p0 = parent_node.mesh.as_ref().unwrap().positions[0];
+        assert!((p0 - Vec3::new(-1.0, 5.0, 0.0)).length() < 1e-4, "parent p0={p0}");
+        // Child inherits Lcl (100, 0, 0) ONLY -> Roblox (-1, 0, 0), NOT Geometric (0, 500, 0)
+        let c0 = child_node.mesh.as_ref().unwrap().positions[0];
+        assert!((c0 - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4, "child c0={c0}");
     }
 }

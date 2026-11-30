@@ -1563,7 +1563,7 @@ impl Editor {
             .set_title("Insert from File")
             .add_filter(
                 "Models & 3D files",
-                &["rbxm", "rbxmx", "rbxl", "rbxlx", "glb", "gltf", "obj", "fbx", "mesh"],
+                &["rbxm", "rbxmx", "rbxl", "rbxlx", "glb", "gltf", "obj", "fbx", "mesh", "zip"],
             );
         self.dialogs.start(Purpose::InsertModel(parent), d, Kind::PickFile);
     }
@@ -1576,7 +1576,7 @@ impl Editor {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let fmt = Self::detect_model_format(&path, &bytes);
-                if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "mesh") {
+                if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "mesh" | "zip") {
                     self.import_3d_file(path);
                     return;
                 }
@@ -1621,7 +1621,7 @@ impl Editor {
             .set_title("Import 3D Model")
             .add_filter(
                 "3D & Roblox Models",
-                &["glb", "gltf", "obj", "fbx", "mesh", "rbxm", "rbxmx", "rbxl", "rbxlx"],
+                &["glb", "gltf", "obj", "fbx", "mesh", "zip", "rbxm", "rbxmx", "rbxl", "rbxlx"],
             );
         self.dialogs.start(Purpose::Import3D, d, Kind::PickFile);
     }
@@ -1696,33 +1696,154 @@ impl Editor {
             target_center - ((min_all + max_all) * 0.5 * import_scale)
         };
 
+        let mut registered_tex: std::collections::HashMap<[u8; 32], String> =
+            std::collections::HashMap::new();
+        let mut register_tex_dedup = |prefix: &str, data: &[u8]| -> String {
+            let hash = *blake3::hash(data).as_bytes();
+            registered_tex
+                .entry(hash)
+                .or_insert_with(|| {
+                    let mut hex = String::with_capacity(16);
+                    for b in &hash[..8] {
+                        use std::fmt::Write;
+                        let _ = write!(&mut hex, "{b:02x}");
+                    }
+                    let id = format!("rbxtemp://rustudio/import/{prefix}/{seq}/{hex}");
+                    rustudio_core::assets::register_generated(&id, data.to_vec());
+                    id
+                })
+                .clone()
+        };
+        let mut split_mr_cache: std::collections::HashMap<([u8; 32], u32, u32), Option<(String, String)>> =
+            std::collections::HashMap::new();
+
         match fmt {
-            "obj" => match rustudio_core::mesh::parse(&bytes) {
-                Ok(m) if m.positions.len() >= 3 => {
-                    let size = (m.max - m.min).max(Vec3::splat(0.001));
-                    let centre = (m.max + m.min) * 0.5;
-                    let pos = centre + placement_offset(m.min, m.max);
-                    let centered: Vec<Vec3> = m.positions.iter().map(|p| *p - centre).collect();
-                    let mesh_id = format!("rbxtemp://rustudio/import/obj/{seq}");
-                    let v2 = crate::export_3d::mesh_data_to_v2(&centered, &m.normals, &m.uvs);
-                    rustudio_core::assets::register_generated(&mesh_id, v2);
+            "obj" => match rustudio_core::mesh::parse_obj_scene(&bytes, path.parent()) {
+                Ok(parts) if !parts.is_empty() => {
+                    let mut min_all = Vec3::splat(f32::MAX);
+                    let mut max_all = Vec3::splat(f32::MIN);
+                    for part in &parts {
+                        if part.mesh.min.is_finite() && part.mesh.max.is_finite() {
+                            min_all = min_all.min(part.mesh.min);
+                            max_all = max_all.max(part.mesh.max);
+                        }
+                    }
+                    let offset = if min_all.is_finite() && max_all.is_finite() {
+                        placement_offset(min_all, max_all)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let container = if parts.len() > 1 {
+                        Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem.clone())))
+                    } else {
+                        None
+                    };
+                    let target_parent = container.unwrap_or(parent);
+                    let mut inserted = Vec::new();
+                    for (i, part) in parts.iter().enumerate() {
+                        if part.mesh.positions.len() < 3 {
+                            continue;
+                        }
+                        let raw_size = (part.mesh.max - part.mesh.min).max(Vec3::splat(0.001));
+                        let size = (raw_size * import_scale).max(Vec3::splat(0.001));
+                        let centre = (part.mesh.max + part.mesh.min) * 0.5;
+                        let pos = centre * import_scale + offset;
+                        let centered: Vec<Vec3> = part.mesh.positions.iter().map(|pt| *pt - centre).collect();
+                        let mesh_id = format!("rbxtemp://rustudio/import/obj/{seq}/{i}");
+                        let colors_u8: Vec<[u8; 4]> = part
+                            .mesh
+                            .colors
+                            .iter()
+                            .map(|c| {
+                                [
+                                    (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (c.w.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ]
+                            })
+                            .collect();
+                        let v2 = crate::export_3d::mesh_data_to_v2_colored(
+                            &centered,
+                            &part.mesh.normals,
+                            &part.mesh.uvs,
+                            &colors_u8,
+                        );
+                        rustudio_core::assets::register_generated(&mesh_id, v2);
+                        let part_name = if parts.len() == 1 { stem.clone() } else { part.name.clone() };
+                        let color = part.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                        let mut builder = InstanceBuilder::new("MeshPart")
+                            .with_name(part_name)
+                            .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
+                            .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
+                            .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                            .with_property("InitialSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                            .with_property("MeshSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                            .with_property(
+                                "CFrame",
+                                CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
+                            )
+                            .with_property("Color", Color3::new(color[0], color[1], color[2]))
+                            .with_property("Anchored", import_anchored);
+                        if part.transparency > 0.001 {
+                            builder = builder.with_property("Transparency", part.transparency.clamp(0.0, 1.0));
+                        }
+                        let mut color_tex_id: Option<String> = None;
+                        if let Some(tex) = &part.diffuse_texture {
+                            let tid = register_tex_dedup("obj", tex);
+                            color_tex_id = Some(tid.clone());
+                            builder = builder
+                                .with_property("TextureID", Variant::ContentId(tid.clone().into()))
+                                .with_property("TextureContent", Variant::Content(Content::from_uri(tid)));
+                        }
+                        let part_ref = self.game.doc.insert(target_parent, builder);
+                        if import_pbr
+                            && (part.normal_texture.is_some()
+                                || part.roughness_texture.is_some()
+                                || part.metalness_texture.is_some()
+                                || part.emissive_texture.is_some())
+                        {
+                            let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
+                            if let Some(cid) = &color_tex_id {
+                                sa = sa
+                                    .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
+                                    .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
+                            }
+                            if let Some(norm) = &part.normal_texture {
+                                let nid = register_tex_dedup("obj_n", norm);
+                                sa = sa
+                                    .with_property("NormalMap", Variant::ContentId(nid.clone().into()))
+                                    .with_property("NormalMapContent", Variant::Content(Content::from_uri(nid)));
+                            }
+                            if let Some(rough) = &part.roughness_texture {
+                                let rid = register_tex_dedup("obj_r", rough);
+                                sa = sa
+                                    .with_property("RoughnessMap", Variant::ContentId(rid.clone().into()))
+                                    .with_property("RoughnessMapContent", Variant::Content(Content::from_uri(rid)));
+                            }
+                            if let Some(metal) = &part.metalness_texture {
+                                let mid = register_tex_dedup("obj_m", metal);
+                                sa = sa
+                                    .with_property("MetalnessMap", Variant::ContentId(mid.clone().into()))
+                                    .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(mid)));
+                            }
+                            if let Some(em) = &part.emissive_texture {
+                                let eid = register_tex_dedup("obj_e", em);
+                                sa = sa.with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)));
+                            }
+                            let _ = self.game.doc.insert(part_ref, sa);
+                        }
+                        inserted.push(part_ref);
+                    }
                     rustudio_core::assets::bump_mesh_generation();
-                    let builder = InstanceBuilder::new("MeshPart")
-                        .with_name(stem)
-                        .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
-                        .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
-                        .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                        .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
-                        .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
-                        .with_property(
-                            "CFrame",
-                            CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
-                        )
-                        .with_property("Anchored", true);
-                    let r = self.game.doc.insert(parent, builder);
                     self.explorer.expanded.insert(parent);
-                    self.select(vec![r]);
-                    self.info(format!("Imported OBJ mesh from {}", path.display()));
+                    if let Some(c) = container {
+                        self.explorer.expanded.insert(c);
+                        self.select(vec![c]);
+                    } else if !inserted.is_empty() {
+                        self.select(inserted.clone());
+                    }
+                    self.info(format!("Imported {} OBJ mesh(es) from {}", inserted.len(), path.display()));
                 }
                 Ok(_) => self.error(format!("OBJ file {} contains no triangles", path.display())),
                 Err(e) => self.error(format!("Could not import OBJ {}: {e}", path.display())),
@@ -1844,7 +1965,7 @@ impl Editor {
                 Ok(_) => self.error(format!("Mesh file {} contains no triangles", path.display())),
                 Err(e) => self.error(format!("Could not import mesh {}: {e}", path.display())),
             },
-            "fbx" => match rustudio_core::fbx::import(&bytes) {
+            "fbx" => match rustudio_core::fbx::import_with_base_dir(&bytes, path.parent()) {
                 Ok(nodes) => {
                     let mut min_all = Vec3::splat(f32::MAX);
                     let mut max_all = Vec3::splat(f32::MIN);
@@ -1950,13 +2071,51 @@ impl Editor {
                                     )
                                     .with_property("Color", Color3::new(color[0], color[1], color[2]))
                                     .with_property("Anchored", import_anchored);
-                                if n.texture.is_some() {
-                                    b = b.with_property(
-                                        "TextureID",
-                                        Variant::ContentId(format!("rbxtemp://rustudio/import/fbx/{seq}/{i}.tex").into()),
-                                    );
+                                let mut color_tex_id: Option<String> = None;
+                                if let Some((_, tex_bytes)) = &n.texture {
+                                    let tid = register_tex_dedup("fbx", tex_bytes);
+                                    color_tex_id = Some(tid.clone());
+                                    b = b
+                                        .with_property("TextureID", Variant::ContentId(tid.clone().into()))
+                                        .with_property("TextureContent", Variant::Content(Content::from_uri(tid)));
                                 }
                                 let part_ref = self.game.doc.insert(p_ref, b);
+                                if import_pbr
+                                    && (n.normal_texture.is_some()
+                                        || n.roughness_texture.is_some()
+                                        || n.metalness_texture.is_some()
+                                        || n.emissive_texture.is_some())
+                                {
+                                    let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
+                                    if let Some(cid) = &color_tex_id {
+                                        sa = sa
+                                            .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
+                                            .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
+                                    }
+                                    if let Some((_, norm)) = &n.normal_texture {
+                                        let nid = register_tex_dedup("fbx_n", norm);
+                                        sa = sa
+                                            .with_property("NormalMap", Variant::ContentId(nid.clone().into()))
+                                            .with_property("NormalMapContent", Variant::Content(Content::from_uri(nid)));
+                                    }
+                                    if let Some((_, rough)) = &n.roughness_texture {
+                                        let rid = register_tex_dedup("fbx_r", rough);
+                                        sa = sa
+                                            .with_property("RoughnessMap", Variant::ContentId(rid.clone().into()))
+                                            .with_property("RoughnessMapContent", Variant::Content(Content::from_uri(rid)));
+                                    }
+                                    if let Some((_, metal)) = &n.metalness_texture {
+                                        let mid = register_tex_dedup("fbx_m", metal);
+                                        sa = sa
+                                            .with_property("MetalnessMap", Variant::ContentId(mid.clone().into()))
+                                            .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(mid)));
+                                    }
+                                    if let Some((_, em)) = &n.emissive_texture {
+                                        let eid = register_tex_dedup("fbx_e", em);
+                                        sa = sa.with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)));
+                                    }
+                                    let _ = self.game.doc.insert(part_ref, sa);
+                                }
                                 if let Some(skin) = &n.skin {
                                     let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
                                     for bone in &skin.bones {
@@ -2126,8 +2285,7 @@ impl Editor {
                         }
                         let mut color_tex_id: Option<String> = None;
                         if let Some(tex) = &m.texture {
-                            let tex_id = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.tex");
-                            rustudio_core::assets::register_generated(&tex_id, tex.clone());
+                            let tex_id = register_tex_dedup("gltf", tex);
                             color_tex_id = Some(tex_id.clone());
                             builder = builder
                                 .with_property("TextureID", Variant::ContentId(tex_id.clone().into()))
@@ -2201,32 +2359,63 @@ impl Editor {
                                 remaining = next_rem;
                             }
                         }
-                        if import_pbr && (m.normal_texture.is_some() || m.metallic_roughness_texture.is_some()) {
+                        let has_alpha_mode = !matches!(m.alpha_mode, crate::export_3d::GltfAlphaMode::Opaque);
+                        if import_pbr
+                            && (m.normal_texture.is_some()
+                                || m.metallic_roughness_texture.is_some()
+                                || m.emissive_texture.is_some()
+                                || (has_alpha_mode && color_tex_id.is_some()))
+                        {
                             let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
                             if let Some(cid) = &color_tex_id {
                                 sa = sa
                                     .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
                                     .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
                             }
+                            let alpha_mode_val = if has_alpha_mode { 1u32 } else { 0u32 };
+                            sa = sa.with_property("AlphaMode", Variant::Enum(rbx_types::Enum::from_u32(alpha_mode_val)));
+                            if let Some(c) = m.color { sa = sa.with_property("Color", Color3::new(c[0], c[1], c[2])); }
                             if let Some(norm) = &m.normal_texture {
-                                let nid = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.normal");
-                                rustudio_core::assets::register_generated(&nid, norm.clone());
+                                let nid = register_tex_dedup("gltf_n", norm);
                                 sa = sa
                                     .with_property("NormalMap", Variant::ContentId(nid.clone().into()))
                                     .with_property("NormalMapContent", Variant::Content(Content::from_uri(nid)));
                             }
                             if let Some(mr) = &m.metallic_roughness_texture {
-                                if let Some((rough_png, metal_png)) = crate::import_studio::split_gltf_metallic_roughness(mr) {
-                                    let rid = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.rough");
-                                    let mid = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}.metal");
-                                    rustudio_core::assets::register_generated(&rid, rough_png);
-                                    rustudio_core::assets::register_generated(&mid, metal_png);
+                                let mr_key = (
+                                    *blake3::hash(mr).as_bytes(),
+                                    m.metallic_factor.to_bits(),
+                                    m.roughness_factor.to_bits(),
+                                );
+                                let split = split_mr_cache.entry(mr_key).or_insert_with(|| {
+                                    crate::import_studio::split_gltf_metallic_roughness_with_factors(
+                                        mr,
+                                        m.metallic_factor,
+                                        m.roughness_factor,
+                                    )
+                                    .map(|(rough_png, metal_png)| {
+                                        let rid = register_tex_dedup("gltf_r", &rough_png);
+                                        let mid = register_tex_dedup("gltf_m", &metal_png);
+                                        (rid, mid)
+                                    })
+                                });
+                                if let Some((rid, mid)) = split.clone() {
                                     sa = sa
                                         .with_property("RoughnessMap", Variant::ContentId(rid.clone().into()))
                                         .with_property("RoughnessMapContent", Variant::Content(Content::from_uri(rid)))
                                         .with_property("MetalnessMap", Variant::ContentId(mid.clone().into()))
                                         .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(mid)));
                                 }
+                            }
+                            if let Some(em) = &m.emissive_texture {
+                                let eid = register_tex_dedup("gltf_e", em);
+                                sa = sa
+                                    .with_property("EmissiveMaskContent", Variant::Content(Content::from_uri(eid)))
+                                    .with_property(
+                                        "EmissiveTint",
+                                        Color3::new(m.emissive_factor[0], m.emissive_factor[1], m.emissive_factor[2]),
+                                    )
+                                    .with_property("EmissiveStrength", m.emissive_strength.max(0.0));
                             }
                             let _ = self.game.doc.insert(part_ref, sa);
                         }
@@ -5407,6 +5596,7 @@ impl RustudioApp {
             || self.ed.confirm_discard.is_some()
             || self.ed.autosave.pending_recovery.is_some()
             || self.ed.cloud.published_banner.is_some()
+            || self.ed.cloud.sync_dialog.is_some()
             || self.ed.asset_picker.open
             || self.ed.game.account.open
             || self.ed.props.color_dialog.is_some()
@@ -5487,6 +5677,7 @@ impl RustudioApp {
             || self.ed.confirm_discard.is_some()
             || self.ed.autosave.pending_recovery.is_some()
             || self.ed.cloud.published_banner.is_some()
+            || self.ed.cloud.sync_dialog.is_some()
             || self.ed.asset_picker.open
             || self.ed.game.account.open
             || self.ed.props.color_dialog.is_some()
@@ -5754,6 +5945,7 @@ impl RustudioApp {
             || ed.confirm_discard.is_some()
             || ed.autosave.pending_recovery.is_some()
             || ed.cloud.published_banner.is_some()
+            || ed.cloud.sync_dialog.is_some()
             || ed.asset_picker.open
             || ed.game.account.open
             || ed.props.color_dialog.is_some()

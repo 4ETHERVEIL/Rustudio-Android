@@ -49,7 +49,7 @@ pub enum Indicator {
 /// drafts and commits in flight (a handful), not the place's instances: the
 /// status bar asks every frame, and a big live place has hundreds of
 /// thousands of them.
-fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
+pub(super) fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.clone();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
     ids.extend(live.script_commits.values().map(|(script, _, _)| *script));
@@ -170,7 +170,7 @@ impl crate::app::Editor {
                 if *n == 0 {
                     "Every edit is on the server; closing needs no save".to_string()
                 } else {
-                    "Some edits are not on the server (script drafts to commit, or edits that could not be sent); see team_create_status / the Output".to_string()
+                    "Some edits are not on the server (script drafts to commit, or edits that could not be sent); click to view sync details".to_string()
                 },
             ),
             Indicator::Paused { pending: n } => (
@@ -184,7 +184,19 @@ impl crate::app::Editor {
                 format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reopen the live place"),
             ),
         };
-        ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
+        let clickable = matches!(state, Indicator::Connected { pending } if pending > 0)
+            || self.live_of_this_document().is_some_and(|l| !l.sync_issues.is_empty());
+        if clickable {
+            let response = ui
+                .add(egui::Button::new(egui::RichText::new(text).color(color)).frame(false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if response.clicked() {
+                self.open_sync_warning_dialog();
+            }
+        } else {
+            ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
+        }
         ui.separator();
     }
 
