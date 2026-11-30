@@ -3954,42 +3954,6 @@ impl RustudioApp {
             }
             self.ed.keyboard_cover = self.keyboard.cover(&ctx);
             self.keyboard.shrink(ui);
-            if cutout_mode == "safe_pad" && !self.play_fills_screen() && !self.ed.harness.run.no_ui {
-                let ppp = ctx.pixels_per_point().max(0.5);
-                let px = crate::android::jni::display_cutout_insets();
-                let cut_l = (px[0].max(0) as f32) / ppp;
-                let cut_t = (px[1].max(0) as f32) / ppp;
-                let cut_r = (px[2].max(0) as f32) / ppp;
-                let cut_b = if self.keyboard.room(&ctx) > 0.0 { 0.0 } else { (px[3].max(0) as f32) / ppp };
-                if cut_l > 0.5 {
-                    egui::Panel::left("cutout_pad_left")
-                        .exact_size(cut_l)
-                        .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
-                        .show(ui, |_| {});
-                }
-                if cut_r > 0.5 {
-                    egui::Panel::right("cutout_pad_right")
-                        .exact_size(cut_r)
-                        .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
-                        .show(ui, |_| {});
-                }
-                if cut_t > 0.5 {
-                    egui::Panel::top("cutout_pad_top")
-                        .exact_size(cut_t)
-                        .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
-                        .show(ui, |_| {});
-                }
-                if cut_b > 0.5 {
-                    egui::Panel::bottom("cutout_pad_bottom")
-                        .exact_size(cut_b)
-                        .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
-                        .show(ui, |_| {});
-                }
-            }
         }
         // Files opened from Finder (double-click, Open With, the Dock icon).
         #[cfg(target_os = "macos")]
@@ -4897,19 +4861,7 @@ impl RustudioApp {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
         rustudio_engine::touch_input::set_modal_open(end_modal_open);
         #[cfg(target_os = "android")]
-        let (vm_kb_open, vm_safe_rect) = {
-            let kb = self.keyboard.height(&ctx);
-            let mut r = ctx.content_rect();
-            if rustudio_core::rustudio_settings::display_cutout_mode() == "safe_pad" {
-                let ppp = ctx.pixels_per_point().max(0.5);
-                let px = crate::android::jni::display_cutout_insets();
-                r.min.x += (px[0].max(0) as f32) / ppp;
-                r.min.y += (px[1].max(0) as f32) / ppp;
-                r.max.x -= (px[2].max(0) as f32) / ppp;
-                r.max.y -= (px[3].max(0) as f32) / ppp;
-            }
-            (kb > 0.0, r)
-        };
+        let (vm_kb_open, vm_safe_rect) = (self.keyboard.height(&ctx) > 0.0, ctx.content_rect());
         #[cfg(not(target_os = "android"))]
         let (vm_kb_open, vm_safe_rect) = (false, ctx.content_rect());
         self.ed.virtual_mouse.show(&ctx, vm_safe_rect, vm_kb_open, &mut self.ed.game.touch.zones);
