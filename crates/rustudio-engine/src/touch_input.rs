@@ -311,15 +311,22 @@ impl Touch {
         self.owners.values().filter(|o| **o == TouchOwner::Viewport).count()
     }
 
+    /// Whether any modal dialog, color picker, sequence editor, or popup is open.
+    fn modal_active(ctx: &egui::Context) -> bool {
+        is_modal_open()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false))
+    }
+
     /// Whether `pos` is on the unobstructed 3D view itself (not a window,
-    /// popup, menu, ribbon, virtual joystick, or `Zones::ui` / `Zones::direct_drag` overlay).
+    /// popup, modal, menu, ribbon, virtual joystick, or `Zones::ui` / `Zones::direct_drag` overlay).
     fn on_view(&self, ctx: &egui::Context, pos: Pos2, frame_no: u64) -> bool {
         self.zones_fresh(frame_no)
+            && !Self::modal_active(ctx)
             && self.zones.viewport.contains(pos)
             && !self.zones.joystick.is_some_and(|r| r.contains(pos))
             && !self.zones.ui.iter().any(|r| r.contains(pos))
             && !self.zones.direct_drag.iter().any(|r| r.contains(pos))
-            && !egui::Popup::is_any_open(ctx)
             && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)
     }
 
@@ -501,7 +508,7 @@ impl Touch {
                     && self.zones.ui.iter().any(|r| r.contains(pos))
                     && !self.zones.direct_drag.iter().any(|r| r.contains(pos));
                 if (on_joystick || on_editor_ui_overlay)
-                    && !egui::Popup::is_any_open(ctx)
+                    && !Self::modal_active(ctx)
                     && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)
                 {
                     // Finger landed on the Edit-mode virtual joystick (drawn above ScreenGui)
@@ -1047,6 +1054,29 @@ pub fn has_hardware_mouse() -> bool {
 
 pub fn set_kbm_active(on: bool) {
     ACTIVE_KBM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static MODAL_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IME_RESIZING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Updates the global modal-open flag read by `Touch::filter`, `viewport_ui`, and `game_view`.
+pub fn set_modal_open(open: bool) {
+    MODAL_OPEN.store(open, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true while any modal dialog, color picker, sequence editor, or popup is open.
+pub fn is_modal_open() -> bool {
+    MODAL_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Updates the transient IME resize-settle guard set by `src/android/keyboard.rs`.
+pub fn set_ime_resizing(resizing: bool) {
+    IME_RESIZING.store(resizing, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true briefly while the Android soft keyboard is resizing the viewport.
+pub fn is_ime_resizing() -> bool {
+    IME_RESIZING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn kbm_active() -> bool {

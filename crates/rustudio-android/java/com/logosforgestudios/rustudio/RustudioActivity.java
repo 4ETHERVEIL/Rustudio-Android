@@ -144,7 +144,9 @@ public class RustudioActivity extends NativeActivity {
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             w.setAttributes(lp);
-            w.setDecorFitsSystemWindows(false);
+            if (!imeOpen) {
+                w.setDecorFitsSystemWindows(false);
+            }
         } else if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -168,19 +170,21 @@ public class RustudioActivity extends NativeActivity {
                         }
                     });
                 }
-                WindowInsetsController ctrl = decor.getWindowInsetsController();
-                if (ctrl != null) {
-                    ctrl.setSystemBarsAppearance(
-                            0,
-                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    );
-                    ctrl.setSystemBarsBehavior(
-                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    );
-                    ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                if (!imeOpen) {
+                    WindowInsetsController ctrl = decor.getWindowInsetsController();
+                    if (ctrl != null) {
+                        ctrl.setSystemBarsAppearance(
+                                0,
+                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        );
+                        ctrl.setSystemBarsBehavior(
+                                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        );
+                        ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                    }
                 }
-            } else {
+            } else if (!imeOpen) {
                 decor.setSystemUiVisibility(
                         View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
@@ -1240,13 +1244,15 @@ public class RustudioActivity extends NativeActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            applyDarkFullscreenWindow();
-            if (hardwareMouseActive) {
-                activateHardwareMouseCapture();
+            if (!imeOpen) {
+                applyDarkFullscreenWindow();
+                if (hardwareMouseActive) {
+                    activateHardwareMouseCapture();
+                }
             }
         } else {
             releaseHardwareMouseCapture(false);
-            if (imeView != null) {
+            if (imeView != null && !imeOpen) {
                 imeView.resetComposing();
             }
         }
@@ -1385,18 +1391,34 @@ public class RustudioActivity extends NativeActivity {
                 imeOpen = open;
                 if (open) {
                     releaseHardwareMouseCapture(false);
+                    if (captureView != null) {
+                        captureView.setFocusable(false);
+                        captureView.setFocusableInTouchMode(false);
+                    }
                     imeView.resetComposing();
                     imeView.setFocusable(true);
                     imeView.setFocusableInTouchMode(true);
-                    imeView.requestFocus();
-                    imm.restartInput(imeView);
-                    imm.showSoftInput(imeView, InputMethodManager.SHOW_IMPLICIT);
+                    imeView.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!imeOpen || imeView == null) {
+                                return;
+                            }
+                            imeView.requestFocus();
+                            imm.restartInput(imeView);
+                            imm.showSoftInput(imeView, 0);
+                        }
+                    });
                 } else {
+                    imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
                     imeView.resetComposing();
                     imeView.clearFocus();
                     imeView.setFocusable(false);
                     imeView.setFocusableInTouchMode(false);
-                    imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
+                    if (captureView != null) {
+                        captureView.setFocusable(true);
+                        captureView.setFocusableInTouchMode(true);
+                    }
                     if (hardwareMouseActive) {
                         activateHardwareMouseCapture();
                     }

@@ -947,7 +947,9 @@ impl Editor {
     /// (src/android/keyboard.rs).
     #[cfg(target_os = "android")]
     pub fn textbox_focused(&self) -> bool {
-        (self.game.play.is_some() && self.game.gui.focus.is_some()) || self.plugin_ui.has_text_focus()
+        (self.game.play.is_some()
+            && (self.game.gui.focus.is_some() || rustudio_engine::gui::share().focus.is_some()))
+            || self.plugin_ui.has_text_focus()
     }
 
     pub fn set_document(&mut self, doc: Document) {
@@ -4458,6 +4460,9 @@ impl RustudioApp {
                 drag_rects.push(egui::Rect::from_min_max(r.min, egui::Pos2::new(r.max.x, (r.min.y + 36.0).min(r.max.y))));
             }
         }
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("rustudio_modal_direct_drag"), Vec::<egui::Rect>::new());
+        });
         self.ed.mobile_drag_rects = drag_rects.clone();
         self.ed.game.touch.zones.direct_drag.clear();
         self.ed.game.touch.zones.direct_drag.extend(drag_rects);
@@ -4483,8 +4488,11 @@ impl RustudioApp {
             || self.ed.props.ribbon_brick.is_some()
             || self.ed.props.color_seq_dialog.is_some()
             || self.ed.props.number_seq_dialog.is_some()
+            || self.ed.props.ref_picker.is_some()
+            || self.ed.ui.insert_popup.is_some()
             || egui::Popup::is_any_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), dock_modal_open));
+        rustudio_engine::touch_input::set_modal_open(dock_modal_open);
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
@@ -4549,7 +4557,18 @@ impl RustudioApp {
             || self.ed.confirm_discard.is_some()
             || self.ed.autosave.pending_recovery.is_some()
             || self.ed.cloud.published_banner.is_some()
-            || self.ed.asset_picker.open;
+            || self.ed.asset_picker.open
+            || self.ed.game.account.open
+            || self.ed.props.color_dialog.is_some()
+            || self.ed.props.brick_popup.is_some()
+            || self.ed.props.ribbon_brick.is_some()
+            || self.ed.props.color_seq_dialog.is_some()
+            || self.ed.props.number_seq_dialog.is_some()
+            || self.ed.props.ref_picker.is_some()
+            || self.ed.ui.insert_popup.is_some()
+            || egui::Popup::is_any_open(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
+        rustudio_engine::touch_input::set_modal_open(modal_open);
         let mobile_actions = {
             let mut viewer = Viewer { ed: &mut self.ed, window: None, windows: &windows };
             self.mobile_windows.show(&ctx, dock_rect, modal_open, |ui, tab| viewer.ui(ui, tab))
@@ -4587,6 +4606,10 @@ impl RustudioApp {
         if let Some(tr) = ctx.data(|d| d.get_temp::<Option<egui::Rect>>(egui::Id::new("rustudio_tray_handle_rect")).flatten()) {
             end_drag_rects.push(tr);
         }
+        let modal_drag_rects = ctx.data_mut(|d| {
+            std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag")))
+        });
+        end_drag_rects.extend(modal_drag_rects);
         self.ed.mobile_drag_rects = end_drag_rects.clone();
         if self.ed.game.play_game_input() {
             self.ed.game.touch.zones.direct_drag.clear();
@@ -4787,6 +4810,27 @@ impl RustudioApp {
         ed.import_3d_settings_modal(&ctx);
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
+        let end_modal_open = ed.ui.studio_settings.open
+            || ed.ui.graphics_settings
+            || ed.ui.about
+            || ed.beta_features_open
+            || ed.configs_window_open
+            || ed.project_choice.is_some()
+            || ed.confirm_discard.is_some()
+            || ed.autosave.pending_recovery.is_some()
+            || ed.cloud.published_banner.is_some()
+            || ed.asset_picker.open
+            || ed.game.account.open
+            || ed.props.color_dialog.is_some()
+            || ed.props.brick_popup.is_some()
+            || ed.props.ribbon_brick.is_some()
+            || ed.props.color_seq_dialog.is_some()
+            || ed.props.number_seq_dialog.is_some()
+            || ed.props.ref_picker.is_some()
+            || ed.ui.insert_popup.is_some()
+            || egui::Popup::is_any_open(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
+        rustudio_engine::touch_input::set_modal_open(end_modal_open);
         self.watchdog.stage("dock UI", "harness and screenshot readback");
         self.finish_frame(&ctx, frame_start, dt);
         // The soft keyboard follows what there is to type into; egui-winit

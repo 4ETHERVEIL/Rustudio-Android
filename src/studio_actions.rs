@@ -912,6 +912,7 @@ impl Editor {
                     self.trigger_promoted_plugin_button("ViewSelector");
                 } else {
                     self.ui.show_view_selector = !self.ui.show_view_selector;
+                    rustudio_core::rustudio_settings::set_show_view_selector(self.ui.show_view_selector);
                 }
             }
             "wind_direction" => {

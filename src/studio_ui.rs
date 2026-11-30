@@ -144,7 +144,7 @@ impl Default for UiState {
             popped_class: None,
             zoom: 1.0,
             show_gui: true,
-            show_view_selector: true,
+            show_view_selector: rustudio_core::rustudio_settings::show_view_selector(),
             play_full: match std::env::var("RUSTUDIO_PLAY_FULL").ok().as_deref() {
                 Some("0") => false,
                 Some(_) => true,

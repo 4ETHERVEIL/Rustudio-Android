@@ -362,6 +362,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "show_view_selector",
+        cat: "Interface",
+        label: "Viewport orientation cube",
+        desc: "Shows the 3D orientation cube (View Selector) in the top-right corner of the viewport.",
+        env: "RUSTUDIO_VIEW_SELECTOR",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "ui_scale",
         cat: "Interface",
         label: "Editor UI size",
@@ -1139,6 +1147,18 @@ pub fn set_joystick_enabled(on: bool) {
     set_bool("editor_joystick", on);
 }
 
+pub fn show_view_selector() -> bool {
+    resolve_bool_opt(
+        env("RUSTUDIO_VIEW_SELECTOR").as_deref(),
+        saved("show_view_selector").as_ref(),
+        bool_default("show_view_selector"),
+    )
+}
+
+pub fn set_show_view_selector(on: bool) {
+    set_bool("show_view_selector", on);
+}
+
 pub fn view_distance_choice() -> &'static str {
     performance_value("view_distance")
 }
@@ -1281,6 +1301,7 @@ pub fn shown(o: &Opt) -> Shown {
         "perf_overlay" => Shown::Bool(perf_overlay_enabled()),
         "mobile_floating_windows" => Shown::Bool(mobile_floating_windows()),
         "editor_joystick" => Shown::Bool(joystick_enabled()),
+        "show_view_selector" => Shown::Bool(show_view_selector()),
         "ui_scale" => Shown::Choice(ui_scale_choice_index()),
         key if o.cat == "Performance" && matches!(o.kind, OptKind::Choice(_)) => Shown::Choice(performance_choice(key)),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
