@@ -356,27 +356,15 @@ impl Keyboard {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Every frame, down (zero) or up: egui keeps the last inset given.
-        // Preserve display cutout safe-area insets on left/top/right/bottom when
-        // display_cutout_mode == "safe_pad".
-        let (cut_l, cut_t, cut_r, cut_b) =
-            if rustudio_core::rustudio_settings::display_cutout_mode() == "safe_pad" {
-                let ppp = ctx.pixels_per_point().max(0.5);
-                let px = super::jni::display_cutout_insets();
-                (
-                    (px[0].max(0) as f32) / ppp,
-                    (px[1].max(0) as f32) / ppp,
-                    (px[2].max(0) as f32) / ppp,
-                    (px[3].max(0) as f32) / ppp,
-                )
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
+        // Cutout padding is already rendered by `src/app.rs` (`cutout_pad_*` panels)
+        // when `display_cutout_mode == "safe_pad"`, so zero out cutout edges here to
+        // avoid double-padding and keep only the keyboard bottom inset.
         let kb_bottom = if self.over { 0.0 } else { self.room(ctx) };
         raw.safe_area_insets = Some(SafeAreaInsets(MarginF32 {
-            left: cut_l,
-            right: cut_r,
-            top: cut_t,
-            bottom: kb_bottom.max(cut_b),
+            left: 0.0,
+            right: 0.0,
+            top: 0.0,
+            bottom: kb_bottom,
         }));
     }
 

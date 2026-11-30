@@ -678,6 +678,7 @@ public class RustudioActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         installJvmCrashHandler();
         harvestHistoricalExitReasons();
+        applyDarkFullscreenWindow();
         super.onCreate(savedInstanceState);
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
@@ -702,8 +703,8 @@ public class RustudioActivity extends NativeActivity {
             Class<?> initClass = Class.forName("com.discord.socialsdk.DiscordSocialSdkInit");
             java.lang.reflect.Method setActivity = initClass.getMethod("setEngineActivity", android.app.Activity.class);
             setActivity.invoke(null, this);
-        } catch (Throwable ignored) {
-            // Optional SDK; app continues normally if Discord Social SDK classes are absent.
+        } catch (Throwable t) {
+            android.util.Log.w("RustudioDiscord", "DiscordSocialSdkInit failed", t);
         }
     }
 

@@ -620,11 +620,187 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         }
     }
 
-    let is_bone_model = |id: i64| -> bool {
-        by_id
+    let model_owns_geo = |id: i64| -> bool {
+        children
             .get(&id)
-            .is_some_and(|n| n.name == "Model" && matches!(subtype_str(n).as_str(), "LimbNode" | "Root"))
+            .is_some_and(|kids| kids.iter().any(|k| is(*k, "Geometry")))
     };
+
+    fn compute_subtree_has_geo(
+        id: i64,
+        children: &HashMap<i64, Vec<i64>>,
+        by_id: &HashMap<i64, &Node>,
+        memo: &mut HashMap<i64, bool>,
+        visiting: &mut HashSet<i64>,
+    ) -> bool {
+        if let Some(&res) = memo.get(&id) {
+            return res;
+        }
+        if !visiting.insert(id) {
+            return false;
+        }
+        let mut has = false;
+        if let Some(kids) = children.get(&id) {
+            for &k in kids {
+                if let Some(kn) = by_id.get(&k) {
+                    if kn.name == "Geometry" {
+                        has = true;
+                        break;
+                    }
+                    if kn.name == "Model"
+                        && compute_subtree_has_geo(k, children, by_id, memo, visiting)
+                    {
+                        has = true;
+                        break;
+                    }
+                }
+            }
+        }
+        visiting.remove(&id);
+        memo.insert(id, has);
+        has
+    }
+
+    let mut subtree_geo_memo: HashMap<i64, bool> = HashMap::new();
+    let mut subtree_geo_vis: HashSet<i64> = HashSet::new();
+    for (&id, &n) in &by_id {
+        if n.name == "Model" {
+            compute_subtree_has_geo(id, &children, &by_id, &mut subtree_geo_memo, &mut subtree_geo_vis);
+        }
+    }
+    let subtree_has_geo = |id: i64| -> bool { subtree_geo_memo.get(&id).copied().unwrap_or(false) };
+
+    // Collect all true skeleton Model IDs across the file:
+    // (a) Every Model referenced by any Geometry -> Deformer(Skin) -> Deformer(Cluster).
+    // (b) Every Model whose subtype is LimbNode/Root/Limb/Skeleton/Effector, or whose
+    //     child NodeAttribute has subtype LimbNode/Limb/Skeleton.
+    // (c) Unweighted intermediate ancestors along paths between cluster-referenced bones
+    //     (up to their LCA / bone-only armature root, stopping at any Model that owns
+    //     a Geometry mesh), plus unweighted leaf bone descendants of cluster-referenced
+    //     bones that have no Geometry anywhere in their subtree.
+    let mut all_bone_ids: HashSet<i64> = HashSet::new();
+    let mut cluster_bone_ids: HashSet<i64> = HashSet::new();
+
+    // (a) Cluster-referenced bone Models.
+    for (&g_id, &g_node) in &by_id {
+        if g_node.name != "Geometry" {
+            continue;
+        }
+        for &skin_id in children
+            .get(&g_id)
+            .into_iter()
+            .flatten()
+            .filter(|d| is(**d, "Deformer") && subtype_str(by_id[*d]) == "Skin")
+        {
+            for &cl_id in children
+                .get(&skin_id)
+                .into_iter()
+                .flatten()
+                .filter(|d| is(**d, "Deformer") && subtype_str(by_id[*d]) == "Cluster")
+            {
+                for &m_id in children
+                    .get(&cl_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| is(**m, "Model"))
+                {
+                    cluster_bone_ids.insert(m_id);
+                    all_bone_ids.insert(m_id);
+                }
+            }
+        }
+    }
+
+    // (b) Explicit bone Model subtypes or child NodeAttribute bone subtypes.
+    for (&id, &n) in &by_id {
+        if n.name != "Model" || model_owns_geo(id) {
+            continue;
+        }
+        let subtype_is_bone = matches!(
+            subtype_str(n).as_str(),
+            "LimbNode" | "Root" | "Limb" | "Skeleton" | "Effector"
+        );
+        let attr_is_bone = children.get(&id).is_some_and(|kids| {
+            kids.iter().any(|&k| {
+                is(k, "NodeAttribute")
+                    && matches!(subtype_str(by_id[&k]).as_str(), "LimbNode" | "Limb" | "Skeleton")
+            })
+        });
+        if subtype_is_bone || attr_is_bone {
+            all_bone_ids.insert(id);
+        }
+    }
+
+    // (c) Unweighted intermediate ancestors up to LCA / armature root, and unweighted
+    //     leaf bone descendants of cluster-referenced bones with no Geometry in subtree.
+    if !cluster_bone_ids.is_empty() {
+        let mut by_top_root: HashMap<i64, Vec<Vec<i64>>> = HashMap::new();
+        for &b_id in &cluster_bone_ids {
+            if model_owns_geo(b_id) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut cur = b_id;
+            let mut seen = HashSet::new();
+            while seen.insert(cur) {
+                chain.push(cur);
+                match model_parent_id.get(&cur) {
+                    Some(&p) if !model_owns_geo(p) => cur = p,
+                    _ => break,
+                }
+            }
+            chain.reverse(); // [top_non_geo_ancestor, ..., b_id]
+            if let Some(&top_root) = chain.first() {
+                by_top_root.entry(top_root).or_default().push(chain);
+            }
+        }
+
+        for chains in by_top_root.values() {
+            let min_len = chains.iter().map(|c| c.len()).min().unwrap_or(0);
+            let mut lca_idx = 0usize;
+            for depth in 0..min_len {
+                let candidate = chains[0][depth];
+                if chains.iter().all(|c| c[depth] == candidate) {
+                    lca_idx = depth;
+                } else {
+                    break;
+                }
+            }
+            // Include every node from LCA down to each cluster-referenced bone.
+            for chain in chains {
+                for &anc in &chain[lca_idx..] {
+                    if !model_owns_geo(anc) {
+                        all_bone_ids.insert(anc);
+                    }
+                }
+            }
+            // Walk above LCA through pure bone-only ancestors (armature root with no Geometry in subtree).
+            let rep = &chains[0];
+            for &anc in rep[..lca_idx].iter().rev() {
+                if model_owns_geo(anc) || subtree_has_geo(anc) {
+                    break;
+                }
+                all_bone_ids.insert(anc);
+            }
+        }
+
+        // Unweighted leaf bone descendants of cluster-referenced bones with no Geometry in subtree.
+        let mut desc_stack: Vec<i64> = cluster_bone_ids.iter().copied().collect();
+        let mut desc_vis: HashSet<i64> = HashSet::new();
+        while let Some(cur) = desc_stack.pop() {
+            if !desc_vis.insert(cur) {
+                continue;
+            }
+            if let Some(kids) = children.get(&cur) {
+                for &k in kids {
+                    if is(k, "Model") && !subtree_has_geo(k) {
+                        all_bone_ids.insert(k);
+                        desc_stack.push(k);
+                    }
+                }
+            }
+        }
+    }
 
     let mut out = Vec::new();
     // Depth-first from the root (id 0) through Model nodes.
@@ -647,7 +823,6 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         let props = node.props70();
         let world = parent_m * local_matrix(&props);
         let kids = children.get(&id).cloned().unwrap_or_default();
-        let is_bone = matches!(subtype_str(node).as_str(), "LimbNode" | "Root");
 
         // Collect ALL Geometry children attached to this Model (not just the first).
         let geo_ids: Vec<i64> = kids.iter().copied().filter(|k| is(*k, "Geometry")).collect();
@@ -731,7 +906,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             if bone_order.is_empty() {
                 None
             } else {
-                // Include ancestor LimbNode/Root bones so parent hierarchy stays connected.
+                // Include ancestor skeleton bones so parent hierarchy stays connected.
                 let mut i = 0;
                 while i < bone_order.len() {
                     let mut cur = bone_order[i];
@@ -741,7 +916,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
                         if guard > 128 {
                             break;
                         }
-                        if is_bone_model(p_id) && bone_set.insert(p_id) {
+                        if all_bone_ids.contains(&p_id) && bone_set.insert(p_id) {
                             bone_order.push(p_id);
                         }
                         cur = p_id;
@@ -910,15 +1085,16 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
                 }
             }
         }
-        let kind_mesh = !combined_geo.positions.is_empty();
+        let has_mesh = !combined_geo.positions.is_empty();
+        let is_bone = !has_mesh && all_bone_ids.contains(&id);
         out.push(ImportNode {
             name: obj_name(node),
             parent: up,
-            mesh: if kind_mesh { Some(combined_geo) } else { None },
+            mesh: if has_mesh { Some(combined_geo) } else { None },
             color,
             texture,
             is_bone,
-            skin: if kind_mesh { skin } else { None },
+            skin: if has_mesh { skin } else { None },
         });
         let me = out.len() - 1;
         for k in kids.iter().rev().filter(|k| is(**k, "Model")) {
@@ -1358,5 +1534,236 @@ mod tests {
         let ps = parsed.skin.expect("skin present");
         assert_eq!(ps.bones.len(), 1);
         assert_eq!(ps.bones[0].name, "Hip");
+    }
+
+    #[test]
+    fn bip01_null_and_limb_rig_preserves_bones_and_hierarchy() {
+        struct N {
+            name: &'static str,
+            props: Vec<Prop>,
+            kids: Vec<N>,
+        }
+        fn n(name: &'static str, props: Vec<Prop>, kids: Vec<N>) -> N {
+            N { name, props, kids }
+        }
+        fn write(node: &N, out: &mut Vec<u8>) {
+            let start = out.len();
+            out.extend_from_slice(&[0; 12]);
+            out.push(node.name.len() as u8);
+            out.extend_from_slice(node.name.as_bytes());
+            let props_at = out.len();
+            for p in &node.props {
+                match p {
+                    Prop::Int(i) => {
+                        out.push(b'L');
+                        out.extend_from_slice(&i.to_le_bytes());
+                    }
+                    Prop::Float(f) => {
+                        out.push(b'D');
+                        out.extend_from_slice(&f.to_le_bytes());
+                    }
+                    Prop::Str(s) => {
+                        out.push(b'S');
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    Prop::Floats(v) => {
+                        out.push(b'd');
+                        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&((v.len() * 8) as u32).to_le_bytes());
+                        for f in v {
+                            out.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                    Prop::Ints(v) => {
+                        out.push(b'i');
+                        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&((v.len() * 4) as u32).to_le_bytes());
+                        for i in v {
+                            out.extend_from_slice(&(*i as i32).to_le_bytes());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let prop_len = (out.len() - props_at) as u32;
+            for k in &node.kids {
+                write(k, out);
+            }
+            if !node.kids.is_empty() {
+                out.extend_from_slice(&[0; 13]);
+            }
+            let end = out.len() as u32;
+            out[start..start + 4].copy_from_slice(&end.to_le_bytes());
+            out[start + 4..start + 8].copy_from_slice(&(node.props.len() as u32).to_le_bytes());
+            out[start + 8..start + 12].copy_from_slice(&prop_len.to_le_bytes());
+        }
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let t_p70 = |v: [f64; 3]| {
+            n(
+                "Properties70",
+                vec![],
+                vec![n(
+                    "P",
+                    vec![
+                        s("Lcl Translation"),
+                        s("Lcl Translation"),
+                        s(""),
+                        s("A"),
+                        Prop::Float(v[0]),
+                        Prop::Float(v[1]),
+                        Prop::Float(v[2]),
+                    ],
+                    vec![],
+                )],
+            )
+        };
+        let id_mat = |tx: f64, ty: f64, tz: f64| -> Vec<f64> {
+            vec![
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                tx, ty, tz, 1.0,
+            ]
+        };
+
+        // Unity/3ds Max Bip01 rig:
+        // CharacterRoot (Null, holds mesh + skeleton)
+        //   ├─ BodyMesh (Mesh, owns Geometry 201)
+        //   ├─ Bip01 (Null, unweighted root bone)
+        //   │   └─ Bip01 Pelvis (Null, unweighted intermediate bone)
+        //   │       ├─ Bip01 Spine (Limb, cluster-weighted)
+        //   │       │   └─ Bip01 HeadNub (Null, unweighted leaf bone)
+        //   │       └─ Bip01 L Thigh (Null, cluster-weighted)
+        //   └─ Bip01 PropBone (Null, identified via child NodeAttribute subtype "Skeleton")
+        let top = vec![
+            n(
+                "GlobalSettings",
+                vec![],
+                vec![n(
+                    "Properties70",
+                    vec![],
+                    vec![n(
+                        "P",
+                        vec![
+                            s("UnitScaleFactor"),
+                            s("double"),
+                            s("Number"),
+                            s(""),
+                            Prop::Float(1.0),
+                        ],
+                        vec![],
+                    )],
+                )],
+            ),
+            n(
+                "Objects",
+                vec![],
+                vec![
+                    n(
+                        "Geometry",
+                        vec![Prop::Int(201), cn("BodyMesh", "Geometry"), s("Mesh")],
+                        vec![
+                            n(
+                                "Vertices",
+                                vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])],
+                                vec![],
+                            ),
+                            n("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    n("Model", vec![Prop::Int(100), cn("CharacterRoot", "Model"), s("Null")], vec![]),
+                    n("Model", vec![Prop::Int(200), cn("BodyMesh", "Model"), s("Mesh")], vec![]),
+                    n("Model", vec![Prop::Int(300), cn("Bip01", "Model"), s("Null")], vec![t_p70([0.0, 0.0, 0.0])]),
+                    n("Model", vec![Prop::Int(301), cn("Bip01 Pelvis", "Model"), s("Null")], vec![t_p70([0.0, 90.0, 0.0])]),
+                    n("Model", vec![Prop::Int(302), cn("Bip01 Spine", "Model"), s("Limb")], vec![t_p70([0.0, 20.0, 0.0])]),
+                    n("Model", vec![Prop::Int(303), cn("Bip01 L Thigh", "Model"), s("Null")], vec![t_p70([10.0, -10.0, 0.0])]),
+                    n("Model", vec![Prop::Int(304), cn("Bip01 HeadNub", "Model"), s("Null")], vec![t_p70([0.0, 40.0, 0.0])]),
+                    n("Model", vec![Prop::Int(305), cn("Bip01 PropBone", "Model"), s("Null")], vec![]),
+                    n("NodeAttribute", vec![Prop::Int(306), cn("Bip01 PropBone", "NodeAttribute"), s("Skeleton")], vec![]),
+                    n("Deformer", vec![Prop::Int(400), cn("Skin", "Deformer"), s("Skin")], vec![]),
+                    n(
+                        "Deformer",
+                        vec![Prop::Int(401), cn("ClusterSpine", "Deformer"), s("Cluster")],
+                        vec![
+                            n("Indexes", vec![Prop::Ints(vec![0, 1])], vec![]),
+                            n("Weights", vec![Prop::Floats(vec![0.6, 1.0])], vec![]),
+                            n("TransformLink", vec![Prop::Floats(id_mat(0.0, 110.0, 0.0))], vec![]),
+                        ],
+                    ),
+                    n(
+                        "Deformer",
+                        vec![Prop::Int(402), cn("ClusterThigh", "Deformer"), s("Cluster")],
+                        vec![
+                            n("Indexes", vec![Prop::Ints(vec![0, 2])], vec![]),
+                            n("Weights", vec![Prop::Floats(vec![0.4, 1.0])], vec![]),
+                            n("TransformLink", vec![Prop::Floats(id_mat(10.0, 80.0, 0.0))], vec![]),
+                        ],
+                    ),
+                ],
+            ),
+            n(
+                "Connections",
+                vec![],
+                vec![
+                    n("C", vec![s("OO"), Prop::Int(100), Prop::Int(0)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(200), Prop::Int(100)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(201), Prop::Int(200)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(300), Prop::Int(100)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(301), Prop::Int(300)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(302), Prop::Int(301)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(303), Prop::Int(301)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(304), Prop::Int(302)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(305), Prop::Int(100)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(306), Prop::Int(305)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(400), Prop::Int(201)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(401), Prop::Int(400)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(302), Prop::Int(401)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(402), Prop::Int(400)], vec![]),
+                    n("C", vec![s("OO"), Prop::Int(303), Prop::Int(402)], vec![]),
+                ],
+            ),
+        ];
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&[0x1a, 0x00]);
+        bytes.extend_from_slice(&7400u32.to_le_bytes());
+        for t in &top {
+            write(t, &mut bytes);
+        }
+        bytes.extend_from_slice(&[0; 13]);
+
+        let nodes = import(&bytes).expect("import bip01 fbx");
+        let by_name = |name: &str| nodes.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("missing node {name}"));
+
+        assert!(!by_name("CharacterRoot").is_bone, "CharacterRoot holds mesh and should not be marked is_bone");
+        assert!(!by_name("BodyMesh").is_bone, "BodyMesh owns geometry and should not be marked is_bone");
+        for bone_name in ["Bip01", "Bip01 Pelvis", "Bip01 Spine", "Bip01 L Thigh", "Bip01 HeadNub", "Bip01 PropBone"] {
+            assert!(by_name(bone_name).is_bone, "expected is_bone == true for {bone_name}");
+        }
+
+        let body = by_name("BodyMesh");
+        let skin = body.skin.as_ref().expect("BodyMesh should have skin");
+        let bone_idx = |name: &str| {
+            skin.bones
+                .iter()
+                .position(|b| b.name == name)
+                .unwrap_or_else(|| panic!("missing bone {name} in FbxSkin::bones"))
+        };
+        let i_root = bone_idx("Bip01");
+        let i_pelvis = bone_idx("Bip01 Pelvis");
+        let i_spine = bone_idx("Bip01 Spine");
+        let i_thigh = bone_idx("Bip01 L Thigh");
+
+        assert_eq!(skin.bones[i_root].parent, None);
+        assert_eq!(skin.bones[i_pelvis].parent, Some(i_root));
+        assert_eq!(skin.bones[i_spine].parent, Some(i_pelvis));
+        assert_eq!(skin.bones[i_thigh].parent, Some(i_pelvis));
     }
 }

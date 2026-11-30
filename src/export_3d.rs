@@ -1257,33 +1257,82 @@ fn parse_gltf_skin_bones(
     if joints.is_empty() {
         return Vec::new();
     }
-    let _skeleton_root = skin.get("skeleton").and_then(|v| v.as_u64()).map(|x| x as usize);
+    let skeleton_root = skin
+        .get("skeleton")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .filter(|&sr| sr < nodes.len());
 
     let ibms: Option<Vec<Mat4>> = skin
         .get("inverseBindMatrices")
         .and_then(|v| v.as_u64())
         .and_then(|acc| read_mat4_accessor(json, buffers, acc as usize).ok());
 
-    let joint_to_bone: HashMap<usize, usize> = joints
+    // Preserve original skin.joints at indices 0..orig_joint_count so vertex JOINTS_0
+    // indices stay valid, and append skeleton_root + any unweighted intermediate ancestors.
+    let orig_joint_count = joints.len();
+    let mut bone_nodes: Vec<usize> = joints;
+    let mut joint_to_bone: HashMap<usize, usize> = bone_nodes
         .iter()
         .enumerate()
         .map(|(bi, &ni)| (ni, bi))
         .collect();
 
-    let mut bind_mats: Vec<Mat4> = Vec::with_capacity(joints.len());
-    for (bi, &ni) in joints.iter().enumerate() {
-        let bind_m = ibms
-            .as_ref()
-            .and_then(|arr| arr.get(bi).copied())
-            .filter(|m| m.determinant().abs() > 1e-12)
-            .map(|m| m.inverse())
-            .or_else(|| world_xforms.get(&ni).copied())
-            .unwrap_or(Mat4::IDENTITY);
+    if let Some(skel_root) = skeleton_root {
+        if !joint_to_bone.contains_key(&skel_root) {
+            let idx = bone_nodes.len();
+            bone_nodes.push(skel_root);
+            joint_to_bone.insert(skel_root, idx);
+        }
+        for j_i in 0..orig_joint_count {
+            let mut chain = Vec::new();
+            let mut cur = bone_nodes[j_i];
+            let mut guard = 0;
+            let mut reached_root = cur == skel_root;
+            while !reached_root {
+                let Some(&p_node) = node_parents.get(&cur) else {
+                    break;
+                };
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+                if p_node == skel_root {
+                    reached_root = true;
+                    break;
+                }
+                chain.push(p_node);
+                cur = p_node;
+            }
+            if reached_root {
+                for anc in chain.into_iter().rev() {
+                    if anc < nodes.len() && !joint_to_bone.contains_key(&anc) {
+                        let idx = bone_nodes.len();
+                        bone_nodes.push(anc);
+                        joint_to_bone.insert(anc, idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bind_mats: Vec<Mat4> = Vec::with_capacity(bone_nodes.len());
+    for (bi, &ni) in bone_nodes.iter().enumerate() {
+        let bind_m = if bi < orig_joint_count {
+            ibms.as_ref()
+                .and_then(|arr| arr.get(bi).copied())
+                .filter(|m| m.determinant().abs() > 1e-12)
+                .map(|m| m.inverse())
+                .or_else(|| world_xforms.get(&ni).copied())
+                .unwrap_or(Mat4::IDENTITY)
+        } else {
+            world_xforms.get(&ni).copied().unwrap_or(Mat4::IDENTITY)
+        };
         bind_mats.push(bind_m);
     }
 
-    let mut bones = Vec::with_capacity(joints.len());
-    for (bi, &ni) in joints.iter().enumerate() {
+    let mut bones = Vec::with_capacity(bone_nodes.len());
+    for (bi, &ni) in bone_nodes.iter().enumerate() {
         let name = nodes
             .get(ni)
             .and_then(|n| n.get("name"))

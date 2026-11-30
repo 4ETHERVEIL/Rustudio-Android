@@ -1474,6 +1474,54 @@ pub fn set_discord_prompt_seen(seen: bool) {
     set_bool("discord_prompt_seen", seen);
 }
 
+/// Persisted Discord Social SDK OAuth2 tokens (`rustudio-settings.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiscordTokens {
+    #[serde(default)]
+    pub discord_access_token: String,
+    #[serde(default)]
+    pub discord_refresh_token: String,
+    #[serde(default)]
+    pub discord_token_expires_at: u64,
+}
+
+pub fn discord_tokens() -> DiscordTokens {
+    DiscordTokens {
+        discord_access_token: saved("discord_access_token")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        discord_refresh_token: saved("discord_refresh_token")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        discord_token_expires_at: saved("discord_token_expires_at")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    }
+}
+
+pub fn set_discord_tokens(access_token: &str, refresh_token: &str, expires_at: u64) {
+    set(
+        "discord_access_token",
+        (!access_token.is_empty()).then(|| Value::String(access_token.to_owned())),
+    );
+    set(
+        "discord_refresh_token",
+        (!refresh_token.is_empty()).then(|| Value::String(refresh_token.to_owned())),
+    );
+    set(
+        "discord_token_expires_at",
+        (expires_at != 0).then(|| Value::from(expires_at)),
+    );
+    flush();
+}
+
+pub fn clear_discord_tokens() {
+    set("discord_access_token", None);
+    set("discord_refresh_token", None);
+    set("discord_token_expires_at", None);
+    flush();
+}
+
 pub fn view_distance_choice() -> &'static str {
     performance_value("view_distance")
 }
@@ -2110,6 +2158,30 @@ mod tests {
 
         // Restore default
         set_virtual_mouse_enabled(false);
+    }
+
+    #[test]
+    fn discord_tokens_round_trip_and_serde_defaults() {
+        clear_discord_tokens();
+
+        let empty = discord_tokens();
+        assert_eq!(empty, DiscordTokens::default());
+        assert!(empty.discord_access_token.is_empty());
+        assert!(empty.discord_refresh_token.is_empty());
+        assert_eq!(empty.discord_token_expires_at, 0);
+
+        set_discord_tokens("acc_123", "ref_456", 1_900_000_000);
+        let loaded = discord_tokens();
+        assert_eq!(loaded.discord_access_token, "acc_123");
+        assert_eq!(loaded.discord_refresh_token, "ref_456");
+        assert_eq!(loaded.discord_token_expires_at, 1_900_000_000);
+
+        clear_discord_tokens();
+        assert_eq!(discord_tokens(), DiscordTokens::default());
+
+        // Verify serde defaults when fields are omitted from JSON.
+        let from_empty_json: DiscordTokens = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty_json, DiscordTokens::default());
     }
 
     #[test]

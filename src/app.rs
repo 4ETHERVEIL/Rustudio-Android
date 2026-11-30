@@ -456,6 +456,7 @@ pub struct RustudioApp {
     ribbon_focused_id: Option<egui::Id>,
     discord_rpc: crate::discord_rpc::DiscordRpc,
     discord_prompt_open: bool,
+    prev_discord_rpc_enabled: bool,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -821,7 +822,15 @@ impl RustudioApp {
             #[cfg(target_os = "android")]
             ribbon_focused_id: None,
             discord_rpc: crate::discord_rpc::DiscordRpc::default(),
-            discord_prompt_open: !rustudio_core::rustudio_settings::discord_prompt_seen(),
+            discord_prompt_open: !rustudio_core::rustudio_settings::discord_prompt_seen()
+                || (rustudio_core::rustudio_settings::discord_rpc_enabled()
+                    && rustudio_core::rustudio_settings::discord_tokens()
+                        .discord_access_token
+                        .is_empty()
+                    && rustudio_core::rustudio_settings::discord_tokens()
+                        .discord_refresh_token
+                        .is_empty()),
+            prev_discord_rpc_enabled: rustudio_core::rustudio_settings::discord_rpc_enabled(),
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
         }
@@ -1875,9 +1884,37 @@ impl Editor {
                     let offset = placement_offset(min_all, max_all);
                     rustudio_core::assets::bump_mesh_generation();
                     let root_model = self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem));
+                    let mut has_mesh_in_subtree = vec![false; nodes.len()];
+                    let mut has_bone_in_subtree = vec![false; nodes.len()];
+                    for i in (0..nodes.len()).rev() {
+                        if nodes[i].mesh.as_ref().is_some_and(|g| g.positions.len() >= 3) {
+                            has_mesh_in_subtree[i] = true;
+                        }
+                        if nodes[i].is_bone {
+                            has_bone_in_subtree[i] = true;
+                        }
+                        if let Some(p_idx) = nodes[i].parent {
+                            if p_idx < nodes.len() {
+                                if has_mesh_in_subtree[i] {
+                                    has_mesh_in_subtree[p_idx] = true;
+                                }
+                                if has_bone_in_subtree[i] {
+                                    has_bone_in_subtree[p_idx] = true;
+                                }
+                            }
+                        }
+                    }
                     let mut made: Vec<Option<Ref>> = Vec::with_capacity(nodes.len());
                     for (i, n) in nodes.iter().enumerate() {
-                        let p_ref = n.parent.and_then(|pi| made.get(pi).and_then(|o| *o)).unwrap_or(root_model);
+                        let mut p_ref = root_model;
+                        let mut cur_p = n.parent;
+                        while let Some(pi) = cur_p {
+                            if let Some(Some(r)) = made.get(pi) {
+                                p_ref = *r;
+                                break;
+                            }
+                            cur_p = nodes.get(pi).and_then(|pn| pn.parent);
+                        }
                         let r = match &n.mesh {
                             Some(g) if g.positions.len() >= 3 => {
                                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -1953,7 +1990,7 @@ impl Editor {
                                 }
                                 Some(part_ref)
                             }
-                            _ if n.is_bone => None,
+                            _ if n.is_bone || (!has_mesh_in_subtree[i] && has_bone_in_subtree[i]) => None,
                             _ => Some(self.game.doc.insert(p_ref, InstanceBuilder::new("Model").with_name(n.name.clone()))),
                         };
                         made.push(r);
@@ -4540,11 +4577,38 @@ impl RustudioApp {
                     .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
             };
-            self.discord_rpc.tick(
-                rustudio_core::rustudio_settings::discord_rpc_enabled(),
-                place_name,
-            );
-            if self.discord_prompt_open && !self.ed.harness.run.no_ui {
+            let rpc_enabled = rustudio_core::rustudio_settings::discord_rpc_enabled();
+            let mut started_auth = false;
+            if rpc_enabled && !self.prev_discord_rpc_enabled {
+                let toks = rustudio_core::rustudio_settings::discord_tokens();
+                if toks.discord_access_token.is_empty() && toks.discord_refresh_token.is_empty() {
+                    self.discord_rpc.begin_authorize();
+                    started_auth = true;
+                }
+            }
+            self.prev_discord_rpc_enabled = rpc_enabled;
+            self.discord_rpc.tick(rpc_enabled, place_name);
+            if started_auth {
+                self.ed.info("Connecting to Discord...");
+            }
+            if matches!(
+                self.discord_rpc.auth_state(),
+                crate::discord_rpc::AuthState::Authorizing
+                    | crate::discord_rpc::AuthState::ExchangingToken
+                    | crate::discord_rpc::AuthState::RefreshingToken
+                    | crate::discord_rpc::AuthState::UpdatingToken
+                    | crate::discord_rpc::AuthState::Connecting
+            ) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            #[cfg(target_os = "android")]
+            let ready_for_discord_prompt = !self.bootstrapper.is_active()
+                && self.ed.game.frame_no >= 12
+                && !self.ed.place_loading();
+            #[cfg(not(target_os = "android"))]
+            let ready_for_discord_prompt =
+                self.ed.game.frame_no >= 12 && !self.ed.place_loading();
+            if self.discord_prompt_open && ready_for_discord_prompt && !self.ed.harness.run.no_ui {
                 let mut connect = false;
                 let mut skip = false;
                 egui::Modal::new(egui::Id::new("discord_connect_first_run"))
@@ -4601,8 +4665,10 @@ impl RustudioApp {
                 if connect {
                     rustudio_core::rustudio_settings::set_discord_rpc_enabled(true);
                     rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                    self.prev_discord_rpc_enabled = true;
                     self.discord_prompt_open = false;
-                    self.ed.info("Discord Rich Presence enabled");
+                    self.discord_rpc.begin_authorize();
+                    self.ed.info("Connecting to Discord...");
                 } else if skip {
                     rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
                     self.discord_prompt_open = false;

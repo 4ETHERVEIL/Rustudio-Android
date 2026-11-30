@@ -1950,13 +1950,16 @@ impl AssetManager {
         let screen = ctx.content_rect();
         let modal_w = (screen.width() - 24.0).clamp(280.0, 420.0);
 
-        egui::Window::new("New Place")
+        let mut win = egui::Window::new("New Place")
             .collapsible(false)
             .resizable(false)
-            .default_width(modal_w).max_width(modal_w)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .default_width(modal_w)
+            .max_width(modal_w)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO);
+        if !modal.submitting {
+            win = win.open(&mut open);
+        }
+        win.show(ctx, |ui| {
                 ui.add_enabled_ui(!modal.submitting, |ui| {
                     ui.label(RichText::new("Name *").size(12.0).color(theme::TEXT));
                     let name_resp = ui.add(
@@ -2004,10 +2007,10 @@ impl AssetManager {
                 });
             });
 
-        if cancel {
+        if cancel && !modal.submitting {
             open = false;
         }
-        if submit && !modal.submitting && !modal.name.trim().is_empty() {
+        if submit && !modal.submitting && !self.create_place_inflight && !modal.name.trim().is_empty() {
             modal.submitting = true;
             modal.error = None;
             let uid = modal.universe_id;
@@ -2015,7 +2018,7 @@ impl AssetManager {
             let desc = modal.description.clone();
             self.create_place_modal = Some(modal);
             self.submit_create_place(uid, name, desc);
-        } else if open {
+        } else if open || modal.submitting {
             self.create_place_modal = Some(modal);
         }
     }
@@ -2028,13 +2031,16 @@ impl AssetManager {
         let screen = ctx.content_rect();
         let modal_w = (screen.width() - 24.0).clamp(280.0, 440.0);
 
-        egui::Window::new("Edit Place")
+        let mut win = egui::Window::new("Edit Place")
             .collapsible(false)
             .resizable(false)
-            .default_width(modal_w).max_width(modal_w)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .default_width(modal_w)
+            .max_width(modal_w)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO);
+        if !modal.saving {
+            win = win.open(&mut open);
+        }
+        win.show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Place ID: {}", modal.place_id))
@@ -2108,10 +2114,15 @@ impl AssetManager {
                 });
             });
 
-        if cancel {
+        if cancel && !modal.saving {
             open = false;
         }
-        if save && !modal.loading && !modal.saving && !modal.name.trim().is_empty() {
+        if save
+            && !modal.loading
+            && !modal.saving
+            && !self.update_place_inflight.contains(&modal.place_id)
+            && !modal.name.trim().is_empty()
+        {
             modal.saving = true;
             modal.error = None;
             let uid = modal.universe_id;
@@ -2125,7 +2136,7 @@ impl AssetManager {
             };
             self.edit_place_modal = Some(modal);
             self.submit_update_place(uid, pid, name, patch);
-        } else if open {
+        } else if open || modal.saving {
             self.edit_place_modal = Some(modal);
         }
     }

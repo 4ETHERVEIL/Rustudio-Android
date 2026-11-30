@@ -205,11 +205,22 @@ impl Painter {
                 return Err(err.into());
             }
         };
+        let current_size = window.inner_size();
+        let width = if current_size.width > 0 {
+            current_size.width
+        } else {
+            old_state.width
+        };
+        let height = if current_size.height > 0 {
+            current_size.height
+        } else {
+            old_state.height
+        };
         self.install_surface(
             surface,
             viewport_id,
-            old_state.width,
-            old_state.height,
+            width,
+            height,
             old_state.resizing,
         );
         Ok(())
@@ -598,6 +609,21 @@ impl Painter {
             #[expect(clippy::iter_over_hash_type)]
             for surface in self.surfaces.values_mut() {
                 surface.needs_reconfigure = true;
+            }
+        }
+
+        if self.render_state.is_some() {
+            let current_size = window.inner_size();
+            if let (Some(w), Some(h)) = (
+                NonZeroU32::new(current_size.width),
+                NonZeroU32::new(current_size.height),
+            ) {
+                let needs_resize = self.surfaces.get(&viewport_id).is_some_and(|s| {
+                    (current_size.width, current_size.height) != (s.width, s.height)
+                });
+                if needs_resize {
+                    self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, w, h);
+                }
             }
         }
 

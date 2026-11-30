@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rustudio_account::cloud::{CloudApi, CloudPlace, Endpoints, PlaceConfig, PlaceUpdate};
+use rustudio_account::cloud::{CloudApi, CloudPlace, CreatePlaceOutcome, Endpoints, PlaceConfig, PlaceUpdate};
 use rustudio_account::session::Session;
 
 use super::{AssetEntry, AssetKind, ImportItem, ImportStatus};
@@ -22,9 +22,9 @@ pub fn create_place(
     universe_id: u64,
     name: &str,
     description: &str,
-) -> Result<u64, String> {
+) -> Result<CreatePlaceOutcome, String> {
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.create_place(universe_id, name, description).map_err(|e| e.0)
+    api.create_place_with_outcome(universe_id, name, description).map_err(|e| e.0)
 }
 
 /// Fetches editable configuration for a single place.
