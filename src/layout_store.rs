@@ -55,7 +55,7 @@ impl SavedTab {
             Tab::AssetManager => SavedTab::AssetManager,
             Tab::FileSync => SavedTab::FileSync,
             Tab::Profiler => SavedTab::Profiler,
-            Tab::Script(_) | Tab::Plugin(_) => return None,
+            Tab::Script(_) | Tab::Plugin(_) | Tab::Subplace(_) => return None,
         })
     }
     pub(crate) fn tab(self) -> Tab {

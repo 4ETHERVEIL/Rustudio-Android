@@ -202,12 +202,37 @@ impl Editor {
         let current = self.live_team_create_place()
             .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id));
         if current == Some(place) {
+            // Focus its tab if subplace tabs are active.
+            if let Some(entry) = self.open_places.iter().find(|p| p.place_id == place) {
+                if entry.is_start_place {
+                    self.focus_viewport_tab = true;
+                } else {
+                    self.open_subplace_tabs.push(place);
+                }
+            }
             self.info(format!("Place {place} is already open in this window"));
             return;
         }
         #[cfg(target_os = "android")]
         {
-            self.open_cloud(place, None, false);
+            let place_title = self
+                .asset_manager
+                .places
+                .places
+                .iter()
+                .find(|e| e.id == place)
+                .map(|e| e.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("Place {place}"));
+            let universe_id = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .map(|c| c.universe_id)
+                .filter(|u| *u > 0)
+                .or_else(|| self.live_team_create_ids().map(|(u, _)| u));
+            self.open_subplace_tab(place, place_title, universe_id);
             return;
         }
         #[cfg(not(target_os = "android"))]

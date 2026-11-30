@@ -72,6 +72,8 @@ pub enum Tab {
     Profiler,
     /// A script open in the code editor.
     Script(Ref),
+    /// A subplace open in the center viewport tab strip (place ID).
+    Subplace(u64),
     /// A plugin's DockWidgetPluginGui (src/plugin_host/widgets_ui.rs: the
     /// slot number of its `edit_<plugin>_<id>` key).
     Plugin(u32),
@@ -92,6 +94,7 @@ impl Tab {
             Tab::FileSync => "File Sync",
             Tab::Profiler => "MicroProfiler",
             Tab::Script(_) => "Script",
+            Tab::Subplace(_) => "Place",
             Tab::Plugin(_) => "Plugin",
         }
     }
@@ -195,6 +198,20 @@ impl Harness {
     }
 }
 
+/// Lightweight metadata for a place open in the viewport tab strip.
+/// Only one active `Document`, `Scene`, and wgpu renderer stays in memory at a time.
+#[derive(Debug, Clone)]
+pub struct PlaceTabEntry {
+    pub place_id: u64,
+    pub universe_id: Option<u64>,
+    pub title: String,
+    pub cache_path: PathBuf,
+    pub saved_cam: Option<Camera>,
+    pub is_start_place: bool,
+    pub cloud_origin: Option<rustudio_account::CloudOrigin>,
+    pub is_team_create: bool,
+}
+
 pub struct Editor {
     pub game: Game,
     pub tool: Tool,
@@ -244,6 +261,18 @@ pub struct Editor {
     pub open_script: Vec<Ref>,
     /// Script tabs a plugin closed (ScriptDocument:CloseAsync).
     pub close_script: Vec<Ref>,
+    /// Lightweight place tabs open above the 3D viewport (zero extra scenes/renderers).
+    pub open_places: Vec<PlaceTabEntry>,
+    /// Place ID currently loaded in `self.game.doc` when subplace tabs are active.
+    pub active_place_tab: Option<u64>,
+    /// Deferred place ID to switch to (auto-saving the outgoing place first).
+    pub pending_place_tab_switch: Option<u64>,
+    /// Subplace tabs queued to be docked/focused in the center leaf.
+    pub open_subplace_tabs: Vec<u64>,
+    /// Focus `Tab::Viewport` (Start Place) at the end of the frame.
+    pub focus_viewport_tab: bool,
+    /// Remove all `Tab::Subplace(_)` tabs from the dock (e.g., on Close Place).
+    close_all_subplace_tabs: bool,
     document_tabs_reset: bool,
     pub scripts: crate::script_editor::ScriptTabs,
     /// Studio plugins in the edit DataModel (src/plugin_host).
@@ -544,6 +573,12 @@ impl RustudioApp {
             account_destination: None,
             open_script: Vec::new(),
             close_script: Vec::new(),
+            open_places: Vec::new(),
+            active_place_tab: None,
+            pending_place_tab_switch: None,
+            open_subplace_tabs: Vec::new(),
+            focus_viewport_tab: false,
+            close_all_subplace_tabs: false,
             document_tabs_reset: false,
             scripts: Default::default(),
             plugins: Default::default(),
@@ -1429,6 +1464,9 @@ impl Editor {
         if bytes.starts_with(b"glTF") {
             return "glb";
         }
+        if bytes.starts_with(b"PK\x03\x04") {
+            return "zip";
+        }
         if bytes.starts_with(b"<roblox") {
             return "rbxm";
         }
@@ -1671,12 +1709,19 @@ impl Editor {
             },
             "mesh" => match rustudio_core::mesh::parse(&bytes) {
                 Ok(m) if m.positions.len() >= 3 => {
-                    let size = (m.max - m.min).max(Vec3::splat(0.001));
+                    let size = ((m.max - m.min) * import_scale).max(Vec3::splat(0.001));
                     let centre = (m.max + m.min) * 0.5;
-                    let pos = centre + placement_offset(m.min, m.max);
+                    let pos = centre * import_scale + placement_offset(m.min, m.max);
                     let mesh_id = format!("rbxtemp://rustudio/import/mesh/{seq}");
                     rustudio_core::assets::register_generated(&mesh_id, bytes);
                     rustudio_core::assets::bump_mesh_generation();
+                    let has_skin = m.skin.as_ref().is_some_and(|s| !s.bones.is_empty());
+                    let container = if has_skin {
+                        Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem.clone())))
+                    } else {
+                        None
+                    };
+                    let target_parent = container.unwrap_or(parent);
                     let builder = InstanceBuilder::new("MeshPart")
                         .with_name(stem)
                         .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
@@ -1688,11 +1733,57 @@ impl Editor {
                             "CFrame",
                             CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
                         )
-                        .with_property("Anchored", true);
-                    let r = self.game.doc.insert(parent, builder);
+                        .with_property("Anchored", import_anchored);
+                    let r = self.game.doc.insert(target_parent, builder);
+                    if let Some(skin) = &m.skin {
+                        if !skin.bones.is_empty() {
+                            let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
+                            for b in &skin.bones {
+                                let parent_ref = b
+                                    .parent
+                                    .and_then(|pi| bone_refs.get(pi).copied())
+                                    .unwrap_or(r);
+                                let (local_rot, local_pos) = if let Some(pi) = b.parent {
+                                    if let Some(pb) = skin.bones.get(pi) {
+                                        let inv_rot = pb.rot.transpose();
+                                        (inv_rot * b.rot, inv_rot * (b.pos - pb.pos) * import_scale)
+                                    } else {
+                                        (b.rot, (b.pos - centre) * import_scale)
+                                    }
+                                } else {
+                                    (b.rot, (b.pos - centre) * import_scale)
+                                };
+                                let cf = CFrame::new(
+                                    Vector3::new(local_pos.x, local_pos.y, local_pos.z),
+                                    Matrix3::new(
+                                        Vector3::new(local_rot.x_axis.x, local_rot.y_axis.x, local_rot.z_axis.x),
+                                        Vector3::new(local_rot.x_axis.y, local_rot.y_axis.y, local_rot.z_axis.y),
+                                        Vector3::new(local_rot.x_axis.z, local_rot.y_axis.z, local_rot.z_axis.z),
+                                    ),
+                                );
+                                let br = self.game.doc.insert(
+                                    parent_ref,
+                                    InstanceBuilder::new("Bone")
+                                        .with_name(b.name.clone())
+                                        .with_property("CFrame", cf),
+                                );
+                                bone_refs.push(br);
+                            }
+                            if let Some(c) = container {
+                                let ac = self.game.doc.insert(c, InstanceBuilder::new("AnimationController").with_name("AnimationController"));
+                                let _ = self.game.doc.insert(ac, InstanceBuilder::new("Animator").with_name("Animator"));
+                            }
+                        }
+                    }
                     self.explorer.expanded.insert(parent);
-                    self.select(vec![r]);
-                    self.info(format!("Imported Roblox mesh from {}", path.display()));
+                    if let Some(c) = container {
+                        self.explorer.expanded.insert(c);
+                        self.select(vec![c]);
+                        self.info(format!("Imported skinned Roblox mesh rig from {}", path.display()));
+                    } else {
+                        self.select(vec![r]);
+                        self.info(format!("Imported Roblox mesh from {}", path.display()));
+                    }
                 }
                 Ok(_) => self.error(format!("Mesh file {} contains no triangles", path.display())),
                 Err(e) => self.error(format!("Could not import mesh {}: {e}", path.display())),
@@ -1701,15 +1792,29 @@ impl Editor {
                 Ok(nodes) => {
                     let mut min_all = Vec3::splat(f32::MAX);
                     let mut max_all = Vec3::splat(f32::MIN);
+                    let mut any_skinned = false;
+                    let mut mesh_count = 0usize;
                     for (i, node) in nodes.iter().enumerate() {
                         if let Some(g) = &node.mesh {
-                            for pt in &g.positions {
-                                min_all = min_all.min(*pt);
-                                max_all = max_all.max(*pt);
+                            if g.positions.len() < 3 {
+                                continue;
                             }
+                            mesh_count += 1;
+                            for pt in &g.positions {
+                                if pt.is_finite() {
+                                    min_all = min_all.min(*pt);
+                                    max_all = max_all.max(*pt);
+                                }
+                            }
+                            let mesh_bytes = if let Some(skin) = &node.skin {
+                                any_skinned = true;
+                                rustudio_core::fbx::mesh_v4_skinned(g, skin)
+                            } else {
+                                rustudio_core::fbx::mesh_v2(g)
+                            };
                             rustudio_core::assets::register_generated(
                                 &format!("rbxtemp://rustudio/import/fbx/{seq}/{i}"),
-                                rustudio_core::fbx::mesh_v2(g),
+                                mesh_bytes,
                             );
                         }
                         if let Some((_, tex)) = &node.texture {
@@ -1719,25 +1824,32 @@ impl Editor {
                             );
                         }
                     }
-                    let offset = if min_all.x <= max_all.x {
-                        placement_offset(min_all, max_all)
-                    } else {
-                        Vec3::ZERO
-                    };
+                    if mesh_count == 0 || !min_all.is_finite() || !max_all.is_finite() {
+                        self.error(format!("FBX file {} contains no visible geometry", path.display()));
+                        return;
+                    }
+                    let offset = placement_offset(min_all, max_all);
                     rustudio_core::assets::bump_mesh_generation();
                     let root_model = self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem));
-                    let mut made: Vec<Ref> = Vec::with_capacity(nodes.len());
+                    let mut made: Vec<Option<Ref>> = Vec::with_capacity(nodes.len());
                     for (i, n) in nodes.iter().enumerate() {
-                        let p_ref = n.parent.and_then(|pi| made.get(pi).copied()).unwrap_or(root_model);
+                        let p_ref = n.parent.and_then(|pi| made.get(pi).and_then(|o| *o)).unwrap_or(root_model);
                         let r = match &n.mesh {
-                            Some(g) => {
+                            Some(g) if g.positions.len() >= 3 => {
                                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
                                 for pt in &g.positions {
-                                    lo = lo.min(*pt);
-                                    hi = hi.max(*pt);
+                                    if pt.is_finite() {
+                                        lo = lo.min(*pt);
+                                        hi = hi.max(*pt);
+                                    }
                                 }
-                                let size = (hi - lo).max(Vec3::splat(0.001));
-                                let pos = (hi + lo) * 0.5 + offset;
+                                if !lo.is_finite() || !hi.is_finite() {
+                                    made.push(None);
+                                    continue;
+                                }
+                                let size = ((hi - lo) * import_scale).max(Vec3::splat(0.001));
+                                let centre = (hi + lo) * 0.5;
+                                let pos = centre * import_scale + offset;
                                 let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
                                 let mesh_id = format!("rbxtemp://rustudio/import/fbx/{seq}/{i}");
                                 let mut b = InstanceBuilder::new("MeshPart")
@@ -1752,42 +1864,96 @@ impl Editor {
                                         CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
                                     )
                                     .with_property("Color", Color3::new(color[0], color[1], color[2]))
-                                    .with_property("Anchored", true);
+                                    .with_property("Anchored", import_anchored);
                                 if n.texture.is_some() {
                                     b = b.with_property(
                                         "TextureID",
                                         Variant::ContentId(format!("rbxtemp://rustudio/import/fbx/{seq}/{i}.tex").into()),
                                     );
                                 }
-                                self.game.doc.insert(p_ref, b)
+                                let part_ref = self.game.doc.insert(p_ref, b);
+                                if let Some(skin) = &n.skin {
+                                    let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
+                                    for bone in &skin.bones {
+                                        let b_parent = bone
+                                            .parent
+                                            .and_then(|pi| bone_refs.get(pi).copied())
+                                            .unwrap_or(part_ref);
+                                        let (lrot, lpos) = if let Some(pi) = bone.parent {
+                                            if let Some(pb) = skin.bones.get(pi) {
+                                                let inv = pb.rot.transpose();
+                                                (inv * bone.rot, inv * (bone.pos - pb.pos) * import_scale)
+                                            } else {
+                                                (bone.rot, (bone.pos - centre) * import_scale)
+                                            }
+                                        } else {
+                                            (bone.rot, (bone.pos - centre) * import_scale)
+                                        };
+                                        let cf = CFrame::new(
+                                            Vector3::new(lpos.x, lpos.y, lpos.z),
+                                            Matrix3::new(
+                                                Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
+                                                Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
+                                                Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
+                                            ),
+                                        );
+                                        let br = self.game.doc.insert(
+                                            b_parent,
+                                            InstanceBuilder::new("Bone")
+                                                .with_name(bone.name.clone())
+                                                .with_property("CFrame", cf),
+                                        );
+                                        bone_refs.push(br);
+                                    }
+                                }
+                                Some(part_ref)
                             }
-                            None => self.game.doc.insert(p_ref, InstanceBuilder::new("Model").with_name(n.name.clone())),
+                            _ if n.is_bone => None,
+                            _ => Some(self.game.doc.insert(p_ref, InstanceBuilder::new("Model").with_name(n.name.clone()))),
                         };
                         made.push(r);
+                    }
+                    if any_skinned {
+                        let ac = self.game.doc.insert(
+                            root_model,
+                            InstanceBuilder::new("AnimationController").with_name("AnimationController"),
+                        );
+                        let _ = self.game.doc.insert(ac, InstanceBuilder::new("Animator").with_name("Animator"));
                     }
                     self.explorer.expanded.insert(parent);
                     self.explorer.expanded.insert(root_model);
                     self.select(vec![root_model]);
-                    self.info(format!("Imported FBX ({} node(s)) from {}", nodes.len(), path.display()));
+                    let kind_label = if any_skinned { "FBX rig" } else { "FBX" };
+                    self.info(format!("Imported {kind_label} ({mesh_count} mesh(es)) from {}", path.display()));
                 }
                 Err(e) => self.error(format!("Could not import FBX {}: {e}", path.display())),
             },
-            "glb" | "gltf" => match crate::export_3d::parse_gltf(&path, &bytes) {
+            "glb" | "gltf" | "zip" => match if fmt == "zip" {
+                crate::export_3d::parse_zip_gltf(&bytes)
+            } else {
+                crate::export_3d::parse_gltf(&path, &bytes)
+            } {
                 Ok(meshes) => {
                     let mut min_all = Vec3::splat(f32::MAX);
                     let mut max_all = Vec3::splat(f32::MIN);
+                    let mut any_skinned = false;
                     for m in &meshes {
+                        if m.skin.is_some() {
+                            any_skinned = true;
+                        }
                         for pt in &m.positions {
-                            min_all = min_all.min(*pt);
-                            max_all = max_all.max(*pt);
+                            if pt.is_finite() {
+                                min_all = min_all.min(*pt);
+                                max_all = max_all.max(*pt);
+                            }
                         }
                     }
-                    let offset = if min_all.x <= max_all.x {
-                        placement_offset(min_all, max_all)
-                    } else {
-                        Vec3::ZERO
-                    };
-                    let container = if meshes.len() > 1 {
+                    if !min_all.is_finite() || !max_all.is_finite() || min_all.x > max_all.x {
+                        self.error(format!("glTF file {} contains no finite triangle geometry", path.display()));
+                        return;
+                    }
+                    let offset = placement_offset(min_all, max_all);
+                    let container = if meshes.len() > 1 || any_skinned {
                         Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem)))
                     } else {
                         None
@@ -1797,21 +1963,52 @@ impl Editor {
                     for (i, m) in meshes.iter().enumerate() {
                         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
                         for pt in &m.positions {
-                            lo = lo.min(*pt);
-                            hi = hi.max(*pt);
+                            if pt.is_finite() {
+                                lo = lo.min(*pt);
+                                hi = hi.max(*pt);
+                            }
+                        }
+                        if !lo.is_finite() || !hi.is_finite() || lo.x > hi.x {
+                            continue;
                         }
                         let size = ((hi - lo) * import_scale).max(Vec3::splat(0.001));
                         let centre = (hi + lo) * 0.5;
                         let pos = centre * import_scale + offset;
                         let centered: Vec<Vec3> = m.positions.iter().map(|pt| (*pt - centre) * import_scale).collect();
                         let mesh_id = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}");
-                        let v2 = crate::export_3d::mesh_data_to_v2_colored(
-                            &centered,
-                            &m.normals,
-                            &m.uvs,
-                            &m.colors,
-                        );
-                        rustudio_core::assets::register_generated(&mesh_id, v2);
+                        let mesh_bytes = if let Some(skin) = &m.skin {
+                            let scaled_skin = crate::export_3d::ImportedSkin {
+                                bones: skin
+                                    .bones
+                                    .iter()
+                                    .map(|b| crate::export_3d::ImportedBone {
+                                        name: b.name.clone(),
+                                        parent: b.parent,
+                                        rot: b.rot,
+                                        pos: (b.pos - centre) * import_scale,
+                                        local_rot: b.local_rot,
+                                        local_pos: b.local_pos * import_scale,
+                                    })
+                                    .collect(),
+                                corner_bones: skin.corner_bones.clone(),
+                                corner_weights: skin.corner_weights.clone(),
+                            };
+                            crate::export_3d::mesh_data_to_v4_skinned(
+                                &centered,
+                                &m.normals,
+                                &m.uvs,
+                                &m.colors,
+                                &scaled_skin,
+                            )
+                        } else {
+                            crate::export_3d::mesh_data_to_v2_colored(
+                                &centered,
+                                &m.normals,
+                                &m.uvs,
+                                &m.colors,
+                            )
+                        };
+                        rustudio_core::assets::register_generated(&mesh_id, mesh_bytes);
                         let default_color = if m.texture.is_some() {
                             [1.0, 1.0, 1.0]
                         } else {
@@ -1852,6 +2049,35 @@ impl Editor {
                                 .with_property("TextureContent", Variant::Content(Content::from_uri(tex_id)));
                         }
                         let part_ref = self.game.doc.insert(target_parent, builder);
+                        if let Some(skin) = &m.skin {
+                            let mut bone_refs: Vec<Ref> = Vec::with_capacity(skin.bones.len());
+                            for bone in &skin.bones {
+                                let b_parent = bone
+                                    .parent
+                                    .and_then(|pi| bone_refs.get(pi).copied())
+                                    .unwrap_or(part_ref);
+                                let (lrot, lpos) = if bone.parent.is_some() {
+                                    (bone.local_rot, bone.local_pos * import_scale)
+                                } else {
+                                    (bone.rot, (bone.pos - centre) * import_scale)
+                                };
+                                let cf = CFrame::new(
+                                    Vector3::new(lpos.x, lpos.y, lpos.z),
+                                    Matrix3::new(
+                                        Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
+                                        Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
+                                        Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
+                                    ),
+                                );
+                                let br = self.game.doc.insert(
+                                    b_parent,
+                                    InstanceBuilder::new("Bone")
+                                        .with_name(bone.name.clone())
+                                        .with_property("CFrame", cf),
+                                );
+                                bone_refs.push(br);
+                            }
+                        }
                         if import_pbr && (m.normal_texture.is_some() || m.metallic_roughness_texture.is_some()) {
                             let mut sa = InstanceBuilder::new("SurfaceAppearance").with_name("SurfaceAppearance");
                             if let Some(cid) = &color_tex_id {
@@ -1883,6 +2109,15 @@ impl Editor {
                         }
                         inserted.push(part_ref);
                     }
+                    if any_skinned {
+                        if let Some(c) = container {
+                            let ac = self.game.doc.insert(
+                                c,
+                                InstanceBuilder::new("AnimationController").with_name("AnimationController"),
+                            );
+                            let _ = self.game.doc.insert(ac, InstanceBuilder::new("Animator").with_name("Animator"));
+                        }
+                    }
                     rustudio_core::assets::bump_mesh_generation();
                     self.explorer.expanded.insert(parent);
                     if let Some(c) = container {
@@ -1891,7 +2126,8 @@ impl Editor {
                     } else {
                         self.select(inserted);
                     }
-                    self.info(format!("Imported {} glTF mesh(es) from {}", meshes.len(), path.display()));
+                    let kind_label = if any_skinned { "glTF rig" } else { "glTF" };
+                    self.info(format!("Imported {} {kind_label} mesh(es) from {}", meshes.len(), path.display()));
                 }
                 Err(e) => self.error(format!("Could not import glTF {}: {e}", path.display())),
             },
@@ -2906,6 +3142,12 @@ impl Editor {
                 if self.game.play.is_some() {
                     self.stop_play();
                 }
+                self.open_places.clear();
+                self.active_place_tab = None;
+                self.pending_place_tab_switch = None;
+                self.open_subplace_tabs.clear();
+                self.focus_viewport_tab = false;
+                self.close_all_subplace_tabs = true;
                 self.new_place();
                 self.show_start_page();
             }
@@ -3045,6 +3287,236 @@ impl Editor {
                 continue;
             }
             crate::panels::place(dock, tab, &panels.homes);
+        }
+    }
+
+    /// Local binary cache path for a place tab snapshot.
+    pub fn subplace_cache_path(place_id: u64) -> PathBuf {
+        rustudio_core::paths::data()
+            .join("subplace_tabs")
+            .join(format!("{place_id}.rbxl"))
+    }
+
+    /// Registers the current place (as Start Place if needed) and queues opening/focusing
+    /// a lightweight subplace tab above the 3D viewport.
+    pub fn open_subplace_tab(&mut self, place_id: u64, title: String, universe_id: Option<u64>) {
+        if self.open_places.is_empty() {
+            let cur_pid = self
+                .live_team_create_place()
+                .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id))
+                .unwrap_or(0);
+            let cur_uid = self
+                .live_team_create_ids()
+                .map(|(u, _)| u)
+                .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.universe_id).filter(|u| *u > 0))
+                .or(universe_id);
+            let cur_title = if !self.game.doc.title.is_empty() {
+                self.game.doc.title.clone()
+            } else if cur_pid > 0 {
+                format!("Place {cur_pid}")
+            } else {
+                "Start Place".to_string()
+            };
+            let cur_tc = self.live_team_create_ids().is_some()
+                || self
+                    .game
+                    .doc
+                    .cloud
+                    .as_ref()
+                    .is_some_and(|o| o.team_create == Some(true) && !o.local_copy);
+            self.open_places.push(PlaceTabEntry {
+                place_id: cur_pid,
+                universe_id: cur_uid,
+                title: cur_title,
+                cache_path: Self::subplace_cache_path(cur_pid),
+                saved_cam: Some(self.game.cam.clone()),
+                is_start_place: true,
+                cloud_origin: self.game.doc.cloud.clone(),
+                is_team_create: cur_tc,
+            });
+            self.active_place_tab = Some(cur_pid);
+        }
+        if let Some(existing) = self.open_places.iter_mut().find(|p| p.place_id == place_id) {
+            if !title.is_empty() && existing.title.starts_with("Place ") {
+                existing.title = title;
+            }
+            if existing.universe_id.is_none() {
+                existing.universe_id = universe_id;
+            }
+            if existing.is_start_place {
+                self.focus_viewport_tab = true;
+            } else if !self.open_subplace_tabs.contains(&place_id) {
+                self.open_subplace_tabs.push(place_id);
+            }
+        } else {
+            self.open_places.push(PlaceTabEntry {
+                place_id,
+                universe_id,
+                title: if title.is_empty() { format!("Place {place_id}") } else { title },
+                cache_path: Self::subplace_cache_path(place_id),
+                saved_cam: None,
+                is_start_place: false,
+                cloud_origin: None,
+                is_team_create: false,
+            });
+            if !self.open_subplace_tabs.contains(&place_id) {
+                self.open_subplace_tabs.push(place_id);
+            }
+        }
+        if self.active_place_tab != Some(place_id) {
+            self.pending_place_tab_switch = Some(place_id);
+        }
+    }
+
+    /// Auto-saves the currently active place tab to its binary `.rbxl` cache snapshot
+    /// and records camera state without mutating `doc.path` or `doc.title`.
+    fn auto_save_active_place_tab(&mut self, target_title: &str) {
+        let Some(out_id) = self.active_place_tab else { return };
+        let is_live_tc = self.live_team_create_ids().is_some();
+        let (cache_path, out_title) = {
+            let Some(entry) = self.open_places.iter_mut().find(|p| p.place_id == out_id) else {
+                return;
+            };
+            entry.saved_cam = Some(self.game.cam.clone());
+            if let Some(c) = self.game.doc.cloud.clone() {
+                if c.universe_id > 0 {
+                    entry.universe_id = Some(c.universe_id);
+                }
+                entry.cloud_origin = Some(c);
+            }
+            if is_live_tc {
+                entry.is_team_create = true;
+            }
+            if !self.game.doc.title.is_empty() {
+                entry.title = self.game.doc.title.clone();
+            }
+            (entry.cache_path.clone(), entry.title.clone())
+        };
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match self.game.doc.encode_all(false) {
+            Ok(bytes) => {
+                let tmp = cache_path.with_extension("rbxl.tmp");
+                let wrote = std::fs::write(&tmp, &bytes)
+                    .and_then(|()| std::fs::rename(&tmp, &cache_path))
+                    .or_else(|_| std::fs::write(&cache_path, &bytes));
+                match wrote {
+                    Ok(()) => {
+                        self.info(format!("Auto-saved {out_title} — switching to {target_title}"));
+                    }
+                    Err(e) => {
+                        self.warn(format!("Could not auto-save {out_title}: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.warn(format!("Could not encode {out_title} for auto-save: {e}"));
+            }
+        }
+    }
+
+    /// Handles closing a `Tab::Subplace(pid)` tab: auto-saves if active, removes it
+    /// from `open_places`, and switches back cleanly to the Start Place (`Tab::Viewport`).
+    pub fn close_subplace_tab(&mut self, place_id: u64) {
+        let was_active = self.active_place_tab == Some(place_id);
+        let start_place = self
+            .open_places
+            .iter()
+            .find(|p| p.is_start_place)
+            .map(|p| (p.place_id, p.title.clone()));
+        if was_active {
+            let target_title = start_place
+                .as_ref()
+                .map(|(_, t)| t.as_str())
+                .unwrap_or("Start Place");
+            self.auto_save_active_place_tab(target_title);
+            self.active_place_tab = None;
+            if let Some((start_id, _)) = start_place {
+                self.pending_place_tab_switch = Some(start_id);
+                self.focus_viewport_tab = true;
+            }
+        }
+        self.open_places.retain(|p| p.place_id != place_id || p.is_start_place);
+        self.open_subplace_tabs.retain(|&id| id != place_id);
+        if self.pending_place_tab_switch == Some(place_id) {
+            self.pending_place_tab_switch = None;
+        }
+    }
+
+    /// Applies queued subplace tab docking/focusing and executes deferred place switching.
+    fn process_place_tab_actions(&mut self, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
+        if std::mem::take(&mut self.close_all_subplace_tabs) {
+            dock.retain_tabs(|t| !matches!(t, Tab::Subplace(_)));
+        }
+        for pid in std::mem::take(&mut self.open_subplace_tabs) {
+            let tab = Tab::Subplace(pid);
+            if let Some((node, tab_idx)) = dock.main_surface_mut().find_tab(&tab) {
+                let _ = dock.main_surface_mut().set_active_tab(node, tab_idx);
+                dock.main_surface_mut().set_focused_node(node);
+            } else {
+                crate::panels::place(dock, tab, &panels.homes);
+                if let Some((node, tab_idx)) = dock.main_surface_mut().find_tab(&tab) {
+                    let _ = dock.main_surface_mut().set_active_tab(node, tab_idx);
+                    dock.main_surface_mut().set_focused_node(node);
+                }
+            }
+        }
+        if std::mem::take(&mut self.focus_viewport_tab) {
+            if let Some((node, tab_idx)) = dock.main_surface_mut().find_tab(&Tab::Viewport) {
+                let _ = dock.main_surface_mut().set_active_tab(node, tab_idx);
+                dock.main_surface_mut().set_focused_node(node);
+            }
+        }
+        let Some(target_id) = self.pending_place_tab_switch.take() else {
+            return;
+        };
+        if self.active_place_tab == Some(target_id) || self.game.play.is_some() {
+            return;
+        }
+        let Some(target) = self.open_places.iter().find(|p| p.place_id == target_id).cloned() else {
+            return;
+        };
+        self.auto_save_active_place_tab(&target.title);
+        self.active_place_tab = Some(target_id);
+        if target.cache_path.exists() && !target.is_team_create {
+            self.drop_live_session();
+            match std::fs::read(&target.cache_path) {
+                Ok(bytes) => match Document::from_place_bytes(&bytes, target.title.clone()) {
+                    Ok(mut doc) => {
+                        let origin = target.cloud_origin.clone().or_else(|| {
+                            (target.place_id > 0).then(|| rustudio_account::CloudOrigin {
+                                universe_id: target.universe_id.unwrap_or(0),
+                                place_id: target.place_id,
+                                name: target.title.clone(),
+                                ..Default::default()
+                            })
+                        });
+                        if let Some(ref o) = origin {
+                            Self::apply_restored_cloud_ids(&mut doc, Some(o), o.place_id, o.universe_id);
+                            doc.cloud = Some(o.clone());
+                        }
+                        self.set_document(doc);
+                        if let Some(cam) = target.saved_cam {
+                            self.game.cam = cam;
+                        }
+                        if target.place_id > 0 {
+                            rustudio_account::session::set_place_context(target.place_id);
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        self.warn(format!("Cached place {} unreadable ({e}); reloading from Roblox", target.title));
+                    }
+                },
+                Err(e) => {
+                    self.warn(format!("Could not read cached place {} ({e}); reloading from Roblox", target.title));
+                }
+            }
+        }
+        if target.place_id > 0 {
+            rustudio_account::session::set_place_context(target.place_id);
+            self.perform_open_cloud(target.place_id, None, false);
         }
     }
 
@@ -3244,13 +3716,34 @@ impl TabViewer for Viewer<'_> {
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
         match tab {
             Tab::Script(r) => format!("📜 {}", self.ed.script_title(*r)).into(),
-            // Studio's document tab: the place's name.
-            Tab::Viewport => match self.ed.game.play_status() {
-                Some(s) => RichText::new(format!("{} — {s}", self.ed.game.doc.title))
-                    .color(theme::ACCENT)
-                    .into(),
-                None => self.ed.game.doc.title.clone().into(),
-            },
+            // Studio's document tab: the Start Place's name.
+            Tab::Viewport => {
+                let start = self.ed.open_places.iter().find(|p| p.is_start_place);
+                let is_active = start.is_none_or(|p| self.ed.active_place_tab == Some(p.place_id));
+                let name = if is_active {
+                    self.ed.game.doc.title.clone()
+                } else {
+                    start.map(|p| p.title.clone()).unwrap_or_else(|| self.ed.game.doc.title.clone())
+                };
+                match self.ed.game.play_status().filter(|_| is_active) {
+                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::ACCENT).into(),
+                    None => name.into(),
+                }
+            }
+            Tab::Subplace(pid) => {
+                let is_active = self.ed.active_place_tab == Some(*pid);
+                let name = self
+                    .ed
+                    .open_places
+                    .iter()
+                    .find(|p| p.place_id == *pid)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| format!("Place {pid}"));
+                match self.ed.game.play_status().filter(|_| is_active) {
+                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::ACCENT).into(),
+                    None => name.into(),
+                }
+            }
             Tab::Properties => crate::properties::panel_title(self.ed).into(),
             Tab::Plugin(n) => self.ed.plugin_widget_title(*n).into(),
             other => other.title().into(),
@@ -3260,6 +3753,7 @@ impl TabViewer for Viewer<'_> {
     fn id(&mut self, tab: &mut Tab) -> egui::Id {
         match tab {
             Tab::Script(r) => egui::Id::new(("script_tab", *r)),
+            Tab::Subplace(pid) => egui::Id::new(("subplace_tab", *pid)),
             Tab::Plugin(n) => egui::Id::new(("plugin_widget_tab", *n)),
             other => egui::Id::new(("tab", other.title())),
         }
@@ -3267,7 +3761,7 @@ impl TabViewer for Viewer<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let _p = rustudio_core::bench::scope(match tab {
-            Tab::Viewport => "viewport",
+            Tab::Viewport | Tab::Subplace(_) => "viewport",
             Tab::Explorer => "explorer",
             Tab::Properties => "properties",
             Tab::Output => "output",
@@ -3275,7 +3769,26 @@ impl TabViewer for Viewer<'_> {
             _ => "other_tab",
         });
         match tab {
-            Tab::Viewport => self.ed.viewport_ui(ui),
+            Tab::Viewport => {
+                if self.ed.game.play_status().is_none() && self.ed.pending_place_tab_switch.is_none() {
+                    if let Some(start_id) = self.ed.open_places.iter().find(|p| p.is_start_place).map(|p| p.place_id) {
+                        if self.ed.active_place_tab != Some(start_id) {
+                            self.ed.pending_place_tab_switch = Some(start_id);
+                        }
+                    }
+                }
+                self.ed.viewport_ui(ui);
+            }
+            Tab::Subplace(pid) => {
+                let pid = *pid;
+                if self.ed.game.play_status().is_none()
+                    && self.ed.active_place_tab != Some(pid)
+                    && self.ed.pending_place_tab_switch.is_none()
+                {
+                    self.ed.pending_place_tab_switch = Some(pid);
+                }
+                self.ed.viewport_ui(ui);
+            }
             Tab::Explorer if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::explorer_ui),
             Tab::Explorer => self.ed.explorer_ui(ui),
             Tab::Properties if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::properties_ui),
@@ -3310,7 +3823,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn show_pop_out_button(&self, tab: &Tab) -> bool {
-        *tab != Tab::Viewport
+        !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
     }
 
     // The button: its own OS window and back (dragging a tab out floats it
@@ -3333,18 +3846,18 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn show_minimize_button(&self, tab: &Tab) -> bool {
-        *tab != Tab::Viewport
+        !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
     }
 
     fn on_minimize(&mut self, tab: &mut Tab) {
-        if *tab != Tab::Viewport {
+        if !matches!(*tab, Tab::Viewport | Tab::Subplace(_)) {
             self.ed.ui.minimize_requests.push(*tab);
         }
     }
 
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
         use crate::panels::DockMove;
-        if *tab == Tab::Viewport {
+        if matches!(*tab, Tab::Viewport | Tab::Subplace(_)) {
             return;
         }
         let alone = self.window.is_some()
@@ -3384,13 +3897,16 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn allowed_in_windows(&self, tab: &mut Tab) -> bool {
-        // Dragged out, a tab becomes a panel window; the 3D view stays.
-        *tab != Tab::Viewport
+        // Dragged out, a tab becomes a panel window; the 3D view and subplace tabs stay.
+        !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
-        // The place tab's × is File > Close Place (not while playing).
-        *tab != Tab::Viewport || self.ed.game.play_status().is_none()
+        // Place & subplace tabs can be closed only when not playing.
+        match tab {
+            Tab::Viewport | Tab::Subplace(_) => self.ed.game.play_status().is_none(),
+            _ => true,
+        }
     }
 
     fn on_close(&mut self, tab: &mut Tab) -> egui_dock::tab_viewer::OnCloseResponse {
@@ -3399,6 +3915,10 @@ impl TabViewer for Viewer<'_> {
             // when there are unsaved changes); the tab itself stays.
             self.ed.request(PendingAction::Close);
             return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
+        if let Tab::Subplace(pid) = *tab {
+            self.ed.close_subplace_tab(pid);
+            return egui_dock::tab_viewer::OnCloseResponse::Close;
         }
         if let Tab::Plugin(n) = *tab {
             // The plugin hears of it (BindToClose, or Enabled = false) and
@@ -3427,7 +3947,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn clear_background(&self, tab: &Tab) -> bool {
-        *tab != Tab::Viewport
+        !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
     }
 }
 
@@ -4588,7 +5108,7 @@ impl RustudioApp {
         // Process docked minimize / restore requests.
         let min_reqs = std::mem::take(&mut self.ed.ui.minimize_requests);
         for tab in min_reqs {
-            if tab == Tab::Viewport { continue; }
+            if matches!(tab, Tab::Viewport | Tab::Subplace(_)) { continue; }
             if tab == Tab::AnimEditor {
                 self.ed.ui.anim.anim_open = false;
                 self.ed.stop_anim_preview();
@@ -4832,12 +5352,17 @@ impl RustudioApp {
         }
         let ed = &mut self.ed;
         ed.open_script_tabs(&mut self.dock, &mut self.panels);
+        ed.process_place_tab_actions(&mut self.dock, &mut self.panels);
         crate::panels::record_homes(&self.dock, &mut self.panels.homes);
         self.ed.ui.popped = self.panels.popped.iter().map(|w| (w.key.clone(), w.tabs())).collect();
         // A script tab in front of the 3D view (plugin toolbar buttons
         // without ClickableWhenViewportHidden grey out: ui_ribbon.rs).
-        self.ed.ui.viewport_hidden = self.dock.find_main_surface_tab(&Tab::Viewport).is_some_and(|(n, t)| {
-            matches!(&self.dock.main_surface()[n], egui_dock::Node::Leaf(l) if l.active != t)
+        self.ed.ui.viewport_hidden = self.dock.find_main_surface_tab(&Tab::Viewport).is_some_and(|(n, _t)| {
+            matches!(
+                &self.dock.main_surface()[n],
+                egui_dock::Node::Leaf(l)
+                    if !matches!(l.tabs.get(l.active.0), Some(Tab::Viewport | Tab::Subplace(_)))
+            )
         });
         self.ed.ui.viewport_group = self
             .dock
