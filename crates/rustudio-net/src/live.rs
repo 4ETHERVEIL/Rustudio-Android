@@ -330,11 +330,21 @@ fn prepare_and_run(
             NetError::Http { status, .. } => {
                 NetError::Other(format!("Team Create request returned HTTP {status}"))
             }
-            NetError::CannotCollaborate(_) => {
-                NetError::Other("This account cannot collaborate on this universe".into())
+            NetError::CannotCollaborate(reason) => {
+                if reason.is_empty() || reason == "unknown" {
+                    NetError::Other("This account cannot collaborate on this universe".into())
+                } else {
+                    NetError::Other(format!("Cannot collaborate on this universe: {reason}"))
+                }
             }
             NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
-            _ => NetError::Other("Roblox could not prepare this Team Create session".into()),
+            NetError::Other(msg) => NetError::Other(msg),
+            NetError::JoinScript(msg) => {
+                NetError::Other(format!("Invalid Team Create join script: {msg}"))
+            }
+            other => NetError::Other(format!(
+                "Roblox could not prepare this Team Create session ({other})"
+            )),
         })?;
     if cancel.load(Ordering::Acquire) {
         return Ok(());

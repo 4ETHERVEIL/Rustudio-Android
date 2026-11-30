@@ -841,10 +841,12 @@ impl CloudApi {
             }
         }
         let body = format!("{{\"universeId\":{universe_id}}}");
-        if let Ok((200, text)) = self.session.post_csrf(
+        let uid = self.session.profile.id.to_string();
+        if let Ok((200, text)) = self.session.post_csrf_with(
             &format!("{}/team-create-service/v1/GetCanCollaborate", self.ep.apis),
             "application/json",
             body.as_bytes(),
+            &[("robloxctx-authenticated-userid", uid.as_str())],
         ) {
             if let Some(v) = json(&text) {
                 st.can_collaborate = v.get("CanCollaborate").and_then(|b| b.as_bool());

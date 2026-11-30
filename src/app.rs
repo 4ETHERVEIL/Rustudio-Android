@@ -4962,7 +4962,7 @@ impl RustudioApp {
                 .memory(|m| m.focused())
                 .is_some_and(|fid| self.ribbon_focused_id == Some(fid));
             let screen = ctx.viewport_rect();
-            screen.width() > screen.height() && self.keyboard.height(&ctx) > 0.0 && !focused_in_ribbon
+            screen.width() > screen.height() && self.keyboard.is_docked(&ctx) && !focused_in_ribbon
         };
         #[cfg(not(target_os = "android"))]
         let hide_ribbon_for_kb = false;
