@@ -452,6 +452,8 @@ pub struct RustudioApp {
     /// Last applied Android display cutout mode ("safe_pad" | "avoid" | "fullscreen_ignore").
     #[cfg(target_os = "android")]
     last_cutout_mode: &'static str,
+    #[cfg(target_os = "android")]
+    ribbon_focused_id: Option<egui::Id>,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -814,6 +816,8 @@ impl RustudioApp {
             android_insets: ([0.0; 4], None, egui::Vec2::ZERO),
             #[cfg(target_os = "android")]
             last_cutout_mode: "",
+            #[cfg(target_os = "android")]
+            ribbon_focused_id: None,
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
         }
@@ -4871,8 +4875,11 @@ impl RustudioApp {
         }
         #[cfg(target_os = "android")]
         let hide_ribbon_for_kb = {
+            let focused_in_ribbon = ctx
+                .memory(|m| m.focused())
+                .is_some_and(|fid| self.ribbon_focused_id == Some(fid));
             let screen = ctx.viewport_rect();
-            screen.width() > screen.height() && self.keyboard.height(&ctx) > 0.0
+            screen.width() > screen.height() && self.keyboard.height(&ctx) > 0.0 && !focused_in_ribbon
         };
         #[cfg(not(target_os = "android"))]
         let hide_ribbon_for_kb = false;
@@ -4901,7 +4908,7 @@ impl RustudioApp {
                     ed.studio_top_row(ui);
                 });
             if !hide_ribbon_for_kb {
-                egui::Panel::top("toolbar")
+                let toolbar_resp = egui::Panel::top("toolbar")
                     .frame(
                         egui::Frame::new()
                             .fill(theme::PANEL)
@@ -4911,6 +4918,16 @@ impl RustudioApp {
                         let _p = rustudio_core::bench::scope("ribbon");
                         ed.studio_ribbon(ui);
                     });
+                #[cfg(target_os = "android")]
+                {
+                    let tb_rect = toolbar_resp.response.rect;
+                    self.ribbon_focused_id = ctx.memory(|m| m.focused()).filter(|fid| {
+                        ctx.read_response(*fid)
+                            .is_some_and(|r| tb_rect.intersects(r.rect))
+                    });
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = toolbar_resp;
             }
             egui::Panel::bottom("status")
                 .frame(
