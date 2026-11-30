@@ -205,22 +205,30 @@ impl Editor {
             self.info(format!("Place {place} is already open in this window"));
             return;
         }
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => {
-                self.error(format!("Can't open place {place} in a new window: {e}"));
-                return;
-            }
-        };
-        match std::process::Command::new(exe)
-            .args(["--open-roblox", &place.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        #[cfg(target_os = "android")]
         {
-            Ok(_) => self.info(format!("Opening place {place} in a new window")),
-            Err(e) => self.error(format!("Can't open place {place} in a new window: {e}")),
+            self.open_cloud(place, None, false);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(e) => {
+                    self.error(format!("Can't open place {place} in a new window: {e}"));
+                    return;
+                }
+            };
+            match std::process::Command::new(exe)
+                .args(["--open-roblox", &place.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => self.info(format!("Opening place {place} in a new window")),
+                Err(e) => self.error(format!("Can't open place {place} in a new window: {e}")),
+            }
         }
     }
 

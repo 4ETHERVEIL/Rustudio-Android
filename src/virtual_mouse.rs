@@ -13,6 +13,9 @@ use rustudio_engine::touch_input::Zones;
 
 const PAD_WIDTH: f32 = 224.0;
 const PAD_HEIGHT: f32 = 176.0;
+const MIN_PAD_SIZE: Vec2 = Vec2::new(168.0, 132.0);
+const MAX_PAD_SIZE: Vec2 = Vec2::new(420.0, 340.0);
+const RESIZE_HIT_SIZE: f32 = 22.0;
 const PAD_MARGIN: f32 = 8.0;
 const GRIP_HEIGHT: f32 = 26.0;
 const BTN_ROW_HEIGHT: f32 = 36.0;
@@ -21,6 +24,11 @@ const PILL_SIZE: Vec2 = Vec2::new(48.0, 28.0);
 
 const TAP_MAX_DURATION: Duration = Duration::from_millis(260);
 const TAP_MAX_TRAVEL_PT: f32 = 10.0;
+const DOUBLE_TAP_MAX_GAP: Duration = Duration::from_millis(320);
+const DOUBLE_TAP_MAX_DIST_PT: f32 = 26.0;
+const TWO_FINGER_TAP_MAX_DURATION: Duration = Duration::from_millis(280);
+const TWO_FINGER_TAP_MAX_TRAVEL_PT: f32 = 12.0;
+const SCROLL_DEADZONE_PT: f32 = 4.0;
 const SCROLL_POINTS_PER_LINE: f32 = 22.0;
 
 // Android MotionEvent constants matching `src/android/ime_bridge.rs`.
@@ -31,6 +39,11 @@ const ACTION_BUTTON_RELEASE: i32 = 12;
 const BUTTON_PRIMARY: i32 = 1;
 const BUTTON_SECONDARY: i32 = 2;
 const BUTTON_TERTIARY: i32 = 4;
+
+fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
+    let a = ((c.a() as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PadButton {
@@ -43,6 +56,7 @@ enum PadButton {
 #[derive(Clone, Copy, Debug)]
 enum PadTouchRole {
     Grip { grab_offset: Vec2 },
+    Resize { start_pos: Pos2, start_size: Vec2 },
     HideBtn,
     Trackpad {
         last: Pos2,
@@ -53,10 +67,20 @@ enum PadTouchRole {
     Button(PadButton),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MultiTapState {
+    started: Instant,
+    max_fingers: usize,
+    max_travel: f32,
+    scrolled: bool,
+}
+
 /// On-screen draggable touchpad that drives the unified virtual cursor.
 pub struct VirtualMousePad {
     /// Persisted top-left position of the expanded pad (clamped to safe area).
     pub pos: Option<Pos2>,
+    /// Persisted size of the expanded pad (clamped to `[MIN_PAD_SIZE, MAX_PAD_SIZE]` and safe area).
+    pub size: Option<Vec2>,
     /// When collapsed, renders as a tiny edge-docked restore pill and hides the cursor.
     pub collapsed: bool,
     /// Latched LMB drag-lock state.
@@ -67,12 +91,19 @@ pub struct VirtualMousePad {
     rmb_touches: BTreeSet<TouchId>,
     mmb_touches: BTreeSet<TouchId>,
     pad_touches: BTreeMap<TouchId, PadTouchRole>,
+    /// Last completed single-finger tap `(time, pos)` for double-tap-and-hold drag.
+    last_tap: Option<(Instant, Pos2)>,
+    /// Active double-tap-and-hold touch keeping `BUTTON_PRIMARY` held while moving.
+    tap_drag_touch: Option<TouchId>,
+    /// Active multi-finger trackpad gesture state for two-finger tap = RMB.
+    multi_tap: Option<MultiTapState>,
     /// Whether `ime_bridge::set_soft_virtual_mouse(true)` is currently active.
     soft_cursor_on: bool,
     /// Cached rects from the last rendered frame (logical points).
     pad_rect: Option<Rect>,
     grip_rect: Rect,
     hide_rect: Rect,
+    resize_rect: Rect,
     trackpad_rect: Rect,
     lmb_rect: Rect,
     lock_rect: Rect,
@@ -91,6 +122,7 @@ impl VirtualMousePad {
     pub fn new() -> Self {
         Self {
             pos: None,
+            size: None,
             collapsed: false,
             drag_lock: false,
             held_buttons: 0,
@@ -98,10 +130,14 @@ impl VirtualMousePad {
             rmb_touches: BTreeSet::new(),
             mmb_touches: BTreeSet::new(),
             pad_touches: BTreeMap::new(),
+            last_tap: None,
+            tap_drag_touch: None,
+            multi_tap: None,
             soft_cursor_on: false,
             pad_rect: None,
             grip_rect: Rect::NOTHING,
             hide_rect: Rect::NOTHING,
+            resize_rect: Rect::NOTHING,
             trackpad_rect: Rect::NOTHING,
             lmb_rect: Rect::NOTHING,
             lock_rect: Rect::NOTHING,
@@ -128,7 +164,7 @@ impl VirtualMousePad {
 
     fn effective_buttons(&self) -> i32 {
         let mut mask = 0;
-        if self.drag_lock || !self.lmb_touches.is_empty() {
+        if self.drag_lock || !self.lmb_touches.is_empty() || self.tap_drag_touch.is_some() {
             mask |= BUTTON_PRIMARY;
         }
         if !self.rmb_touches.is_empty() {
@@ -162,6 +198,9 @@ impl VirtualMousePad {
         self.lmb_touches.clear();
         self.rmb_touches.clear();
         self.mmb_touches.clear();
+        self.tap_drag_touch = None;
+        self.last_tap = None;
+        self.multi_tap = None;
         self.drag_lock = false;
         self.sync_buttons();
     }
@@ -176,6 +215,11 @@ impl VirtualMousePad {
     fn classify_touch(&self, pos: Pos2, pad_rect: Rect) -> PadTouchRole {
         if self.hide_rect.expand(4.0).contains(pos) {
             PadTouchRole::HideBtn
+        } else if self.resize_rect.contains(pos) {
+            PadTouchRole::Resize {
+                start_pos: pos,
+                start_size: pad_rect.size(),
+            }
         } else if self.grip_rect.contains(pos) {
             PadTouchRole::Grip { grab_offset: pos - pad_rect.min }
         } else if self.lmb_rect.contains(pos) {
@@ -215,7 +259,7 @@ impl VirtualMousePad {
         kb_open: bool,
     ) {
         if !self.is_visible(kb_open) || self.collapsed {
-            if !self.pad_touches.is_empty() || self.held_buttons != 0 || self.drag_lock {
+            if !self.pad_touches.is_empty() || self.held_buttons != 0 || self.drag_lock || self.tap_drag_touch.is_some() {
                 self.release_all();
             }
             self.sync_soft_cursor(false);
@@ -283,12 +327,18 @@ impl VirtualMousePad {
         self.sync_soft_cursor(true);
         let ppp = ctx.pixels_per_point().max(0.5);
         let sens = rustudio_core::rustudio_settings::virtual_mouse_sensitivity();
+        let tap_click_on = rustudio_core::rustudio_settings::virtual_mouse_tap_click();
+        let double_tap_drag_on = rustudio_core::rustudio_settings::virtual_mouse_double_tap_drag();
+        let two_finger_rmb_on = rustudio_core::rustudio_settings::virtual_mouse_two_finger_rmb();
+        let natural_scroll = rustudio_core::rustudio_settings::virtual_mouse_natural_scroll();
+        let scroll_speed = rustudio_core::rustudio_settings::virtual_mouse_scroll_speed();
 
         let mut move_dx = 0.0f32;
         let mut move_dy = 0.0f32;
         let mut scroll_dx = 0.0f32;
         let mut scroll_dy = 0.0f32;
         let mut tap_click = false;
+        let mut two_finger_rmb = false;
         let mut collapse_requested = false;
 
         for (id, phase, pos) in intercepted {
@@ -313,24 +363,61 @@ impl VirtualMousePad {
                                 self.sync_buttons();
                             }
                             PadTouchRole::Trackpad { .. } => {
-                                if self.active_trackpad_count() >= 2 {
+                                let tp_count = self.active_trackpad_count();
+                                if tp_count >= 2 {
+                                    if self.tap_drag_touch.take().is_some() {
+                                        self.sync_buttons();
+                                    }
+                                    self.last_tap = None;
                                     for r in self.pad_touches.values_mut() {
                                         if let PadTouchRole::Trackpad { multi, .. } = r {
                                             *multi = true;
                                         }
                                     }
+                                    match &mut self.multi_tap {
+                                        Some(mt) => mt.max_fingers = mt.max_fingers.max(tp_count),
+                                        None => {
+                                            self.multi_tap = Some(MultiTapState {
+                                                started: Instant::now(),
+                                                max_fingers: tp_count,
+                                                max_travel: 0.0,
+                                                scrolled: false,
+                                            });
+                                        }
+                                    }
+                                } else if double_tap_drag_on {
+                                    if let Some((tap_time, tap_pos)) = self.last_tap {
+                                        if tap_time.elapsed() <= DOUBLE_TAP_MAX_GAP
+                                            && (pos - tap_pos).length() <= DOUBLE_TAP_MAX_DIST_PT
+                                        {
+                                            self.tap_drag_touch = Some(id);
+                                            self.last_tap = None;
+                                            self.sync_buttons();
+                                        }
+                                    }
                                 }
                             }
-                            PadTouchRole::Grip { .. } | PadTouchRole::HideBtn => {}
+                            PadTouchRole::Grip { .. }
+                            | PadTouchRole::Resize { .. }
+                            | PadTouchRole::HideBtn => {}
                         }
                     }
                 }
                 TouchPhase::Move => {
                     let tp_count = self.active_trackpad_count();
+                    let mut updated_multi_travel: Option<f32> = None;
+                    let mut allow_scroll = false;
                     if let Some(role) = self.pad_touches.get_mut(&id) {
                         match role {
                             PadTouchRole::Grip { grab_offset } => {
                                 self.pos = Some(pos - *grab_offset);
+                            }
+                            PadTouchRole::Resize { start_pos, start_size } => {
+                                let next = *start_size + (pos - *start_pos);
+                                self.size = Some(Vec2::new(
+                                    next.x.clamp(MIN_PAD_SIZE.x, MAX_PAD_SIZE.x),
+                                    next.y.clamp(MIN_PAD_SIZE.y, MAX_PAD_SIZE.y),
+                                ));
                             }
                             PadTouchRole::Trackpad { last, travel, multi, .. } => {
                                 let delta = pos - *last;
@@ -338,15 +425,28 @@ impl VirtualMousePad {
                                 *travel += delta.length();
                                 if tp_count >= 2 {
                                     *multi = true;
-                                    let scale = 1.0 / (tp_count as f32);
-                                    scroll_dx += delta.x * scale;
-                                    scroll_dy += delta.y * scale;
+                                    updated_multi_travel = Some(*travel);
+                                    let already_scrolled = self.multi_tap.is_some_and(|mt| mt.scrolled);
+                                    if already_scrolled || *travel > SCROLL_DEADZONE_PT {
+                                        allow_scroll = true;
+                                        let scale = 1.0 / (tp_count as f32);
+                                        scroll_dx += delta.x * scale;
+                                        scroll_dy += delta.y * scale;
+                                    }
                                 } else if !*multi {
                                     move_dx += delta.x;
                                     move_dy += delta.y;
                                 }
                             }
                             PadTouchRole::HideBtn | PadTouchRole::Button(_) => {}
+                        }
+                    }
+                    if let Some(t) = updated_multi_travel {
+                        if let Some(mt) = self.multi_tap.as_mut() {
+                            mt.max_travel = mt.max_travel.max(t);
+                            if allow_scroll {
+                                mt.scrolled = true;
+                            }
                         }
                     }
                 }
@@ -371,15 +471,36 @@ impl VirtualMousePad {
                                 self.sync_buttons();
                             }
                             PadTouchRole::Trackpad { since, travel, multi, .. } => {
-                                if phase == TouchPhase::End
-                                    && !multi
+                                if self.tap_drag_touch == Some(id) {
+                                    self.tap_drag_touch = None;
+                                    self.sync_buttons();
+                                } else if !multi
+                                    && phase == TouchPhase::End
                                     && travel <= TAP_MAX_TRAVEL_PT
                                     && since.elapsed() <= TAP_MAX_DURATION
                                 {
-                                    tap_click = true;
+                                    self.last_tap = Some((Instant::now(), pos));
+                                    if tap_click_on {
+                                        tap_click = true;
+                                    }
+                                }
+                                if self.active_trackpad_count() == 0 {
+                                    if let Some(mt) = self.multi_tap.take() {
+                                        if phase == TouchPhase::End
+                                            && two_finger_rmb_on
+                                            && mt.max_fingers == 2
+                                            && !mt.scrolled
+                                            && mt.max_travel <= TWO_FINGER_TAP_MAX_TRAVEL_PT
+                                            && mt.started.elapsed() <= TWO_FINGER_TAP_MAX_DURATION
+                                        {
+                                            two_finger_rmb = true;
+                                        }
+                                    }
                                 }
                             }
-                            PadTouchRole::Grip { .. } | PadTouchRole::Button(PadButton::Lock) => {}
+                            PadTouchRole::Grip { .. }
+                            | PadTouchRole::Resize { .. }
+                            | PadTouchRole::Button(PadButton::Lock) => {}
                         }
                     }
                 }
@@ -407,19 +528,25 @@ impl VirtualMousePad {
             );
         }
         if scroll_dx != 0.0 || scroll_dy != 0.0 {
+            let sign = if natural_scroll { -1.0 } else { 1.0 };
+            let factor = scroll_speed * sign / SCROLL_POINTS_PER_LINE;
             emit_soft_mouse(
                 ACTION_SCROLL,
                 0.0,
                 0.0,
                 btns,
                 0,
-                scroll_dx / SCROLL_POINTS_PER_LINE,
-                scroll_dy / SCROLL_POINTS_PER_LINE,
+                scroll_dx * factor,
+                scroll_dy * factor,
             );
         }
         if tap_click && (btns & BUTTON_PRIMARY) == 0 {
             emit_soft_mouse(ACTION_BUTTON_PRESS, 0.0, 0.0, btns | BUTTON_PRIMARY, BUTTON_PRIMARY, 0.0, 0.0);
             emit_soft_mouse(ACTION_BUTTON_RELEASE, 0.0, 0.0, btns, BUTTON_PRIMARY, 0.0, 0.0);
+        }
+        if two_finger_rmb && (btns & BUTTON_SECONDARY) == 0 {
+            emit_soft_mouse(ACTION_BUTTON_PRESS, 0.0, 0.0, btns | BUTTON_SECONDARY, BUTTON_SECONDARY, 0.0, 0.0);
+            emit_soft_mouse(ACTION_BUTTON_RELEASE, 0.0, 0.0, btns, BUTTON_SECONDARY, 0.0, 0.0);
         }
         ctx.request_repaint();
     }
@@ -434,8 +561,14 @@ impl VirtualMousePad {
         kb_open: bool,
         zones: &mut Zones,
     ) {
+        if rustudio_core::rustudio_settings::take_virtual_mouse_reset() {
+            self.pos = None;
+            self.size = None;
+            self.collapsed = false;
+        }
+
         if !safe_rect.is_positive() || !self.is_visible(kb_open) {
-            if !self.pad_touches.is_empty() || self.held_buttons != 0 || self.drag_lock {
+            if !self.pad_touches.is_empty() || self.held_buttons != 0 || self.drag_lock || self.tap_drag_touch.is_some() {
                 self.release_all();
             }
             self.sync_soft_cursor(false);
@@ -446,9 +579,18 @@ impl VirtualMousePad {
             return;
         }
 
-        let pad_w = PAD_WIDTH.min((safe_rect.width() - PAD_MARGIN * 2.0).max(140.0));
-        let pad_h = PAD_HEIGHT.min((safe_rect.height() - PAD_MARGIN * 2.0).max(120.0));
-        let pad_size = Vec2::new(pad_w, pad_h);
+        let opacity = rustudio_core::rustudio_settings::virtual_mouse_opacity();
+        let avail_w = (safe_rect.width() - PAD_MARGIN * 2.0).max(120.0);
+        let avail_h = (safe_rect.height() - PAD_MARGIN * 2.0).max(100.0);
+        let max_w = avail_w.min(MAX_PAD_SIZE.x);
+        let max_h = avail_h.min(MAX_PAD_SIZE.y);
+        let min_w = MIN_PAD_SIZE.x.min(max_w);
+        let min_h = MIN_PAD_SIZE.y.min(max_h);
+        let desired = self.size.unwrap_or(Vec2::new(PAD_WIDTH, PAD_HEIGHT));
+        let pad_size = Vec2::new(desired.x.clamp(min_w, max_w), desired.y.clamp(min_h, max_h));
+        if self.size.is_some() {
+            self.size = Some(pad_size);
+        }
 
         let default_pos = Pos2::new(
             safe_rect.max.x - pad_size.x - PAD_MARGIN,
@@ -491,15 +633,15 @@ impl VirtualMousePad {
                 .show(ctx, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(PILL_SIZE, egui::Sense::click());
                     let bg = if resp.hovered() {
-                        Color32::from_rgba_unmultiplied(46, 52, 64, 238)
+                        apply_opacity(Color32::from_rgba_unmultiplied(46, 52, 64, 238), opacity)
                     } else {
-                        Color32::from_rgba_unmultiplied(28, 32, 40, 224)
+                        apply_opacity(Color32::from_rgba_unmultiplied(28, 32, 40, 224), opacity)
                     };
                     ui.painter().rect(
                         rect,
                         CornerRadius::same(14),
                         bg,
-                        Stroke::new(1.0, Color32::from_rgb(86, 134, 196)),
+                        Stroke::new(1.0, apply_opacity(Color32::from_rgb(86, 134, 196), opacity)),
                         StrokeKind::Inside,
                     );
                     ui.painter().text(
@@ -507,7 +649,7 @@ impl VirtualMousePad {
                         Align2::CENTER_CENTER,
                         "Mouse",
                         FontId::proportional(11.0),
-                        Color32::from_rgb(230, 236, 245),
+                        apply_opacity(Color32::from_rgb(230, 236, 245), opacity),
                     );
                     if resp.clicked() {
                         self.collapsed = false;
@@ -531,9 +673,13 @@ impl VirtualMousePad {
             Pos2::new(grip_rect.max.x - 30.0, grip_rect.min.y + 3.0),
             Vec2::new(26.0, GRIP_HEIGHT - 6.0),
         );
+        let resize_rect = Rect::from_min_max(
+            Pos2::new(pad_rect.max.x - RESIZE_HIT_SIZE, pad_rect.max.y - RESIZE_HIT_SIZE),
+            pad_rect.max,
+        );
         let btn_row_rect = Rect::from_min_max(
             Pos2::new(pad_rect.min.x + INNER_PAD, pad_rect.max.y - INNER_PAD - BTN_ROW_HEIGHT),
-            Pos2::new(pad_rect.max.x - INNER_PAD, pad_rect.max.y - INNER_PAD),
+            Pos2::new(pad_rect.max.x - INNER_PAD - 14.0, pad_rect.max.y - INNER_PAD),
         );
         let trackpad_rect = Rect::from_min_max(
             Pos2::new(pad_rect.min.x + INNER_PAD, grip_rect.max.y + INNER_PAD * 0.5),
@@ -541,11 +687,11 @@ impl VirtualMousePad {
         );
 
         let gap = 4.0;
-        let avail_w = (btn_row_rect.width() - gap * 3.0).max(80.0);
-        let lmb_w = avail_w * 0.32;
-        let lock_w = avail_w * 0.18;
-        let rmb_w = avail_w * 0.28;
-        let mmb_w = (avail_w - lmb_w - lock_w - rmb_w).max(20.0);
+        let avail_btn_w = (btn_row_rect.width() - gap * 3.0).max(80.0);
+        let lmb_w = avail_btn_w * 0.32;
+        let lock_w = avail_btn_w * 0.18;
+        let rmb_w = avail_btn_w * 0.28;
+        let mmb_w = (avail_btn_w - lmb_w - lock_w - rmb_w).max(20.0);
 
         let mut bx = btn_row_rect.min.x;
         let lmb_rect = Rect::from_min_size(Pos2::new(bx, btn_row_rect.min.y), Vec2::new(lmb_w, BTN_ROW_HEIGHT));
@@ -559,6 +705,7 @@ impl VirtualMousePad {
         self.pad_rect = Some(pad_rect);
         self.grip_rect = grip_rect;
         self.hide_rect = hide_rect;
+        self.resize_rect = resize_rect;
         self.trackpad_rect = trackpad_rect;
         self.lmb_rect = lmb_rect;
         self.lock_rect = lock_rect;
@@ -571,8 +718,8 @@ impl VirtualMousePad {
         painter.rect(
             pad_rect,
             CornerRadius::same(10),
-            Color32::from_rgba_unmultiplied(26, 29, 36, 226),
-            Stroke::new(1.0, Color32::from_rgb(72, 78, 92)),
+            apply_opacity(Color32::from_rgba_unmultiplied(26, 29, 36, 226), opacity),
+            Stroke::new(1.0, apply_opacity(Color32::from_rgb(72, 78, 92), opacity)),
             StrokeKind::Inside,
         );
 
@@ -580,12 +727,12 @@ impl VirtualMousePad {
         painter.rect(
             grip_rect,
             CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 },
-            Color32::from_rgba_unmultiplied(36, 40, 50, 235),
+            apply_opacity(Color32::from_rgba_unmultiplied(36, 40, 50, 235), opacity),
             Stroke::NONE,
             StrokeKind::Inside,
         );
         // Grip dots
-        let dot_color = Color32::from_rgb(132, 140, 156);
+        let dot_color = apply_opacity(Color32::from_rgb(132, 140, 156), opacity);
         for row in 0..2 {
             for col in 0..3 {
                 let c = Pos2::new(
@@ -600,15 +747,15 @@ impl VirtualMousePad {
             Align2::LEFT_CENTER,
             "Virtual Mouse",
             FontId::proportional(11.0),
-            Color32::from_rgb(205, 212, 224),
+            apply_opacity(Color32::from_rgb(205, 212, 224), opacity),
         );
 
         // Hide button ("—")
         painter.rect(
             hide_rect,
             CornerRadius::same(5),
-            Color32::from_rgba_unmultiplied(54, 60, 74, 220),
-            Stroke::new(1.0, Color32::from_rgb(82, 90, 108)),
+            apply_opacity(Color32::from_rgba_unmultiplied(54, 60, 74, 220), opacity),
+            Stroke::new(1.0, apply_opacity(Color32::from_rgb(82, 90, 108), opacity)),
             StrokeKind::Inside,
         );
         painter.text(
@@ -616,15 +763,21 @@ impl VirtualMousePad {
             Align2::CENTER_CENTER,
             "—",
             FontId::proportional(12.0),
-            Color32::from_rgb(225, 230, 240),
+            apply_opacity(Color32::from_rgb(225, 230, 240), opacity),
         );
 
-        // Recessed trackpad surface
+        // Recessed trackpad surface (with active-blue border highlight during double-tap drag)
+        let tap_dragging = self.tap_drag_touch.is_some();
+        let tp_border = if tap_dragging {
+            Stroke::new(1.8, apply_opacity(Color32::from_rgb(76, 168, 255), opacity))
+        } else {
+            Stroke::new(1.0, apply_opacity(Color32::from_rgb(56, 62, 76), opacity))
+        };
         painter.rect(
             trackpad_rect,
             CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(18, 20, 26, 222),
-            Stroke::new(1.0, Color32::from_rgb(56, 62, 76)),
+            apply_opacity(Color32::from_rgba_unmultiplied(18, 20, 26, 222), opacity),
+            tp_border,
             StrokeKind::Inside,
         );
         let active_tp: Vec<Pos2> = self
@@ -641,32 +794,32 @@ impl VirtualMousePad {
                 Align2::CENTER_CENTER,
                 "Slide • Tap • 2-Finger Scroll",
                 FontId::proportional(10.0),
-                Color32::from_rgb(104, 112, 128),
+                apply_opacity(Color32::from_rgb(104, 112, 128), opacity),
             );
         } else {
             for tp in active_tp {
                 let p = trackpad_rect.clamp(tp);
-                painter.circle_filled(p, 9.0, Color32::from_rgba_unmultiplied(64, 156, 255, 70));
-                painter.circle_stroke(p, 9.0, Stroke::new(1.2, Color32::from_rgb(96, 176, 255)));
+                painter.circle_filled(p, 9.0, apply_opacity(Color32::from_rgba_unmultiplied(64, 156, 255, 70), opacity));
+                painter.circle_stroke(p, 9.0, Stroke::new(1.2, apply_opacity(Color32::from_rgb(96, 176, 255), opacity)));
             }
         }
 
         // Bottom padded button row: LMB, Lock, RMB, MMB
         let paint_btn = |rect: Rect, label: &str, active: bool| {
             let fill = if active {
-                Color32::from_rgb(0, 122, 204)
+                apply_opacity(Color32::from_rgb(0, 122, 204), opacity)
             } else {
-                Color32::from_rgba_unmultiplied(44, 48, 60, 230)
+                apply_opacity(Color32::from_rgba_unmultiplied(44, 48, 60, 230), opacity)
             };
             let border = if active {
-                Color32::from_rgb(100, 180, 255)
+                apply_opacity(Color32::from_rgb(100, 180, 255), opacity)
             } else {
-                Color32::from_rgb(76, 82, 98)
+                apply_opacity(Color32::from_rgb(76, 82, 98), opacity)
             };
             let text_col = if active {
-                Color32::WHITE
+                apply_opacity(Color32::WHITE, opacity)
             } else {
-                Color32::from_rgb(218, 224, 236)
+                apply_opacity(Color32::from_rgb(218, 224, 236), opacity)
             };
             painter.rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, border), StrokeKind::Inside);
             painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), text_col);
@@ -680,6 +833,27 @@ impl VirtualMousePad {
         paint_btn(lock_rect, if self.drag_lock { "Locked" } else { "Lock" }, self.drag_lock);
         paint_btn(rmb_rect, "RMB", rmb_active);
         paint_btn(mmb_rect, "MMB", mmb_active);
+
+        // Crisp diagonal resize grip ticks in the bottom-right corner.
+        let resizing = self
+            .pad_touches
+            .values()
+            .any(|r| matches!(r, PadTouchRole::Resize { .. }));
+        let grip_col = apply_opacity(
+            if resizing {
+                Color32::from_rgb(112, 188, 255)
+            } else {
+                Color32::from_rgb(138, 146, 164)
+            },
+            opacity,
+        );
+        let br = pad_rect.max - Vec2::splat(3.5);
+        for d in [4.0f32, 8.0, 12.0] {
+            painter.line_segment(
+                [Pos2::new(br.x - d, br.y), Pos2::new(br.x, br.y - d)],
+                Stroke::new(1.3, grip_col),
+            );
+        }
     }
 }
 

@@ -1274,12 +1274,20 @@ impl Editor {
     }
 
     pub fn perform_open_cloud(&mut self, place: u64, version: Option<u64>, as_copy: bool) {
+        if self.cloud.live.as_ref().is_some_and(|l| l.place != place || as_copy || version.is_some()) {
+            self.cloud.drop_live();
+            self.cloud.live_collaborators_open = false;
+        }
         let client = self.game.account.shared_client();
         self.cloud.start_open(client, place, version, as_copy);
     }
 
     /// Join the server's live DataModel, with network work on its own thread.
     pub fn open_team_create(&mut self, universe: u64, place: u64) {
+        if self.cloud.live.as_ref().is_some_and(|l| l.place != place) {
+            self.cloud.drop_live();
+            self.cloud.live_collaborators_open = false;
+        }
         rustudio_account::session::set_place_context(place);
         if self.cloud.join.is_none() {
             let mut j = crate::join_ui::JoinProgress::new(place);

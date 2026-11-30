@@ -121,7 +121,13 @@ pub struct GizmoDrag {
     origin: Vec3,
     axes: Mat3,
     start_param: f32,
+    start_angle: f32,
     last_angle: f32,
+    start_pointer: Pos2,
+    last_pointer: Pos2,
+    world_axis: Vec3,
+    ring_radius_px: f32,
+    edge_on_tangent: Option<Vec2>,
     /// Accumulated screen-space turn in radians (unwrapped).
     turned: f32,
     center_px: Pos2,
@@ -451,9 +457,9 @@ impl Editor {
                 Tool::Rotate => {
                     let radius = mech::GIZMO_RING_PX * wpp;
                     let (u, v) = (axes.col((axis + 1) % 3), axes.col((axis + 2) % 3));
-                    let pts: Vec<Pos2> = (0..=64)
+                    let pts: Vec<Pos2> = (0..=72)
                         .filter_map(|i| {
-                            let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                            let a = i as f32 / 72.0 * std::f32::consts::TAU;
                             self.game.cam
                                 .project(rect, origin + (u * a.cos() + v * a.sin()) * radius)
                         })
@@ -472,30 +478,105 @@ impl Editor {
                 Tool::Select | Tool::None | Tool::Transform => {}
             }
         }
+        if tool == Tool::Rotate {
+            let outer_r = mech::GIZMO_RING_PX * 1.18 * wpp;
+            let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+            let cam_right = self.game.cam.right();
+            let u = (cam_right - view_dir * cam_right.dot(view_dir)).normalize_or(cam_right);
+            let v = view_dir.cross(u).normalize_or(self.game.cam.up());
+            let pts: Vec<Pos2> = (0..=72)
+                .filter_map(|i| {
+                    let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                    self.game.cam
+                        .project(rect, origin + (u * a.cos() + v * a.sin()) * outer_r)
+                })
+                .collect();
+            if pts.len() > 2 {
+                out.push((
+                    Handle {
+                        tool,
+                        axis: 3,
+                        sign: 1.0,
+                    },
+                    pts,
+                ));
+            }
+        }
         out
     }
 
-    fn handle_at(&self, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
+    fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
         let hit_px = if cfg!(target_os = "android") {
             22.0
         } else {
             mech::GIZMO_HIT_PX
         };
+        let rotate_hit_px = if cfg!(target_os = "android") {
+            30.0
+        } else {
+            12.0
+        };
+        let frame = self.gizmo_frame();
         let mut best: Option<(f32, Handle)> = None;
         for (h, pts) in handles {
-            let d = match h.tool {
+            let (raw_d, score, limit) = match h.tool {
                 Tool::Scale => {
                     let tip = (pts[1] - p).length() - 4.0;
                     let stem = dist_to_segment(p, pts[0], pts[1]);
-                    tip.min(stem)
+                    let d = tip.min(stem);
+                    (d, d, hit_px)
                 }
-                _ => pts
-                    .windows(2)
-                    .map(|w| dist_to_segment(p, w[0], w[1]))
-                    .fold(f32::MAX, f32::min),
+                Tool::Rotate => {
+                    if h.axis < 3 {
+                        if let Some((origin, axes, _)) = frame {
+                            let wpp = self.game.cam.world_per_px(rect, origin);
+                            let radius = mech::GIZMO_RING_PX * wpp;
+                            let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+                            let (u, v) = (axes.col((h.axis + 1) % 3), axes.col((h.axis + 2) % 3));
+                            let mut best_seg_raw = f32::MAX;
+                            let mut best_seg_score = f32::MAX;
+                            for i in 0..72 {
+                                let a0 = i as f32 / 72.0 * std::f32::consts::TAU;
+                                let a1 = (i + 1) as f32 / 72.0 * std::f32::consts::TAU;
+                                let amid = 0.5 * (a0 + a1);
+                                let w0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
+                                let w1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
+                                if let (Some(p0), Some(p1)) = (self.game.cam.project(rect, w0), self.game.cam.project(rect, w1)) {
+                                    let d = dist_to_segment(p, p0, p1);
+                                    let front = (u * amid.cos() + v * amid.sin()).dot(view_dir) >= -0.05;
+                                    let s = d + if front { 0.0 } else { 8.0 };
+                                    if d < rotate_hit_px && s < best_seg_score {
+                                        best_seg_raw = d;
+                                        best_seg_score = s;
+                                    }
+                                }
+                            }
+                            (best_seg_raw, best_seg_score, rotate_hit_px)
+                        } else {
+                            let d = pts
+                                .windows(2)
+                                .map(|w| dist_to_segment(p, w[0], w[1]))
+                                .fold(f32::MAX, f32::min);
+                            (d, d, rotate_hit_px)
+                        }
+                    } else {
+                        let d = pts
+                            .windows(2)
+                            .map(|w| dist_to_segment(p, w[0], w[1]))
+                            .fold(f32::MAX, f32::min);
+                        (d, d, rotate_hit_px)
+                    }
+                }
+                _ => {
+                    let d = pts
+                        .windows(2)
+                        .map(|w| dist_to_segment(p, w[0], w[1]))
+                        .fold(f32::MAX, f32::min);
+                    (d, d, hit_px)
+                }
             };
-            if d < hit_px && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, *h));
+            if raw_d < limit && best.is_none_or(|(bd, _)| score < bd) {
+                best = Some((score, *h));
             }
         }
         best.map(|b| b.1)
@@ -526,10 +607,49 @@ impl Editor {
             None
         };
         let ray = self.game.cam.ray(rect, p);
-        let dir = axes.col(handle.axis) * handle.sign;
+        let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+        let world_axis = if handle.tool == Tool::Rotate && handle.axis == 3 {
+            view_dir
+        } else {
+            axes.col(handle.axis.min(2)).normalize_or(Vec3::Z)
+        };
+        let dir = world_axis * handle.sign;
         let start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
         let center_px = self.game.cam.project(rect, origin).unwrap_or(p);
-        let last_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
+        let start_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
+        let ring_radius_px = if handle.tool == Tool::Rotate && handle.axis == 3 {
+            mech::GIZMO_RING_PX * 1.18
+        } else {
+            mech::GIZMO_RING_PX
+        };
+        let edge_on_tangent = if handle.tool == Tool::Rotate
+            && handle.axis < 3
+            && world_axis.dot(view_dir).abs() < 0.22
+        {
+            let wpp = self.game.cam.world_per_px(rect, origin);
+            let tan_world = world_axis.cross(view_dir).normalize_or(self.game.cam.right());
+            let tan_px = self
+                .game
+                .cam
+                .project(rect, origin + tan_world * (wpp * 40.0))
+                .map(|tip| tip - center_px)
+                .filter(|v| v.length() > 1e-3)
+                .map(|v| v.normalized())
+                .or_else(|| {
+                    self.game
+                        .cam
+                        .project(rect, origin + world_axis * (wpp * 40.0))
+                        .map(|tip| {
+                            let ax = (tip - center_px).normalized();
+                            Vec2::new(-ax.y, ax.x)
+                        })
+                        .filter(|v| v.length() > 1e-3)
+                })
+                .unwrap_or(Vec2::X);
+            Some(tan_px)
+        } else {
+            None
+        };
         self.drag = Some(GizmoDrag {
             undo_parts: None,
             undo_pivots: None,
@@ -538,7 +658,13 @@ impl Editor {
             origin,
             axes,
             start_param,
-            last_angle,
+            start_angle,
+            last_angle: start_angle,
+            start_pointer: p,
+            last_pointer: p,
+            world_axis,
+            ring_radius_px,
+            edge_on_tangent,
             turned: 0.0,
             center_px,
             parts,
@@ -553,7 +679,8 @@ impl Editor {
             return;
         };
         let h = drag.handle;
-        let dir = drag.axes.col(h.axis) * h.sign;
+        drag.last_pointer = p;
+        let dir = drag.world_axis * h.sign;
         let ray = self.game.cam.ray(rect, p);
         // The wanted amount (studs or degrees), snapped.
         let wanted = match h.tool {
@@ -564,28 +691,38 @@ impl Editor {
                 snap(t - drag.start_param, if self.game.snap_move { self.game.move_inc } else { 0.0 })
             }
             Tool::Rotate => {
-                let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
-                let pi = std::f32::consts::PI;
-                drag.turned += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
-                drag.last_angle = a;
-                let axis = drag.axes.col(h.axis);
-                // Screen y points down, so a clockwise screen turn is a
-                // counter-clockwise turn about an axis that faces the camera.
-                let facing = axis.dot(self.game.cam.pos - drag.origin) > 0.0;
-                let mut deg = drag.turned.to_degrees();
-                if facing {
-                    deg = -deg;
-                }
+                let deg = if let Some(tangent) = drag.edge_on_tangent {
+                    let rad = (p - drag.start_pointer).dot(tangent) / drag.ring_radius_px.max(1.0);
+                    drag.turned = rad;
+                    rad.to_degrees()
+                } else {
+                    let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
+                    let pi = std::f32::consts::PI;
+                    drag.turned += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
+                    drag.last_angle = a;
+                    // Screen y points down, so a clockwise screen turn is a
+                    // counter-clockwise turn about an axis that faces the camera.
+                    let facing = drag.world_axis.dot(self.game.cam.pos - drag.origin) > 0.0;
+                    let mut deg = drag.turned.to_degrees();
+                    if facing {
+                        deg = -deg;
+                    }
+                    deg
+                };
                 snap(deg, if self.game.snap_rotate { self.game.rotate_inc } else { 0.0 })
             }
             Tool::Select | Tool::None | Tool::Transform => return,
         };
         drag.amount = wanted;
         if let Some(jd) = drag.joint_drag.clone() {
-            let e_axis = match h.axis {
-                0 => Vec3::X,
-                1 => Vec3::Y,
-                _ => Vec3::Z,
+            let e_axis = if h.tool == Tool::Rotate {
+                (drag.axes.transpose() * drag.world_axis).normalize_or(Vec3::Z)
+            } else {
+                match h.axis {
+                    0 => Vec3::X,
+                    1 => Vec3::Y,
+                    _ => Vec3::Z,
+                }
             };
             let new_xf = match h.tool {
                 Tool::Rotate => {
@@ -711,6 +848,226 @@ impl Editor {
             rend.invalidate_shadows();
         }
         self.game.lighting.refresh_lightgrid_now();
+    }
+
+    /// Godot-style depth-split rotate gizmo with subtle trackball hint, outer
+    /// screen-space ring (axis 3), active angle-wedge fan, lever line, and pill readout.
+    fn draw_rotate_gizmo(&self, painter: &egui::Painter, rect: Rect, hover_handle: Option<Handle>) {
+        let active_drag = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Rotate);
+        let (origin, axes) = if let Some(d) = active_drag {
+            (d.origin, d.axes)
+        } else {
+            let Some((o, a, _)) = self.gizmo_frame() else {
+                return;
+            };
+            (o, a)
+        };
+        let Some(center_px) = self.game.cam.project(rect, origin) else {
+            return;
+        };
+        let wpp = self.game.cam.world_per_px(rect, origin);
+        let view_dir = (self.game.cam.pos - origin).normalize_or(-self.game.cam.forward());
+        let active_axis = active_drag.map(|d| d.handle.axis);
+        let hovered_axis = hover_handle.filter(|h| h.tool == Tool::Rotate).map(|h| h.axis);
+
+        // 1. Subtle translucent inner trackball sphere hint.
+        painter.circle_filled(
+            center_px,
+            mech::GIZMO_RING_PX,
+            Color32::from_rgba_unmultiplied(220, 230, 245, 14),
+        );
+        painter.circle_stroke(
+            center_px,
+            mech::GIZMO_RING_PX,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, 36)),
+        );
+
+        let base_stroke = if cfg!(target_os = "android") { 4.5 } else { 3.2 };
+        let active_stroke = 5.5;
+        let radius = mech::GIZMO_RING_PX * wpp;
+
+        // Collect back & front segments per axis so back hemispheres render behind front ones.
+        let mut back_segs: Vec<(Pos2, Pos2, Stroke)> = Vec::with_capacity(216);
+        let mut front_segs: Vec<(Pos2, Pos2, Stroke, Option<Stroke>)> = Vec::with_capacity(216);
+
+        for axis in 0..3 {
+            let is_active = active_axis == Some(axis);
+            let is_hover = active_axis.is_none() && hovered_axis == Some(axis);
+            let is_dimmed = active_axis.is_some() && !is_active;
+            let base_col = if is_active || is_hover {
+                HOVER_COLOR
+            } else {
+                AXIS_COLORS[axis]
+            };
+            let (u, v) = (axes.col((axis + 1) % 3), axes.col((axis + 2) % 3));
+            let back_alpha = if is_dimmed { 30 } else { 70 };
+            let back_stroke = Stroke::new(
+                if is_active || is_hover { 2.2 } else { 1.6 },
+                Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), back_alpha),
+            );
+            let front_w = if is_active || is_hover { active_stroke } else { base_stroke };
+            let (front_stroke, halo_stroke) = if is_dimmed {
+                (
+                    Stroke::new(
+                        base_stroke * 0.8,
+                        Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 45),
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    Stroke::new(front_w, base_col),
+                    Some(Stroke::new(
+                        front_w + 2.4,
+                        Color32::from_rgba_unmultiplied(12, 14, 18, 175),
+                    )),
+                )
+            };
+
+            for i in 0..72 {
+                let a0 = i as f32 / 72.0 * std::f32::consts::TAU;
+                let a1 = (i + 1) as f32 / 72.0 * std::f32::consts::TAU;
+                let amid = 0.5 * (a0 + a1);
+                let w0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
+                let w1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
+                let (Some(p0), Some(p1)) = (self.game.cam.project(rect, w0), self.game.cam.project(rect, w1)) else {
+                    continue;
+                };
+                let front = (u * amid.cos() + v * amid.sin()).dot(view_dir) >= -0.05;
+                if front {
+                    front_segs.push((p0, p1, front_stroke, halo_stroke));
+                } else {
+                    back_segs.push((p0, p1, back_stroke));
+                }
+            }
+        }
+
+        for (p0, p1, stroke) in back_segs {
+            painter.line_segment([p0, p1], stroke);
+        }
+        // Paint front halos first, then crisp colored front strokes.
+        for &(p0, p1, _, halo) in &front_segs {
+            if let Some(h) = halo {
+                painter.line_segment([p0, p1], h);
+            }
+        }
+        for (p0, p1, stroke, _) in front_segs {
+            painter.line_segment([p0, p1], stroke);
+        }
+
+        // 2. Outer screen-space rotation ring (axis == 3).
+        let outer_r = mech::GIZMO_RING_PX * 1.18;
+        let outer_active = active_axis == Some(3);
+        let outer_hover = active_axis.is_none() && hovered_axis == Some(3);
+        let outer_dimmed = active_axis.is_some() && !outer_active;
+        let outer_w = if outer_active || outer_hover {
+            active_stroke
+        } else if cfg!(target_os = "android") {
+            3.2
+        } else {
+            2.4
+        };
+        let outer_col = if outer_active || outer_hover {
+            HOVER_COLOR
+        } else if outer_dimmed {
+            Color32::from_rgba_unmultiplied(220, 224, 232, 45)
+        } else {
+            Color32::from_rgba_unmultiplied(228, 232, 240, 210)
+        };
+        if !outer_dimmed {
+            painter.circle_stroke(
+                center_px,
+                outer_r,
+                Stroke::new(outer_w + 2.2, Color32::from_rgba_unmultiplied(12, 14, 18, 165)),
+            );
+        }
+        painter.circle_stroke(center_px, outer_r, Stroke::new(outer_w, outer_col));
+
+        // 3. Active drag overlay: translucent angle-wedge fan, start & current lever lines, tip dot, pill badge.
+        if let Some(drag) = active_drag {
+            let ring_col = if drag.handle.axis < 3 {
+                AXIS_COLORS[drag.handle.axis]
+            } else {
+                Color32::from_rgb(228, 232, 240)
+            };
+            let facing = drag.world_axis.dot(self.game.cam.pos - drag.origin) > 0.0;
+            let screen_sweep = if drag.edge_on_tangent.is_some() {
+                drag.amount.to_radians()
+            } else if facing {
+                -drag.amount.to_radians()
+            } else {
+                drag.amount.to_radians()
+            };
+            let r_px = drag.ring_radius_px;
+            let vis_sweep = screen_sweep.clamp(-std::f32::consts::TAU, std::f32::consts::TAU);
+            if vis_sweep.abs() > 1e-4 {
+                let steps = ((vis_sweep.abs() / (std::f32::consts::TAU / 48.0)).ceil() as usize).clamp(4, 64);
+                let wedge_col = Color32::from_rgba_unmultiplied(ring_col.r(), ring_col.g(), ring_col.b(), 68);
+                let mut mesh = egui::Mesh::default();
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: center_px,
+                    uv: Pos2::ZERO,
+                    color: wedge_col,
+                });
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let ang = drag.start_angle + vis_sweep * t;
+                    let pt = center_px + Vec2::angled(ang) * r_px;
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: pt,
+                        uv: Pos2::ZERO,
+                        color: wedge_col,
+                    });
+                }
+                for i in 1..=(steps as u32) {
+                    mesh.indices.push(0);
+                    mesh.indices.push(i);
+                    mesh.indices.push(i + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+            }
+
+            let start_tip = center_px + Vec2::angled(drag.start_angle) * r_px;
+            let cur_tip = center_px + Vec2::angled(drag.start_angle + screen_sweep) * r_px;
+            painter.line_segment(
+                [center_px, start_tip],
+                Stroke::new(1.8, Color32::from_rgba_unmultiplied(235, 240, 248, 120)),
+            );
+            painter.line_segment(
+                [center_px, cur_tip],
+                Stroke::new(2.5, HOVER_COLOR),
+            );
+            painter.circle_filled(cur_tip, 5.5, Color32::from_rgba_unmultiplied(15, 17, 22, 210));
+            painter.circle_filled(cur_tip, 4.0, HOVER_COLOR);
+
+            let badge_text = format!("{:+.1}°", drag.amount);
+            let galley = painter.layout_no_wrap(badge_text, egui::FontId::proportional(13.0), Color32::WHITE);
+            let pad = Vec2::new(10.0, 5.0);
+            let badge_size = galley.size() + pad * 2.0;
+            let anchor = cur_tip + Vec2::new(0.0, -28.0);
+            let safe = rect.shrink(6.0);
+            let min_x = safe.min.x;
+            let max_x = (safe.max.x - badge_size.x).max(min_x);
+            let min_y = safe.min.y;
+            let max_y = (safe.max.y - badge_size.y).max(min_y);
+            let badge_min = Pos2::new(
+                (anchor.x - badge_size.x * 0.5).clamp(min_x, max_x),
+                (anchor.y - badge_size.y * 0.5).clamp(min_y, max_y),
+            );
+            let badge_rect = Rect::from_min_size(badge_min, badge_size);
+            painter.rect_filled(
+                badge_rect,
+                egui::CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(20, 22, 28, 232),
+            );
+            painter.rect_stroke(
+                badge_rect,
+                egui::CornerRadius::same(12),
+                Stroke::new(1.2, ring_col),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(badge_rect.min + pad, galley, Color32::WHITE);
+        }
     }
 
     /// Android, a game TextBox typed into (app.rs sets `keyboard_cover`):
@@ -1056,7 +1413,7 @@ impl Editor {
             Vec::new()
         };
         let hover_handle = if self.drag.is_none() {
-            pointer.and_then(|p| self.handle_at(&handles, p))
+            pointer.and_then(|p| self.handle_at(rect, &handles, p))
         } else {
             None
         };
@@ -1104,6 +1461,14 @@ impl Editor {
                 }
                 if let Some((_, gui_rect)) = self.selected_gui_overlay_rect(rect) {
                     direct_drag.push(gui_rect.expand(gui_handle_hit_radius() + 28.0));
+                }
+                if matches!(self.tool, Tool::Rotate | Tool::Transform) {
+                    if let Some(center_px) = self.gizmo_frame().and_then(|(o, _, _)| self.game.cam.project(rect, o)) {
+                        direct_drag.push(Rect::from_center_size(
+                            center_px,
+                            Vec2::splat((mech::GIZMO_RING_PX * 1.25 + 24.0) * 2.0),
+                        ));
+                    }
                 }
             } else {
                 direct_drag.clear();
@@ -1343,7 +1708,7 @@ impl Editor {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
                 // A handle takes the press even with Alt held (Alt = scale all axes).
-                if let Some(h) = self.handle_at(&handles, p) {
+                if let Some(h) = self.handle_at(rect, &handles, p) {
                     self.start_drag(rect, h, p);
                 } else if alt {
                 } else if self.ui.anim.anim_open
@@ -1407,7 +1772,7 @@ impl Editor {
         }
         if resp.clicked_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             if let Some(p) = pointer {
-                if hover_handle.is_none() && self.handle_at(&handles, p).is_none() {
+                if hover_handle.is_none() && self.handle_at(rect, &handles, p).is_none() {
                     // A GUI object under the cursor is picked first, as in Studio.
                     let hit = self.game
                         .gui
@@ -1487,7 +1852,17 @@ impl Editor {
                 painter.with_clip_rect(rect).line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
             }
         }
+        if !self.clean_view
+            && self.part_drag.is_none()
+            && moving.is_none()
+            && matches!(self.tool, Tool::Rotate | Tool::Transform)
+        {
+            self.draw_rotate_gizmo(&painter, rect, hover_handle);
+        }
         for (h, pts) in handles.iter().filter(|_| !self.clean_view) {
+            if h.tool == Tool::Rotate {
+                continue;
+            }
             if moving.is_some_and(|(mh, ..)| mh != *h) {
                 continue;
             }
@@ -1496,7 +1871,7 @@ impl Editor {
             let c = if active {
                 HOVER_COLOR
             } else {
-                AXIS_COLORS[h.axis]
+                AXIS_COLORS[h.axis.min(2)]
             };
             match h.tool {
                 Tool::Move => {
@@ -1513,13 +1888,7 @@ impl Editor {
                     painter.line_segment([pts[0], pts[1]], Stroke::new(2.0, c));
                     painter.circle_filled(pts[1], 7.0, c);
                 }
-                Tool::Rotate => {
-                    painter.add(egui::Shape::line(
-                        pts.clone(),
-                        Stroke::new(if active { 3.5 } else { 2.5 }, c),
-                    ));
-                }
-                Tool::Select | Tool::None | Tool::Transform => {}
+                Tool::Rotate | Tool::Select | Tool::None | Tool::Transform => {}
             }
         }
         if let Some((mh, ..)) = moving {
@@ -2284,7 +2653,7 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
             }
         }
         Tool::Rotate => {
-            let rot = Mat3::from_axis_angle(drag.axes.col(h.axis), d.to_radians());
+            let rot = Mat3::from_axis_angle(drag.world_axis, d.to_radians());
             for (r, xf, size) in &drag.parts {
                 let nx = Xform { pos: drag.origin + rot * (xf.pos - drag.origin), rot: rot * xf.rot }.orthonormalized();
                 updates.push((*r, nx, *size));

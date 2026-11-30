@@ -141,6 +141,9 @@ pub struct Layout {
     /// Saved top-left position of the on-screen virtual mouse touchpad.
     #[serde(default)]
     pub virtual_mouse_pos: Option<[f32; 2]>,
+    /// Saved size of the on-screen virtual mouse touchpad.
+    #[serde(default)]
+    pub virtual_mouse_size: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -322,6 +325,11 @@ impl Layout {
         if let Some([x, y]) = self.virtual_mouse_pos {
             if x.is_finite() && y.is_finite() {
                 ed.virtual_mouse.pos = Some(egui::pos2(x, y));
+            }
+        }
+        if let Some([w, h]) = self.virtual_mouse_size {
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                ed.virtual_mouse.size = Some(egui::vec2(w, h));
             }
         }
         ed.ui.minimized_tabs.clear();
@@ -523,6 +531,7 @@ impl Saver {
             joystick: Some(ed.joystick_config),
             minimized: ed.ui.minimized_tabs.iter().filter_map(SavedTab::from_tab).collect(),
             virtual_mouse_pos: ed.virtual_mouse.pos.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| [p.x.round(), p.y.round()]),
+            virtual_mouse_size: ed.virtual_mouse.size.filter(|s| s.x.is_finite() && s.y.is_finite()).map(|s| [s.x.round(), s.y.round()]),
         };
         serde_json::to_string_pretty(&layout).unwrap_or_default()
     }
