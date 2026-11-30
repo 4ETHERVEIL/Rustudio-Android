@@ -92,6 +92,16 @@ struct Track {
     detached: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreTopbarState {
+    /// `CoreGui.TopBarApp` exists, is enabled, and rendered at least one visible button.
+    Rendered,
+    /// `CoreGui.TopBarApp` exists and was explicitly disabled (`Enabled = false`).
+    ExplicitlyDisabled,
+    /// `CoreGui.TopBarApp` is absent or rendered no visible buttons this frame.
+    Missing,
+}
+
 #[derive(Clone)]
 pub struct Flash {
     pub pos: Vec3,
@@ -193,6 +203,10 @@ pub struct GameState {
     /// strips unmodified key events from egui's input while playing, so
     /// `key_pressed` never sees them there (only presses no TextBox took).
     pub hotbar_taps: Vec<egui::Key>,
+    /// Press memory for the fallback top-bar buttons (Roblox menu, Chat,
+    /// People/Leaderboard, Emotes/More) so long mobile frames or resting
+    /// fingers still register taps on release.
+    pub(crate) topbar_pressed: [bool; 4],
 }
 
 impl GameState {
@@ -2918,10 +2932,52 @@ impl Game {
                 }
             }
         }
-        if !core_scripts {
+        let topbar_off_world = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client.as_ref())
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.topbar_off);
+        let core_topbar = self.core_topbar_state();
+        let topbar_on = !topbar_off_world && core_topbar != CoreTopbarState::ExplicitlyDisabled;
+        let draw_native_topbar = topbar_on && core_topbar == CoreTopbarState::Missing;
+
+        if !core_scripts || draw_native_topbar || menu {
             self.game_menu(ui, rect);
             if !menu {
                 self.emote_wheel(ui, rect, &mut slots);
+            }
+        }
+        // Fallback Roblox Chrome/Unibar top bar: drawn whenever CoreGui.TopBarApp
+        // did not visibly mount/render this frame (e.g. CoreScripts active on
+        // Android when TopBarApp fails to mount or has no laid-out buttons, or
+        // when CoreScripts are unavailable). Drawn after game_menu so the Roblox
+        // logo button remains reachable above the menu shield to close it.
+        let mut chat_tap_action = false;
+        if draw_native_topbar {
+            let chat_open_now = self.gui.focus.is_some();
+            let (menu_tap, chat_tap, people_tap, emotes_tap) =
+                self.top_bar(ui, rect, chat_on && !menu, chat_open_now, menu);
+            if menu_tap {
+                self.toggle_game_menu();
+            } else if people_tap && !menu {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.menu.page = game_menu::MenuPage::People;
+                }
+                self.toggle_game_menu();
+            }
+            if chat_tap {
+                chat_tap_action = true;
+            }
+            if emotes_tap && !menu {
+                crate::emote_wheel::toggle();
+            }
+        }
+        if chat_tap_action {
+            if self.gui.focus.is_some() {
+                self.gui.focus = None;
+            } else if let Some(s) = self.play.as_mut() {
+                s.game.key_taps.push((egui::Key::Slash, false));
             }
         }
         if let Some(s) = self.play.as_mut() {
@@ -2950,6 +3006,257 @@ impl Game {
             }
         }
         true
+    }
+
+    /// Inspects `CoreGui.TopBarApp` and the last `Gui::draw` layout pass to
+    /// determine whether CoreGui already rendered a visible top bar this frame.
+    fn core_topbar_state(&self) -> CoreTopbarState {
+        let root = self.doc.dom.root_ref();
+        let Some(core) = self.doc.find_child(root, "CoreGui") else {
+            return CoreTopbarState::Missing;
+        };
+        let Some(topbar) = self.doc.dom.get_by_ref(core).and_then(|cg| {
+            cg.children().iter().copied().find(|&c| {
+                self.doc
+                    .dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| i.class == "ScreenGui" && i.name == "TopBarApp")
+            })
+        }) else {
+            return CoreTopbarState::Missing;
+        };
+        if matches!(self.doc.prop(topbar, "Enabled"), Some(Variant::Bool(false))) {
+            return CoreTopbarState::ExplicitlyDisabled;
+        }
+        let has_rendered_button = self.doc.dom.descendants_of(topbar).any(|inst| {
+            let r = inst.referent();
+            if r == topbar {
+                return false;
+            }
+            if matches!(self.doc.prop(r, "Visible"), Some(Variant::Bool(false))) {
+                return false;
+            }
+            matches!(inst.class.as_str(), "TextButton" | "ImageButton")
+                && self
+                    .gui
+                    .layout
+                    .get(&r)
+                    .is_some_and(|b| b.size[0] >= 20.0 && b.size[1] >= 20.0)
+        });
+        if has_rendered_button {
+            CoreTopbarState::Rendered
+        } else {
+            CoreTopbarState::Missing
+        }
+    }
+
+    /// Fallback Roblox Chrome/Unibar top bar over the game view (58 px bar,
+    /// 44 px buttons, 16 px side inset, 12 px gap, respecting Android cutout
+    /// safe insets to match `src/app.rs` `play_top_right_button`):
+    /// - Left circular Roblox logo button (toggles the in-game menu).
+    /// - Unibar pill beside it (while menu is closed) with Chat toggle,
+    ///   People/Leaderboard shortcut, and Emotes/More menu toggle.
+    /// Fingers landing on any button stay egui's (`Zones::ui`).
+    /// Returns `(menu_tap, chat_tap, people_tap, emotes_tap)`.
+    fn top_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        chat: bool,
+        chat_open: bool,
+        menu_open: bool,
+    ) -> (bool, bool, bool, bool) {
+        if !rect.is_positive() || rect.width() < 160.0 || rect.height() < 80.0 {
+            return (false, false, false, false);
+        }
+        const BAR_H: f32 = mech::GUI_TOP_INSET; // 58.0 (TopBarHeight)
+        const BUTTON: f32 = 44.0; // TopBarButtonHeight
+        const BUTTON_PAD: f32 = 2.0; // TopBarButtonPadding
+        const TOP_MARGIN: f32 = BAR_H - BUTTON - 2.0 * BUTTON_PAD;
+        const SIDE: f32 = 16.0; // ScreenSideOffset
+        const GAP: f32 = 12.0; // TopBarPadding
+        const PILL_PAD: f32 = 4.0;
+        const ICON: f32 = 22.0;
+        const RADIUS: f32 = BUTTON * 0.5;
+
+        let [raw_l, raw_t, _, _] = rustudio_engine::runtime::domains::gui_input::device_safe_insets();
+        let win = ui.ctx().viewport_rect();
+        let sl = (win.min.x + raw_l - rect.min.x).max(0.0);
+        let st = (win.min.y + raw_t - rect.min.y).max(0.0);
+        let y = rect.min.y + TOP_MARGIN.max(st) + (BAR_H - TOP_MARGIN - BUTTON) * 0.5;
+        let x0 = rect.min.x + SIDE.max(sl);
+
+        let pill_bg = Color32::from_rgba_unmultiplied(18, 18, 21, 225);
+        let white = Color32::from_rgb(247, 247, 248);
+        let painter = ui.painter_at(rect);
+
+        let (released, at, any_down) = ui.input(|i| {
+            (
+                i.pointer.any_released(),
+                i.pointer.interact_pos(),
+                i.pointer.any_down(),
+            )
+        });
+        let mut pressed = self
+            .play
+            .as_ref()
+            .map(|s| s.game.topbar_pressed)
+            .unwrap_or([false; 4]);
+        let tap_button = |ui: &mut egui::Ui,
+                          zones: &mut Vec<Rect>,
+                          r: Rect,
+                          id: &str,
+                          tip: &str,
+                          slot: usize,
+                          pressed: &mut [bool; 4]|
+         -> (egui::Response, bool) {
+            zones.push(r);
+            let resp = ui
+                .interact(r, ui.id().with(id), egui::Sense::click())
+                .on_hover_text(tip);
+            let down_on = resp.is_pointer_button_down_on();
+            let let_go = released && pressed[slot] && at.is_some_and(|p| r.contains(p));
+            pressed[slot] = down_on || (pressed[slot] && !released && any_down);
+            let hit = resp.clicked() || let_go;
+            if hit {
+                pressed[slot] = false;
+            }
+            (resp, hit)
+        };
+
+        // 1. Left circular Roblox menu button
+        let menu_rect = Rect::from_min_size(Pos2::new(x0, y), egui::vec2(BUTTON, BUTTON));
+        let (menu_resp, menu_tap) = tap_button(
+            ui,
+            &mut self.touch.zones.ui,
+            menu_rect,
+            "topbar_menu",
+            "Roblox Menu (Esc)",
+            0,
+            &mut pressed,
+        );
+        painter.rect_filled(menu_rect, RADIUS, pill_bg);
+        if menu_open {
+            painter.rect_filled(menu_rect, RADIUS, Color32::from_white_alpha(38));
+        } else if let Some(ov) = state_overlay(&menu_resp) {
+            painter.rect_filled(menu_rect, RADIUS, ov);
+        }
+        // Roblox tilted square-with-hole logo
+        let c = menu_rect.center();
+        let half = ICON * 0.5 * 0.72;
+        let rot = egui::emath::Rot2::from_angle(-20f32.to_radians());
+        let pts: Vec<Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .iter()
+            .map(|(x, y): &(f32, f32)| c + rot * egui::vec2(*x * half, *y * half))
+            .collect();
+        painter.add(egui::Shape::closed_line(pts, Stroke::new(ICON * 0.24, white)));
+
+        let mut chat_tap = false;
+        let mut people_tap = false;
+        let mut emotes_tap = false;
+
+        // 2. Chrome Unibar pill (Chat, People/Leaderboard, Emotes/More)
+        if !menu_open {
+            let slot_count = if chat { 3 } else { 2 };
+            let pill_w = PILL_PAD * 2.0 + BUTTON * slot_count as f32;
+            let pill_x = x0 + BUTTON + GAP;
+            // Ensure the Unibar fits inside the viewport before the top-right Studio buttons.
+            if pill_x + pill_w <= rect.max.x - 120.0 {
+                let pill_rect = Rect::from_min_size(Pos2::new(pill_x, y), egui::vec2(pill_w, BUTTON));
+                painter.rect_filled(pill_rect, RADIUS, pill_bg);
+
+                let mut cursor_x = pill_x + PILL_PAD;
+
+                if chat {
+                    let chat_rect = Rect::from_min_size(Pos2::new(cursor_x, y), egui::vec2(BUTTON, BUTTON));
+                    cursor_x += BUTTON;
+                    let (resp, hit) = tap_button(
+                        ui,
+                        &mut self.touch.zones.ui,
+                        chat_rect,
+                        "topbar_chat",
+                        "Chat (/)",
+                        1,
+                        &mut pressed,
+                    );
+                    if let Some(ov) = state_overlay(&resp) {
+                        painter.rect_filled(chat_rect.shrink(4.0), RADIUS - 4.0, ov);
+                    }
+                    // Speech bubble icon (filled when chat is open/focused)
+                    let bc = chat_rect.center() + egui::vec2(0.0, -1.5);
+                    let bubble = Rect::from_center_size(bc, egui::vec2(ICON * 0.90, ICON * 0.68));
+                    let tail = [
+                        Pos2::new(bubble.left() + 5.0, bubble.bottom() - 1.0),
+                        Pos2::new(bubble.left() + 5.0, bubble.bottom() + 4.5),
+                        Pos2::new(bubble.left() + 10.5, bubble.bottom() - 1.0),
+                    ];
+                    if chat_open {
+                        painter.rect_filled(bubble, 4.0, white);
+                        painter.add(egui::Shape::convex_polygon(tail.to_vec(), white, Stroke::NONE));
+                    } else {
+                        painter.rect_stroke(bubble, 4.0, Stroke::new(2.0, white), egui::StrokeKind::Inside);
+                        painter.add(egui::Shape::convex_polygon(tail.to_vec(), white, Stroke::NONE));
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                tail[0] + egui::vec2(2.0, -2.0),
+                                tail[0] + egui::vec2(2.0, 0.0),
+                                tail[2] + egui::vec2(-2.0, 0.0),
+                            ],
+                            pill_bg,
+                            Stroke::NONE,
+                        ));
+                    }
+                    chat_tap = hit;
+                }
+
+                // People / Leaderboard button
+                let people_rect = Rect::from_min_size(Pos2::new(cursor_x, y), egui::vec2(BUTTON, BUTTON));
+                cursor_x += BUTTON;
+                let (p_resp, p_hit) = tap_button(
+                    ui,
+                    &mut self.touch.zones.ui,
+                    people_rect,
+                    "topbar_people",
+                    "People / Leaderboard",
+                    2,
+                    &mut pressed,
+                );
+                if let Some(ov) = state_overlay(&p_resp) {
+                    painter.rect_filled(people_rect.shrink(4.0), RADIUS - 4.0, ov);
+                }
+                let pc = people_rect.center();
+                painter.circle_stroke(pc + egui::vec2(0.0, -4.5), 3.8, Stroke::new(1.9, white));
+                let shoulders = Rect::from_center_size(pc + egui::vec2(0.0, 5.0), egui::vec2(14.0, 7.0));
+                painter.rect_stroke(shoulders, 3.5, Stroke::new(1.9, white), egui::StrokeKind::Inside);
+                people_tap = p_hit;
+
+                // Emotes / More hamburger button
+                let emotes_rect = Rect::from_min_size(Pos2::new(cursor_x, y), egui::vec2(BUTTON, BUTTON));
+                let (e_resp, e_hit) = tap_button(
+                    ui,
+                    &mut self.touch.zones.ui,
+                    emotes_rect,
+                    "topbar_more",
+                    "Emotes (.)",
+                    3,
+                    &mut pressed,
+                );
+                if let Some(ov) = state_overlay(&e_resp) {
+                    painter.rect_filled(emotes_rect.shrink(4.0), RADIUS - 4.0, ov);
+                }
+                let ec = emotes_rect.center();
+                for dy in [-5.5f32, 0.0, 5.5] {
+                    let bar = Rect::from_center_size(ec + egui::vec2(0.0, dy), egui::vec2(15.0, 2.0));
+                    painter.rect_filled(bar, 1.0, white);
+                }
+                emotes_tap = e_hit;
+            }
+        }
+
+        if let Some(s) = self.play.as_mut() {
+            s.game.topbar_pressed = pressed;
+        }
+        (menu_tap, chat_tap, people_tap, emotes_tap)
     }
 
     pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {

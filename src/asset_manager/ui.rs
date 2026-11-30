@@ -1729,6 +1729,7 @@ impl AssetManager {
         let mut commit = false;
         let mut cancelled = false;
         egui::Window::new(title)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1782,6 +1783,7 @@ impl AssetManager {
         let modal_h = (screen.height() - 32.0).clamp(280.0, 420.0);
 
         egui::Window::new("Asset Manager — Bulk Import")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
             .default_size(Vec2::new(modal_w, modal_h))
@@ -1951,6 +1953,7 @@ impl AssetManager {
         let modal_w = (screen.width() - 24.0).clamp(280.0, 420.0);
 
         let mut win = egui::Window::new("New Place")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(modal_w)
@@ -2032,6 +2035,7 @@ impl AssetManager {
         let modal_w = (screen.width() - 24.0).clamp(280.0, 440.0);
 
         let mut win = egui::Window::new("Edit Place")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(modal_w)

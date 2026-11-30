@@ -1015,23 +1015,14 @@ impl Gui {
         }
     }
 
-    /// Active screen rect for `StarterGui` / `PlayerGui`.
-    /// Returns `rect` verbatim in Play mode and normal Edit mode (no permanent letterbox
-    /// or vertical line). When the user explicitly enables the Device Emulator in Edit mode,
-    /// returns a centered aspect-fitted device rect below the compact emulator top bar.
-    pub fn active_screen_rect(rect: Rect, playing: bool) -> Rect {
-        if playing || rect.width() <= 1.0 || rect.height() <= 1.0 {
-            return rect;
-        }
-        let cfg = device_emulator_state()
-            .read()
-            .map(|c| *c)
-            .unwrap_or_default();
-        if !cfg.enabled {
-            return rect;
-        }
+    /// Computes `(screen_rect, chassis_rect)` for the active Device Emulator preset
+    /// inside `rect`, reserving clean clearance for the top emulator control bar,
+    /// outer chassis padding (including side hardware buttons), device bezel, and
+    /// monitor stand (for Desktop 1080p when vertical space permits).
+    fn compute_device_emulator_rects(rect: Rect, cfg: DeviceEmulatorConfig) -> (Rect, Rect) {
+        let preset_idx = cfg.preset.min(DEVICE_PRESETS.len().saturating_sub(1));
         let spec = DEVICE_PRESETS
-            .get(cfg.preset)
+            .get(preset_idx)
             .unwrap_or(&DEVICE_PRESETS[0]);
         let (w, h) = if cfg.landscape {
             (spec.width as f32, spec.height as f32)
@@ -1039,22 +1030,126 @@ impl Gui {
             (spec.height as f32, spec.width as f32)
         };
         let target_aspect = (w / h.max(1.0)).max(0.1);
-        let top_bar = if rect.height() > 80.0 { 28.0 } else { 0.0 };
+
+        // Keep clear of the floating top control bar without clipping.
+        let top_bar = if rect.height() > 96.0 {
+            36.0
+        } else if rect.height() > 60.0 {
+            28.0
+        } else {
+            0.0
+        };
         let avail = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top() + top_bar),
             rect.max,
         );
         let avail_w = avail.width().max(1.0);
         let avail_h = avail.height().max(1.0);
-        let (fit_w, fit_h) = if avail_w / avail_h > target_aspect {
-            (avail_h * target_aspect, avail_h)
-        } else {
-            (avail_w, avail_w / target_aspect)
+
+        // On tiny viewports, fall back to a tight aspect fit so geometry never inverts.
+        if avail_w < 72.0 || avail_h < 72.0 {
+            let (fit_w, fit_h) = if avail_w / avail_h > target_aspect {
+                (avail_h * target_aspect, avail_h)
+            } else {
+                (avail_w, avail_w / target_aspect)
+            };
+            let screen = Rect::from_center_size(
+                avail.center(),
+                egui::vec2(fit_w.round().max(1.0), fit_h.round().max(1.0)),
+            );
+            return (screen, screen);
+        }
+
+        let min_avail = avail_w.min(avail_h);
+        let outer_pad_x = (avail_w * 0.025).clamp(8.0, 20.0);
+        let outer_pad_top = (avail_h * 0.022).clamp(6.0, 16.0);
+        let outer_pad_bot = (avail_h * 0.022).clamp(6.0, 16.0);
+
+        // Preset-specific bezel thickness `(left, top, right, bottom)` and extra bottom stand room.
+        let (bezel_l, bezel_t, bezel_r, bezel_b, extra_stand) = match preset_idx {
+            // Desktop 1080p: slim monitor bezel, slightly taller chin, minimalist stand below.
+            0 => {
+                let slim = (min_avail * 0.022).clamp(5.0, 10.0).round();
+                let chin = (min_avail * 0.044).clamp(11.0, 18.0).round();
+                let stand = if avail_h >= 180.0 {
+                    (avail_h * 0.075).clamp(18.0, 32.0).round()
+                } else {
+                    0.0
+                };
+                (slim, slim, slim, chin, stand)
+            }
+            // iPhone 15: uniform sleek bezel + metallic titanium outer chassis.
+            1 => {
+                let b = (min_avail * 0.036).clamp(7.0, 14.0).round();
+                (b, b, b, b, 0.0)
+            }
+            // Pixel 7: sleek matte bezel.
+            2 => {
+                let b = (min_avail * 0.032).clamp(6.0, 13.0).round();
+                (b, b, b, b, 0.0)
+            }
+            // iPad Pro: uniform symmetrical tablet bezel.
+            _ => {
+                let b = (min_avail * 0.042).clamp(9.0, 18.0).round();
+                (b, b, b, b, 0.0)
+            }
         };
-        Rect::from_center_size(
-            avail.center(),
-            egui::vec2(fit_w.round().max(1.0), fit_h.round().max(1.0)),
-        )
+
+        let max_screen_w = (avail_w - 2.0 * outer_pad_x - bezel_l - bezel_r).max(16.0);
+        let max_screen_h =
+            (avail_h - outer_pad_top - outer_pad_bot - extra_stand - bezel_t - bezel_b).max(16.0);
+
+        let (fit_w, fit_h) = if max_screen_w / max_screen_h > target_aspect {
+            (max_screen_h * target_aspect, max_screen_h)
+        } else {
+            (max_screen_w, max_screen_w / target_aspect)
+        };
+        let fit_w = fit_w.round().max(1.0);
+        let fit_h = fit_h.round().max(1.0);
+
+        let chassis_w = fit_w + bezel_l + bezel_r;
+        let chassis_h = fit_h + bezel_t + bezel_b;
+        let center_x = avail.center().x;
+        let center_y = (avail.center().y - extra_stand * 0.5).round();
+        let chassis_rect = Rect::from_center_size(
+            Pos2::new(center_x.round(), center_y),
+            egui::vec2(chassis_w, chassis_h),
+        );
+        let screen_rect = Rect::from_min_max(
+            Pos2::new(chassis_rect.left() + bezel_l, chassis_rect.top() + bezel_t),
+            Pos2::new(chassis_rect.right() - bezel_r, chassis_rect.bottom() - bezel_b),
+        );
+        (screen_rect, chassis_rect)
+    }
+
+    /// Returns `Some((screen_rect, chassis_rect))` when the Edit-mode Device Emulator is enabled,
+    /// or `None` when disabled or the viewport is degenerate.
+    pub fn device_emulator_frame_rects(rect: Rect) -> Option<(Rect, Rect)> {
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return None;
+        }
+        let cfg = device_emulator_state()
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default();
+        if !cfg.enabled {
+            return None;
+        }
+        Some(Self::compute_device_emulator_rects(rect, cfg))
+    }
+
+    /// Active screen rect for `StarterGui` / `PlayerGui`.
+    /// Returns `rect` verbatim in Play mode and normal Edit mode (no permanent letterbox
+    /// or vertical line). When the user explicitly enables the Device Emulator in Edit mode,
+    /// returns the aspect-fitted simulated screen rect inset inside the physical device bezel
+    /// below the compact emulator top bar.
+    pub fn active_screen_rect(rect: Rect, playing: bool) -> Rect {
+        if playing || rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return rect;
+        }
+        Self::device_emulator_frame_rects(rect)
+            .map(|(screen, _)| screen)
+            .unwrap_or(rect)
     }
 
     pub(crate) fn screen_root(
@@ -4557,5 +4652,50 @@ mod touch_scroll_tests {
         gui.touch_input(&[touch(TouchState::Change, 100.0, 200.0)], rect);
         gui.touch_input(&[touch(TouchState::End, 100.0, 200.0)], rect);
         assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(..) | GuiEvent::Fling(..))), "{:?}", gui.events);
+    }
+}
+
+#[cfg(test)]
+mod device_emulator_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_by_default_returns_full_viewport_and_no_frame() {
+        let vp = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(800.0, 480.0));
+        Gui::set_device_emulator_enabled(false);
+        assert_eq!(Gui::active_screen_rect(vp, false), vp);
+        assert!(Gui::device_emulator_frame_rects(vp).is_none());
+    }
+
+    #[test]
+    fn all_presets_fit_inside_viewport_with_bezel_and_top_bar_clearance() {
+        let vp = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(960.0, 540.0));
+        for preset in 0..DEVICE_PRESETS.len() {
+            for landscape in [true, false] {
+                let cfg = DeviceEmulatorConfig {
+                    enabled: true,
+                    preset,
+                    landscape,
+                };
+                let (screen, chassis) = Gui::compute_device_emulator_rects(vp, cfg);
+                assert!(chassis.left() >= vp.left(), "preset {preset} landscape={landscape} left clip");
+                assert!(chassis.right() <= vp.right(), "preset {preset} landscape={landscape} right clip");
+                assert!(chassis.top() >= vp.top() + 36.0, "preset {preset} landscape={landscape} overlaps top bar");
+                assert!(chassis.bottom() <= vp.bottom(), "preset {preset} landscape={landscape} bottom clip");
+                assert!(screen.left() > chassis.left() && screen.right() < chassis.right());
+                assert!(screen.top() > chassis.top() && screen.bottom() < chassis.bottom());
+                let spec = DEVICE_PRESETS[preset];
+                let expected = if landscape {
+                    spec.width as f32 / spec.height as f32
+                } else {
+                    spec.height as f32 / spec.width as f32
+                };
+                let actual = screen.width() / screen.height();
+                assert!(
+                    (actual - expected).abs() < 0.03,
+                    "preset {preset} landscape={landscape}: expected aspect {expected:.3}, got {actual:.3}"
+                );
+            }
+        }
     }
 }

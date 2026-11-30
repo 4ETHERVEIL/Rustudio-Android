@@ -2946,13 +2946,555 @@ fn sanitize_leaf_body_into(inner: &str, out: &mut String, changed: &mut bool) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlScope {
+    Roblox,
+    Item,
+    Properties,
+    SharedStrings,
+    Other,
+}
+
+/// Finds the byte range `(val_start, val_end)` of an attribute's value inside
+/// an opening or self-closing XML tag `<tag attr="val" ...>`.
+fn parse_open_tag_attr_span(open_tag: &str, attr_name: &str) -> Option<(usize, usize)> {
+    let bytes = open_tag.as_bytes();
+    if !bytes.starts_with(b"<") {
+        return None;
+    }
+    let mut i = 1;
+    // Skip tag name.
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' && bytes[i] != b'>' {
+            i += 1;
+        }
+        let name = &open_tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            let val_start = i + 1;
+            let mut val_end = val_start;
+            while val_end < bytes.len() && bytes[val_end] != q {
+                val_end += 1;
+            }
+            if name == attr_name {
+                return Some((val_start, val_end));
+            }
+            i = if val_end < bytes.len() { val_end + 1 } else { val_end };
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+                i += 1;
+            }
+            if name == attr_name {
+                return Some((val_start, i));
+            }
+        }
+    }
+    None
+}
+
+fn tag_has_attr(open_tag: &str, attr_name: &str) -> bool {
+    parse_open_tag_attr_span(open_tag, attr_name).is_some()
+}
+
+/// Strips the trailing `/` from a self-closing tag `<Tag a="b" />` -> `<Tag a="b">`.
+fn strip_self_close_slash(open_tag: &str) -> String {
+    let without_gt = open_tag.strip_suffix('>').unwrap_or(open_tag).trim_end();
+    let without_slash = without_gt.strip_suffix('/').unwrap_or(without_gt).trim_end();
+    let mut s = String::with_capacity(without_slash.len() + 1);
+    s.push_str(without_slash);
+    s.push('>');
+    s
+}
+
+/// Emits an opening tag with sanitized attributes, ensuring `attr_name` is
+/// present (and optionally forced to `required_val`).
+fn emit_open_tag_with_attr(
+    open_tag: &str,
+    attr_name: &str,
+    required_val: &str,
+    force_val: bool,
+    out: &mut String,
+    changed: &mut bool,
+) {
+    if let Some((vs, ve)) = parse_open_tag_attr_span(open_tag, attr_name) {
+        if force_val && &open_tag[vs..ve] != required_val {
+            let mut patched = String::with_capacity(open_tag.len() + required_val.len());
+            patched.push_str(&open_tag[..vs]);
+            patched.push_str(required_val);
+            patched.push_str(&open_tag[ve..]);
+            sanitize_tag_attrs_into(&patched, out, changed);
+            *changed = true;
+        } else {
+            sanitize_tag_attrs_into(open_tag, out, changed);
+        }
+    } else {
+        let without_gt = open_tag.strip_suffix('>').unwrap_or(open_tag);
+        let trimmed = without_gt.trim_end();
+        let (prefix, suffix) = if let Some(before_slash) = trimmed.strip_suffix('/') {
+            (before_slash.trim_end(), "/>")
+        } else {
+            (trimmed, ">")
+        };
+        let mut patched = String::with_capacity(open_tag.len() + attr_name.len() + required_val.len() + 4);
+        patched.push_str(prefix);
+        patched.push(' ');
+        patched.push_str(attr_name);
+        patched.push_str("=\"");
+        patched.push_str(required_val);
+        patched.push('"');
+        patched.push_str(suffix);
+        sanitize_tag_attrs_into(&patched, out, changed);
+        *changed = true;
+    }
+}
+
+fn normalize_bool_str(raw: &str) -> &'static str {
+    let s = clean_scalar(raw);
+    if s.eq_ignore_ascii_case("true") || s == "1" {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn normalize_float_str(raw: &str, default: &str) -> String {
+    let s = clean_scalar(raw);
+    if s.is_empty() {
+        return default.to_owned();
+    }
+    if s.eq_ignore_ascii_case("inf")
+        || s.eq_ignore_ascii_case("+inf")
+        || s.eq_ignore_ascii_case("infinity")
+        || s.eq_ignore_ascii_case("+infinity")
+        || s.eq_ignore_ascii_case("1.#inf")
+        || s.eq_ignore_ascii_case("+1.#inf")
+    {
+        return "INF".to_owned();
+    }
+    if s.eq_ignore_ascii_case("-inf")
+        || s.eq_ignore_ascii_case("-infinity")
+        || s.eq_ignore_ascii_case("-1.#inf")
+    {
+        return "-INF".to_owned();
+    }
+    if s.eq_ignore_ascii_case("nan")
+        || s.eq_ignore_ascii_case("-nan")
+        || s.eq_ignore_ascii_case("+nan")
+        || s.eq_ignore_ascii_case("1.#ind")
+        || s.eq_ignore_ascii_case("-1.#ind")
+        || s.eq_ignore_ascii_case("1.#qnan")
+        || s.eq_ignore_ascii_case("-1.#qnan")
+        || s.eq_ignore_ascii_case("nan(ind)")
+        || s.eq_ignore_ascii_case("-nan(ind)")
+    {
+        return "NAN".to_owned();
+    }
+    let trimmed = s.strip_suffix('f').or_else(|| s.strip_suffix('F')).unwrap_or(&s);
+    if trimmed.parse::<f64>().is_ok() {
+        trimmed.to_owned()
+    } else {
+        default.to_owned()
+    }
+}
+
+fn normalize_i32_str(raw: &str, default: &str) -> String {
+    let s = clean_scalar(raw);
+    if s.parse::<i32>().is_ok() {
+        return s;
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() {
+            return (f.clamp(i32::MIN as f64, i32::MAX as f64) as i32).to_string();
+        }
+    }
+    default.to_owned()
+}
+
+fn normalize_i64_str(raw: &str, default: &str) -> String {
+    let s = clean_scalar(raw);
+    if s.parse::<i64>().is_ok() {
+        return s;
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() {
+            return (f.clamp(i64::MIN as f64, i64::MAX as f64) as i64).to_string();
+        }
+    }
+    default.to_owned()
+}
+
+fn normalize_i16_str(raw: &str, default: &str) -> String {
+    let s = clean_scalar(raw);
+    if s.parse::<i16>().is_ok() {
+        return s;
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() {
+            return (f.clamp(i16::MIN as f64, i16::MAX as f64) as i16).to_string();
+        }
+    }
+    default.to_owned()
+}
+
+fn normalize_u16_str(raw: &str, default: &str) -> String {
+    let s = clean_scalar(raw);
+    if s.parse::<u16>().is_ok() {
+        return s;
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return (f.min(u16::MAX as f64) as u16).to_string();
+        }
+    }
+    default.to_owned()
+}
+
+fn normalize_u32_str(raw: &str, default: &str, allow_signed_bitcast: bool) -> String {
+    let s = clean_scalar(raw);
+    if s.parse::<u32>().is_ok() {
+        return s;
+    }
+    if allow_signed_bitcast {
+        if let Ok(i) = s.parse::<i32>() {
+            return (i as u32).to_string();
+        }
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return (f.min(u32::MAX as f64) as u32).to_string();
+        }
+    }
+    default.to_owned()
+}
+
+fn normalize_u64_str(raw: &str, default: &str) -> String {
+    let s = clean_scalar(raw);
+    if s.parse::<u64>().is_ok() {
+        return s;
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return (i as u64).to_string();
+    }
+    default.to_owned()
+}
+
+fn normalize_unique_id_str(raw: &str) -> String {
+    let cleaned = clean_scalar(raw);
+    let compact: String = cleaned
+        .chars()
+        .filter(|&c| c != '-' && c != '{' && c != '}')
+        .collect();
+    if compact.len() == 32 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // rbx_types::UniqueId::from_str parses the first 16 hex chars as signed i64,
+        // which overflows if bit 63 is set (>= 0x8000_0000_0000_0000).
+        if i64::from_str_radix(&compact[0..16], 16).is_ok() {
+            return compact;
+        }
+        if let Ok(hi) = u64::from_str_radix(&compact[0..16], 16) {
+            return format!("{:016x}{}", hi & 0x7FFF_FFFF_FFFF_FFFF, &compact[16..32]);
+        }
+    }
+    "00000000000000000000000000000000".to_owned()
+}
+
+fn normalize_font_weight(raw: &str) -> String {
+    let s = clean_scalar(raw);
+    match s.to_ascii_lowercase().as_str() {
+        "thin" => "100".to_owned(),
+        "extralight" => "200".to_owned(),
+        "light" => "300".to_owned(),
+        "regular" | "normal" => "400".to_owned(),
+        "medium" => "500".to_owned(),
+        "semibold" => "600".to_owned(),
+        "bold" => "700".to_owned(),
+        "extrabold" => "800".to_owned(),
+        "heavy" | "black" => "900".to_owned(),
+        _ => normalize_u16_str(&s, "400"),
+    }
+}
+
+fn normalize_number_range(raw: &str) -> String {
+    let cleaned = clean_scalar(raw);
+    let vals: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|tok| normalize_float_str(tok, "0"))
+        .collect();
+    match vals.len() {
+        0 => "0 0 ".to_owned(),
+        1 => format!("{} {} ", vals[0], vals[0]),
+        _ => format!("{} {} ", vals[0], vals[1]),
+    }
+}
+
+fn normalize_number_sequence(raw: &str) -> String {
+    let cleaned = clean_scalar(raw);
+    let vals: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|tok| normalize_float_str(tok, "0"))
+        .collect();
+    let count = vals.len() / 3;
+    match count {
+        0 => "0 0 0 1 0 0 ".to_owned(),
+        1 => format!("0 {} {} 1 {} {} ", vals[1], vals[2], vals[1], vals[2]),
+        _ => {
+            let mut out = String::with_capacity(count * 12);
+            for chunk in vals[..count * 3].chunks_exact(3) {
+                out.push_str(&chunk[0]);
+                out.push(' ');
+                out.push_str(&chunk[1]);
+                out.push(' ');
+                out.push_str(&chunk[2]);
+                out.push(' ');
+            }
+            out
+        }
+    }
+}
+
+fn normalize_color_sequence(raw: &str) -> String {
+    let cleaned = clean_scalar(raw);
+    let vals: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|tok| normalize_float_str(tok, "0"))
+        .collect();
+    let count = vals.len() / 5;
+    match count {
+        0 => "0 1 1 1 0 1 1 1 1 0 ".to_owned(),
+        1 => format!(
+            "0 {} {} {} {} 1 {} {} {} {} ",
+            vals[1], vals[2], vals[3], vals[4], vals[1], vals[2], vals[3], vals[4]
+        ),
+        _ => {
+            let mut out = String::with_capacity(count * 20);
+            for chunk in vals[..count * 5].chunks_exact(5) {
+                for v in chunk {
+                    out.push_str(v);
+                    out.push(' ');
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Validates base64 content inside `<BinaryString>` / `<SharedString md5="...">`.
+/// Returns `None` if already valid (preserving CDATA & whitespace), or `Some(fixed)`
+/// with repaired alphabet/padding when malformed.
+fn sanitize_base64_body(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let payload = if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        if !inner.contains("]]>") {
+            inner
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+
+    let has_illegal_xml = raw.chars().any(|c| !is_valid_xml_char(c as u32));
+    let mut valid_standard = !has_illegal_xml;
+    let mut non_ws_len = 0usize;
+    let mut pad_count = 0usize;
+    if valid_standard {
+        for b in payload.bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if b == b'=' {
+                pad_count += 1;
+                non_ws_len += 1;
+            } else if pad_count == 0
+                && (b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+            {
+                non_ws_len += 1;
+            } else {
+                valid_standard = false;
+                break;
+            }
+        }
+        if non_ws_len % 4 != 0 || pad_count > 2 {
+            valid_standard = false;
+        }
+    }
+    if valid_standard {
+        return None;
+    }
+
+    let mut clean = String::with_capacity(payload.len() + 4);
+    for b in payload.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => clean.push(b as char),
+            b'-' => clean.push('+'),
+            b'_' => clean.push('/'),
+            _ => {}
+        }
+    }
+    if clean.len() % 4 == 1 {
+        clean.pop();
+    }
+    while clean.len() % 4 != 0 {
+        clean.push('=');
+    }
+    Some(clean)
+}
+
+/// Normalizes `<Content>` or `<ContentId>` inner XML.
+/// Note: `rbx_xml 3.0.1`'s `ContentId` ONLY accepts `<null>` or `<url>` (not `<uri>`),
+/// while `Content` accepts `<null>`, `<url>`, or `<uri>` (and rejects `<object>` or empty).
+fn normalize_content_inner(is_content_id: bool, inner: &str) -> String {
+    if inner.trim().is_empty() {
+        return "<null></null>".to_owned();
+    }
+    if inner.contains('<') {
+        if let Some(children) = parse_child_elements(inner) {
+            for &(name, raw) in &children {
+                if name.eq_ignore_ascii_case("url") {
+                    let mut body = String::with_capacity(raw.len());
+                    let mut dummy = false;
+                    sanitize_leaf_body_into(raw, &mut body, &mut dummy);
+                    return format!("<url>{body}</url>");
+                }
+                if name.eq_ignore_ascii_case("uri") {
+                    let mut body = String::with_capacity(raw.len());
+                    let mut dummy = false;
+                    sanitize_leaf_body_into(raw, &mut body, &mut dummy);
+                    return if is_content_id {
+                        format!("<url>{body}</url>")
+                    } else {
+                        format!("<uri>{body}</uri>")
+                    };
+                }
+            }
+            return "<null></null>".to_owned();
+        }
+        return "<null></null>".to_owned();
+    }
+    let mut body = String::with_capacity(inner.len());
+    let mut dummy = false;
+    sanitize_xml_text_into(inner.trim(), true, &mut body, &mut dummy);
+    if body.is_empty() {
+        "<null></null>".to_owned()
+    } else if is_content_id {
+        format!("<url>{body}</url>")
+    } else {
+        format!("<uri>{body}</uri>")
+    }
+}
+
+/// Normalizes `<Family>` or `<CachedFaceId>` inside `<Font>`.
+/// `rbx_xml 3.0.1`'s `font.rs` ONLY accepts `<null>` or `<url>` (not `<uri>` or bare text).
+fn normalize_font_content(raw: &str) -> String {
+    normalize_content_inner(true, raw)
+}
+
+fn normalize_bitflags(inner: &str, child_tag: &str, mask: u32) -> String {
+    let raw_val = if inner.contains('<') {
+        parse_child_elements(inner)
+            .and_then(|children| {
+                children
+                    .into_iter()
+                    .find(|&(name, _)| name.eq_ignore_ascii_case(child_tag))
+                    .map(|(_, v)| v)
+            })
+            .unwrap_or("")
+    } else {
+        inner
+    };
+    let s = clean_scalar(raw_val);
+    let bits = s
+        .parse::<i64>()
+        .map(|v| (v as u32) & mask)
+        .unwrap_or(0);
+    format!("<{child_tag}>{bits}</{child_tag}>")
+}
+
+fn normalize_scalar_property(tag_name: &str, inner: &str) -> Option<String> {
+    match tag_name {
+        "bool" => Some(normalize_bool_str(inner).to_owned()),
+        "float" | "double" => Some(normalize_float_str(inner, "0")),
+        "int" => Some(normalize_i32_str(inner, "0")),
+        "int64" => Some(normalize_i64_str(inner, "0")),
+        "token" => Some(normalize_u32_str(inner, "0", false)),
+        "Color3uint8" => Some(normalize_u32_str(inner, "4294967295", true)),
+        "SecurityCapabilities" => Some(normalize_u64_str(inner, "0")),
+        "UniqueId" => Some(normalize_unique_id_str(inner)),
+        "NumberRange" => Some(normalize_number_range(inner)),
+        "NumberSequence" => Some(normalize_number_sequence(inner)),
+        "ColorSequence" => Some(normalize_color_sequence(inner)),
+        "Axes" => Some(normalize_bitflags(inner, "axes", 0x07)),
+        "Faces" => Some(normalize_bitflags(inner, "faces", 0x3F)),
+        "Content" => Some(normalize_content_inner(false, inner)),
+        "ContentId" => Some(normalize_content_inner(true, inner)),
+        _ => None,
+    }
+}
+
+fn is_scalar_property_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "bool"
+            | "float"
+            | "double"
+            | "int"
+            | "int64"
+            | "token"
+            | "Color3uint8"
+            | "SecurityCapabilities"
+            | "UniqueId"
+            | "NumberRange"
+            | "NumberSequence"
+            | "ColorSequence"
+            | "Axes"
+            | "Faces"
+            | "Content"
+            | "ContentId"
+    )
+}
+
 fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let (cow, utf8_fixed) = match std::str::from_utf8(bytes) {
         Ok(s) => (std::borrow::Cow::Borrowed(s), false),
         Err(_) => (String::from_utf8_lossy(bytes), true),
     };
     let mut text: &str = cow.as_ref();
     let mut changed = utf8_fixed;
+
+    // Strip any leading junk before the first XML tag (`<?xml`, `<!--`, `<roblox`).
+    if let Some(first_lt) = text.find('<') {
+        if !text[..first_lt].trim().is_empty() {
+            text = &text[first_lt..];
+            changed = true;
+        }
+    }
 
     if let Some(last_close) = text.rfind("</roblox>") {
         let end = last_close + "</roblox>".len();
@@ -2965,6 +3507,7 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 64);
     let mut pos = 0;
+    let mut scope_stack: Vec<XmlScope> = Vec::with_capacity(16);
 
     while pos < b.len() {
         let Some(rel_lt) = text[pos..].find('<') else {
@@ -3003,6 +3546,17 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         if rest.starts_with("</") {
             let end = find_tag_end(text, lt).map_or(b.len(), |i| i + 1);
+            let close_name = parse_tag_name(text[lt + 2..end.saturating_sub(1)].trim_start());
+            let close_scope = match close_name {
+                "roblox" => XmlScope::Roblox,
+                "Item" => XmlScope::Item,
+                "Properties" => XmlScope::Properties,
+                "SharedStrings" => XmlScope::SharedStrings,
+                _ => XmlScope::Other,
+            };
+            if let Some(idx) = scope_stack.iter().rposition(|&s| s == close_scope) {
+                scope_stack.truncate(idx);
+            }
             out.push_str(&text[lt..end]);
             pos = end;
             continue;
@@ -3017,27 +3571,287 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
         let tag_name = parse_tag_name(&text[lt + 1..gt]);
         let self_closing = text[lt..gt].trim_end().ends_with('/');
 
-        if self_closing || tag_name.is_empty() {
+        if tag_name.is_empty() {
             sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
             pos = open_end;
             continue;
         }
 
-        if matches!(tag_name, "ProtectedString" | "string" | "BinaryString" | "url") {
-            if let Some((inner_end, close_end)) = find_leaf_close_tag(text, open_end, tag_name) {
+        let parent_scope = scope_stack.last().copied();
+
+        // Root <roblox> element: enforce version="4".
+        if tag_name == "roblox" {
+            emit_open_tag_with_attr(open_slice, "version", "4", true, &mut out, &mut changed);
+            if !self_closing {
+                scope_stack.push(XmlScope::Roblox);
+            }
+            pos = open_end;
+            continue;
+        }
+
+        // Structural validation inside <roblox>: only Item, External, Meta, SharedStrings are valid.
+        if parent_scope == Some(XmlScope::Roblox) {
+            match tag_name {
+                "Item" => {
+                    emit_open_tag_with_attr(open_slice, "class", "Folder", false, &mut out, &mut changed);
+                    if !self_closing {
+                        scope_stack.push(XmlScope::Item);
+                    }
+                    pos = open_end;
+                    continue;
+                }
+                "SharedStrings" => {
+                    sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                    if !self_closing {
+                        scope_stack.push(XmlScope::SharedStrings);
+                    }
+                    pos = open_end;
+                    continue;
+                }
+                "External" => {
+                    sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                    if !self_closing {
+                        scope_stack.push(XmlScope::Other);
+                    }
+                    pos = open_end;
+                    continue;
+                }
+                "Meta" => {
+                    if !tag_has_attr(open_slice, "name") {
+                        changed = true;
+                        pos = if self_closing {
+                            open_end
+                        } else {
+                            find_matching_close_tag(text, open_end, tag_name)
+                                .map_or(open_end, |(_, ce)| ce)
+                        };
+                        continue;
+                    }
+                    if self_closing {
+                        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                        pos = open_end;
+                    } else if let Some((inner_end, close_end)) =
+                        find_leaf_close_tag(text, open_end, tag_name)
+                    {
+                        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                        sanitize_leaf_body_into(&text[open_end..inner_end], &mut out, &mut changed);
+                        out.push_str(&text[inner_end..close_end]);
+                        pos = close_end;
+                    } else {
+                        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                        scope_stack.push(XmlScope::Other);
+                        pos = open_end;
+                    }
+                    continue;
+                }
+                _ => {
+                    // Drop unknown root-level tag that rbx_xml would reject with UnexpectedXmlEvent.
+                    changed = true;
+                    pos = if self_closing {
+                        open_end
+                    } else {
+                        find_matching_close_tag(text, open_end, tag_name)
+                            .map_or(open_end, |(_, ce)| ce)
+                    };
+                    continue;
+                }
+            }
+        }
+
+        // Structural validation inside <SharedStrings>: only <SharedString md5="..."> is valid.
+        if parent_scope == Some(XmlScope::SharedStrings) {
+            if tag_name != "SharedString" || !tag_has_attr(open_slice, "md5") {
+                changed = true;
+                pos = if self_closing {
+                    open_end
+                } else {
+                    find_matching_close_tag(text, open_end, tag_name)
+                        .map_or(open_end, |(_, ce)| ce)
+                };
+                continue;
+            }
+            if self_closing {
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                pos = open_end;
+            } else if let Some((inner_end, close_end)) =
+                find_leaf_close_tag(text, open_end, tag_name)
+            {
+                let inner = &text[open_end..inner_end];
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                if let Some(fixed_b64) = sanitize_base64_body(inner) {
+                    out.push_str(&fixed_b64);
+                    changed = true;
+                } else {
+                    out.push_str(inner);
+                }
+                out.push_str(&text[inner_end..close_end]);
+                pos = close_end;
+            } else {
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                scope_stack.push(XmlScope::Other);
+                pos = open_end;
+            }
+            continue;
+        }
+
+        // Structural validation inside <Item>: only <Properties> and <Item> are valid.
+        if parent_scope == Some(XmlScope::Item) {
+            match tag_name {
+                "Properties" => {
+                    sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                    if !self_closing {
+                        scope_stack.push(XmlScope::Properties);
+                    }
+                    pos = open_end;
+                    continue;
+                }
+                "Item" => {
+                    emit_open_tag_with_attr(open_slice, "class", "Folder", false, &mut out, &mut changed);
+                    if !self_closing {
+                        scope_stack.push(XmlScope::Item);
+                    }
+                    pos = open_end;
+                    continue;
+                }
+                _ => {
+                    changed = true;
+                    pos = if self_closing {
+                        open_end
+                    } else {
+                        find_matching_close_tag(text, open_end, tag_name)
+                            .map_or(open_end, |(_, ce)| ce)
+                    };
+                    continue;
+                }
+            }
+        }
+
+        // Inside <Properties>, every property element MUST have a `name` attribute.
+        if parent_scope == Some(XmlScope::Properties) && !tag_has_attr(open_slice, "name") {
+            changed = true;
+            pos = if self_closing {
+                open_end
+            } else {
+                find_matching_close_tag(text, open_end, tag_name)
+                    .map_or(open_end, |(_, ce)| ce)
+            };
+            continue;
+        }
+
+        // Opaque leaf string / script / ref / hash tags.
+        if matches!(
+            tag_name,
+            "ProtectedString" | "string" | "url" | "Ref" | "SharedString" | "NetAssetRef"
+        ) {
+            if self_closing {
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                pos = open_end;
+            } else if let Some((inner_end, close_end)) =
+                find_leaf_close_tag(text, open_end, tag_name)
+            {
                 sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
                 sanitize_leaf_body_into(&text[open_end..inner_end], &mut out, &mut changed);
                 out.push_str(&text[inner_end..close_end]);
                 pos = close_end;
             } else {
                 sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                scope_stack.push(XmlScope::Other);
                 pos = open_end;
             }
             continue;
         }
 
+        // BinaryString: preserve valid base64/CDATA, repair malformed base64.
+        if tag_name == "BinaryString" {
+            if self_closing {
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                pos = open_end;
+            } else if let Some((inner_end, close_end)) =
+                find_leaf_close_tag(text, open_end, tag_name)
+            {
+                let inner = &text[open_end..inner_end];
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                if let Some(fixed_b64) = sanitize_base64_body(inner) {
+                    out.push_str(&fixed_b64);
+                    changed = true;
+                } else {
+                    out.push_str(inner);
+                }
+                out.push_str(&text[inner_end..close_end]);
+                pos = close_end;
+            } else {
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                scope_stack.push(XmlScope::Other);
+                pos = open_end;
+            }
+            continue;
+        }
+
+        // Scalar, sequence, bitflag, and Content/ContentId property tags (both self-closing and open).
+        if is_scalar_property_tag(tag_name) {
+            if self_closing {
+                if let Some(norm) = normalize_scalar_property(tag_name, "") {
+                    let expanded_open = strip_self_close_slash(open_slice);
+                    sanitize_tag_attrs_into(&expanded_open, &mut out, &mut changed);
+                    out.push_str(&norm);
+                    out.push_str("</");
+                    out.push_str(tag_name);
+                    out.push('>');
+                    changed = true;
+                } else {
+                    sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                }
+                pos = open_end;
+                continue;
+            }
+            if let Some((inner_end, close_end)) =
+                find_matching_close_tag(text, open_end, tag_name)
+            {
+                let inner = &text[open_end..inner_end];
+                if let Some(norm) = normalize_scalar_property(tag_name, inner) {
+                    if norm != inner {
+                        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                        out.push_str(&norm);
+                        out.push_str("</");
+                        out.push_str(tag_name);
+                        out.push('>');
+                        changed = true;
+                        pos = close_end;
+                        continue;
+                    }
+                }
+                sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                sanitize_xml_text_into(inner, false, &mut out, &mut changed);
+                out.push_str(&text[inner_end..close_end]);
+                pos = close_end;
+                continue;
+            }
+        }
+
+        // Composite Roblox property tags (both self-closing and open).
         if is_composite_roblox_tag(tag_name) {
-            if let Some((inner_end, close_end)) = find_matching_close_tag(text, open_end, tag_name) {
+            if self_closing {
+                if let Some(norm) = normalize_composite_inner(tag_name, "") {
+                    if !norm.is_empty() {
+                        let expanded_open = strip_self_close_slash(open_slice);
+                        sanitize_tag_attrs_into(&expanded_open, &mut out, &mut changed);
+                        out.push_str(&norm);
+                        out.push_str("</");
+                        out.push_str(tag_name);
+                        out.push('>');
+                        changed = true;
+                    } else {
+                        sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                    }
+                } else {
+                    sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+                }
+                pos = open_end;
+                continue;
+            }
+            if let Some((inner_end, close_end)) =
+                find_matching_close_tag(text, open_end, tag_name)
+            {
                 let inner = &text[open_end..inner_end];
                 if let Some(norm) = normalize_composite_inner(tag_name, inner) {
                     if norm != inner {
@@ -3060,6 +3874,15 @@ fn normalize_roblox_xml(bytes: &[u8]) -> Option<Vec<u8>> {
         }
 
         sanitize_tag_attrs_into(open_slice, &mut out, &mut changed);
+        if !self_closing {
+            let next_scope = match tag_name {
+                "Item" => XmlScope::Item,
+                "Properties" => XmlScope::Properties,
+                "SharedStrings" => XmlScope::SharedStrings,
+                _ => XmlScope::Other,
+            };
+            scope_stack.push(next_scope);
+        }
         pos = open_end;
     }
 
@@ -3163,7 +3986,8 @@ fn find_matching_close_tag(text: &str, start: usize, tag_name: &str) -> Option<(
     None
 }
 
-/// Parses direct child elements inside a composite block, ignoring whitespace and XML comments.
+/// Parses direct child elements inside a composite block, ignoring whitespace,
+/// XML comments, and processing instructions.
 /// Returns `None` if non-whitespace text appears outside child tags or XML is malformed.
 fn parse_child_elements(inner: &str) -> Option<Vec<(&str, &str)>> {
     let mut out = Vec::new();
@@ -3180,7 +4004,12 @@ fn parse_child_elements(inner: &str) -> Option<Vec<(&str, &str)>> {
             pos += end + 3;
             continue;
         }
-        if !rest.starts_with('<') || rest.starts_with("</") || rest.starts_with("<!") || rest.starts_with("<?") {
+        if rest.starts_with("<?") {
+            let end = rest.find("?>")?;
+            pos += end + 2;
+            continue;
+        }
+        if !rest.starts_with('<') || rest.starts_with("</") || rest.starts_with("<!") {
             return None;
         }
         let gt = find_tag_end(inner, pos)?;
@@ -3225,12 +4054,31 @@ fn clean_scalar(raw: &str) -> String {
     s.trim().to_owned()
 }
 
-fn normalize_flat(children: &[(&str, &str)], tags: &[&str], defaults: &[&str]) -> Option<String> {
+#[derive(Clone, Copy)]
+enum FlatScalarKind {
+    Float,
+    I16,
+    I32,
+}
+
+fn normalize_flat_typed(
+    children: &[(&str, &str)],
+    tags: &[&str],
+    defaults: &[&str],
+    kinds: &[FlatScalarKind],
+) -> String {
     let mut vals: Vec<Option<String>> = vec![None; tags.len()];
     for &(name, raw) in children {
-        let idx = tags.iter().position(|t| t.eq_ignore_ascii_case(name))?;
-        let cleaned = clean_scalar(raw);
-        vals[idx] = if cleaned.is_empty() { None } else { Some(cleaned) };
+        let Some(idx) = tags.iter().position(|t| t.eq_ignore_ascii_case(name)) else {
+            // Ignore unknown/future child tags rather than aborting normalization.
+            continue;
+        };
+        let norm = match kinds[idx] {
+            FlatScalarKind::Float => normalize_float_str(raw, defaults[idx]),
+            FlatScalarKind::I16 => normalize_i16_str(raw, defaults[idx]),
+            FlatScalarKind::I32 => normalize_i32_str(raw, defaults[idx]),
+        };
+        vals[idx] = Some(norm);
     }
     let mut out = String::new();
     for (i, &tag) in tags.iter().enumerate() {
@@ -3243,68 +4091,98 @@ fn normalize_flat(children: &[(&str, &str)], tags: &[&str], defaults: &[&str]) -
         out.push_str(tag);
         out.push('>');
     }
-    Some(out)
+    out
 }
 
 fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
+    use FlatScalarKind::{Float, I16, I32};
     const CFRAME_TAGS: [&str; 12] = [
         "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22",
     ];
     const CFRAME_DEFAULTS: [&str; 12] = [
         "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0", "1",
     ];
+    const CFRAME_KINDS: [FlatScalarKind; 12] = [Float; 12];
     const VEC3_TAGS: [&str; 3] = ["X", "Y", "Z"];
     const VEC3_DEFAULTS: [&str; 3] = ["0", "0", "0"];
+    const VEC3_FLOATS: [FlatScalarKind; 3] = [Float; 3];
+    const VEC3_I16S: [FlatScalarKind; 3] = [I16; 3];
     const VEC2_TAGS: [&str; 2] = ["X", "Y"];
     const VEC2_DEFAULTS: [&str; 2] = ["0", "0"];
+    const VEC2_FLOATS: [FlatScalarKind; 2] = [Float; 2];
+    const VEC2_I16S: [FlatScalarKind; 2] = [I16; 2];
 
-    let children = parse_child_elements(inner)?;
+    // Special case for Color3: preserve packed integer <Color3>4294967295</Color3>
+    // (while normalizing whitespace/signed values), and normalize child-tag or empty forms.
+    if tag == "Color3" && !inner.contains('<') {
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            return Some("<R>0</R><G>0</G><B>0</B>".to_owned());
+        }
+        return Some(normalize_u32_str(trimmed, "4294967295", true));
+    }
+
+    let children = parse_child_elements(inner).unwrap_or_default();
 
     match tag {
         "CoordinateFrame" | "CFrame" => {
-            if children.is_empty() {
-                return None;
-            }
-            normalize_flat(&children, &CFRAME_TAGS, &CFRAME_DEFAULTS)
+            Some(normalize_flat_typed(&children, &CFRAME_TAGS, &CFRAME_DEFAULTS, &CFRAME_KINDS))
         }
         "OptionalCoordinateFrame" => {
             if children.is_empty() {
-                return None;
+                return Some(String::new());
             }
-            if children.len() == 1 && children[0].0.eq_ignore_ascii_case("CFrame") {
-                let inner_children = parse_child_elements(children[0].1)?;
-                let norm = normalize_flat(&inner_children, &CFRAME_TAGS, &CFRAME_DEFAULTS)?;
+            if let Some(&(_, raw)) = children.iter().find(|&&(n, _)| n.eq_ignore_ascii_case("CFrame")) {
+                let inner_children = parse_child_elements(raw).unwrap_or_default();
+                let norm = normalize_flat_typed(&inner_children, &CFRAME_TAGS, &CFRAME_DEFAULTS, &CFRAME_KINDS);
+                return Some(format!("<CFrame>{norm}</CFrame>"));
+            }
+            // Bare X/Y/Z/R00..R22 directly inside OptionalCoordinateFrame: wrap in <CFrame>.
+            let has_cf_axis = children
+                .iter()
+                .any(|&(n, _)| CFRAME_TAGS.iter().any(|t| t.eq_ignore_ascii_case(n)));
+            if has_cf_axis {
+                let norm = normalize_flat_typed(&children, &CFRAME_TAGS, &CFRAME_DEFAULTS, &CFRAME_KINDS);
                 Some(format!("<CFrame>{norm}</CFrame>"))
             } else {
-                // Bare X/Y/Z/R00..R22 directly inside OptionalCoordinateFrame: wrap in <CFrame>.
-                let norm = normalize_flat(&children, &CFRAME_TAGS, &CFRAME_DEFAULTS)?;
-                Some(format!("<CFrame>{norm}</CFrame>"))
+                // Unknown or <null/> child inside OptionalCoordinateFrame -> treat as None (empty).
+                Some(String::new())
             }
         }
-        "Vector3" | "Vector3int16" => {
-            if children.is_empty() {
-                return None;
-            }
-            normalize_flat(&children, &VEC3_TAGS, &VEC3_DEFAULTS)
-        }
-        "Vector2" | "Vector2int16" => {
-            if children.is_empty() {
-                return None;
-            }
-            normalize_flat(&children, &VEC2_TAGS, &VEC2_DEFAULTS)
-        }
+        "Vector3" => Some(normalize_flat_typed(&children, &VEC3_TAGS, &VEC3_DEFAULTS, &VEC3_FLOATS)),
+        "Vector3int16" => Some(normalize_flat_typed(&children, &VEC3_TAGS, &VEC3_DEFAULTS, &VEC3_I16S)),
+        "Vector2" => Some(normalize_flat_typed(&children, &VEC2_TAGS, &VEC2_DEFAULTS, &VEC2_FLOATS)),
+        "Vector2int16" => Some(normalize_flat_typed(&children, &VEC2_TAGS, &VEC2_DEFAULTS, &VEC2_I16S)),
         "UDim" => {
-            if children.is_empty() {
-                return None;
+            let mut s_val: Option<String> = None;
+            let mut o_val: Option<String> = None;
+            for &(name, raw) in &children {
+                if name.eq_ignore_ascii_case("S") || name.eq_ignore_ascii_case("Scale") {
+                    s_val = Some(normalize_float_str(raw, "0"));
+                } else if name.eq_ignore_ascii_case("O") || name.eq_ignore_ascii_case("Offset") {
+                    o_val = Some(normalize_i32_str(raw, "0"));
+                }
             }
-            normalize_flat(&children, &["S", "O"], &["0", "0"])
+            Some(format!(
+                "<S>{}</S><O>{}</O>",
+                s_val.as_deref().unwrap_or("0"),
+                o_val.as_deref().unwrap_or("0"),
+            ))
         }
         "UDim2" => {
-            if children.is_empty() {
-                return None;
-            }
-            if let Some(flat) = normalize_flat(&children, &["XS", "XO", "YS", "YO"], &["0", "0", "0", "0"]) {
-                return Some(flat);
+            let has_flat = children.iter().any(|&(n, _)| {
+                n.eq_ignore_ascii_case("XS")
+                    || n.eq_ignore_ascii_case("XO")
+                    || n.eq_ignore_ascii_case("YS")
+                    || n.eq_ignore_ascii_case("YO")
+            });
+            if has_flat || children.is_empty() {
+                return Some(normalize_flat_typed(
+                    &children,
+                    &["XS", "XO", "YS", "YO"],
+                    &["0", "0", "0", "0"],
+                    &[Float, I32, Float, I32],
+                ));
             }
             let mut xs: Option<String> = None;
             let mut xo: Option<String> = None;
@@ -3316,17 +4194,13 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
                 } else if name.eq_ignore_ascii_case("Y") {
                     (&mut ys, &mut yo)
                 } else {
-                    return None;
+                    continue;
                 };
-                for (sub_name, sub_raw) in parse_child_elements(raw)? {
-                    let cleaned = clean_scalar(sub_raw);
-                    let val = if cleaned.is_empty() { None } else { Some(cleaned) };
+                for (sub_name, sub_raw) in parse_child_elements(raw).unwrap_or_default() {
                     if sub_name.eq_ignore_ascii_case("Scale") || sub_name.eq_ignore_ascii_case("S") {
-                        *s_slot = val;
+                        *s_slot = Some(normalize_float_str(sub_raw, "0"));
                     } else if sub_name.eq_ignore_ascii_case("Offset") || sub_name.eq_ignore_ascii_case("O") {
-                        *o_slot = val;
-                    } else {
-                        return None;
+                        *o_slot = Some(normalize_i32_str(sub_raw, "0"));
                     }
                 }
             }
@@ -3339,9 +4213,6 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
             ))
         }
         "Rect2D" => {
-            if children.is_empty() {
-                return None;
-            }
             let mut min_raw: Option<&str> = None;
             let mut max_raw: Option<&str> = None;
             for &(name, raw) in &children {
@@ -3349,24 +4220,29 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
                     min_raw = Some(raw);
                 } else if name.eq_ignore_ascii_case("max") {
                     max_raw = Some(raw);
-                } else {
-                    return None;
                 }
             }
             let min_norm = match min_raw {
-                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC2_TAGS, &VEC2_DEFAULTS)?,
+                Some(r) => normalize_flat_typed(
+                    &parse_child_elements(r).unwrap_or_default(),
+                    &VEC2_TAGS,
+                    &VEC2_DEFAULTS,
+                    &VEC2_FLOATS,
+                ),
                 None => "<X>0</X><Y>0</Y>".to_owned(),
             };
             let max_norm = match max_raw {
-                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC2_TAGS, &VEC2_DEFAULTS)?,
+                Some(r) => normalize_flat_typed(
+                    &parse_child_elements(r).unwrap_or_default(),
+                    &VEC2_TAGS,
+                    &VEC2_DEFAULTS,
+                    &VEC2_FLOATS,
+                ),
                 None => "<X>0</X><Y>0</Y>".to_owned(),
             };
             Some(format!("<min>{min_norm}</min><max>{max_norm}</max>"))
         }
         "Ray" => {
-            if children.is_empty() {
-                return None;
-            }
             let mut origin_raw: Option<&str> = None;
             let mut dir_raw: Option<&str> = None;
             for &(name, raw) in &children {
@@ -3374,68 +4250,86 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
                     origin_raw = Some(raw);
                 } else if name.eq_ignore_ascii_case("direction") {
                     dir_raw = Some(raw);
-                } else {
-                    return None;
                 }
             }
             let origin_norm = match origin_raw {
-                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC3_TAGS, &VEC3_DEFAULTS)?,
+                Some(r) => normalize_flat_typed(
+                    &parse_child_elements(r).unwrap_or_default(),
+                    &VEC3_TAGS,
+                    &VEC3_DEFAULTS,
+                    &VEC3_FLOATS,
+                ),
                 None => "<X>0</X><Y>0</Y><Z>0</Z>".to_owned(),
             };
             let dir_norm = match dir_raw {
-                Some(r) => normalize_flat(&parse_child_elements(r)?, &VEC3_TAGS, &VEC3_DEFAULTS)?,
+                Some(r) => normalize_flat_typed(
+                    &parse_child_elements(r).unwrap_or_default(),
+                    &VEC3_TAGS,
+                    &VEC3_DEFAULTS,
+                    &VEC3_FLOATS,
+                ),
                 None => "<X>0</X><Y>0</Y><Z>0</Z>".to_owned(),
             };
             Some(format!("<origin>{origin_norm}</origin><direction>{dir_norm}</direction>"))
         }
-        "Color3" => {
-            // Preserve packed integer <Color3>4294967295</Color3> untouched;
-            // only normalize when child tags (<R>, <G>, <B>) are present.
-            if children.is_empty() {
-                return None;
-            }
-            normalize_flat(&children, &["R", "G", "B"], &["0", "0", "0"])
-        }
+        "Color3" => Some(normalize_flat_typed(
+            &children,
+            &["R", "G", "B"],
+            &["0", "0", "0"],
+            &[Float; 3],
+        )),
         "PhysicalProperties" => {
             if children.is_empty() {
-                return None;
+                return Some("<CustomPhysics>false</CustomPhysics>".to_owned());
             }
-            let mut custom_physics: Option<String> = None;
+            let mut custom_physics: Option<bool> = None;
             let mut density: Option<String> = None;
             let mut friction: Option<String> = None;
             let mut elasticity: Option<String> = None;
             let mut friction_weight: Option<String> = None;
             let mut elasticity_weight: Option<String> = None;
             let mut acoustic_absorption: Option<String> = None;
+            let mut has_numeric = false;
             let mut has_acoustic = false;
 
             for &(name, raw) in &children {
-                let v = clean_scalar(raw);
-                let opt = if v.is_empty() { None } else { Some(v) };
                 if name.eq_ignore_ascii_case("CustomPhysics") {
-                    custom_physics = opt;
+                    let s = clean_scalar(raw);
+                    if !s.is_empty() {
+                        custom_physics = Some(s.eq_ignore_ascii_case("true") || s == "1");
+                    }
                 } else if name.eq_ignore_ascii_case("Density") {
-                    density = opt;
+                    has_numeric = true;
+                    density = Some(normalize_float_str(raw, "0.7"));
                 } else if name.eq_ignore_ascii_case("Friction") {
-                    friction = opt;
+                    has_numeric = true;
+                    friction = Some(normalize_float_str(raw, "0.3"));
                 } else if name.eq_ignore_ascii_case("Elasticity") {
-                    elasticity = opt;
+                    has_numeric = true;
+                    elasticity = Some(normalize_float_str(raw, "0.5"));
                 } else if name.eq_ignore_ascii_case("FrictionWeight") {
-                    friction_weight = opt;
+                    has_numeric = true;
+                    friction_weight = Some(normalize_float_str(raw, "1"));
                 } else if name.eq_ignore_ascii_case("ElasticityWeight") {
-                    elasticity_weight = opt;
+                    has_numeric = true;
+                    elasticity_weight = Some(normalize_float_str(raw, "1"));
                 } else if name.eq_ignore_ascii_case("AcousticAbsorption") {
+                    has_numeric = true;
                     has_acoustic = true;
-                    acoustic_absorption = opt;
-                } else {
-                    return None;
+                    acoustic_absorption = Some(normalize_float_str(raw, "1"));
                 }
+                // Unknown/future child tags inside <PhysicalProperties> are intentionally ignored.
             }
 
-            if custom_physics
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-            {
+            // Explicit CustomPhysics=false ALWAYS strips trailing numeric children (which
+            // otherwise cause rbx_xml's `Unexpected XML event StartElement(Friction/Density)`).
+            // Omitted CustomPhysics with numeric children promotes to CustomPhysics=true.
+            let is_custom = match custom_physics {
+                Some(b) => b,
+                None => has_numeric,
+            };
+
+            if is_custom {
                 let mut out = format!(
                     "<CustomPhysics>true</CustomPhysics><Density>{}</Density><Friction>{}</Friction><Elasticity>{}</Elasticity><FrictionWeight>{}</FrictionWeight><ElasticityWeight>{}</ElasticityWeight>",
                     density.as_deref().unwrap_or("0.7"),
@@ -3456,7 +4350,7 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
         }
         "Font" => {
             if children.is_empty() {
-                return None;
+                return Some(String::new());
             }
             let mut family: Option<String> = None;
             let mut weight: Option<String> = None;
@@ -3466,21 +4360,21 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
 
             for &(name, raw) in &children {
                 if name.eq_ignore_ascii_case("Family") {
-                    let trimmed = clean_scalar(raw);
-                    family = if trimmed.is_empty() { None } else { Some(trimmed) };
+                    family = Some(normalize_font_content(raw));
                 } else if name.eq_ignore_ascii_case("Weight") {
-                    let v = clean_scalar(raw);
-                    weight = if v.is_empty() { None } else { Some(v) };
+                    weight = Some(normalize_font_weight(raw));
                 } else if name.eq_ignore_ascii_case("Style") {
                     let v = clean_scalar(raw);
-                    style = if v.is_empty() { None } else { Some(v) };
+                    style = Some(if v.eq_ignore_ascii_case("italic") {
+                        "Italic".to_owned()
+                    } else {
+                        "Normal".to_owned()
+                    });
                 } else if name.eq_ignore_ascii_case("CachedFaceId") {
                     has_cached = true;
-                    let trimmed = clean_scalar(raw);
-                    cached_face_id = if trimmed.is_empty() { None } else { Some(trimmed) };
-                } else {
-                    return None;
+                    cached_face_id = Some(normalize_font_content(raw));
                 }
+                // Unknown/future child tags inside <Font> are intentionally ignored.
             }
 
             let mut out = format!(
@@ -4305,8 +5199,10 @@ mod lighting_time_tests {
 mod roblox_xml_normalization_tests {
     use super::*;
     use rbx_dom_weak::types::{
-        Color3, CustomPhysicalProperties, Font, FontStyle, FontWeight, Matrix3,
-        PhysicalProperties, Ray, Rect, UDim, UDim2, Vector2, Vector3int16,
+        Axes, Color3, ColorSequence, ColorSequenceKeypoint, Content, ContentId,
+        CustomPhysicalProperties, Faces, Font, FontStyle, FontWeight, Matrix3, NumberRange,
+        NumberSequence, NumberSequenceKeypoint, PhysicalProperties, Ray, Rect,
+        SecurityCapabilities, UDim, UDim2, UniqueId, Vector2, Vector2int16, Vector3int16,
     };
 
     fn first_child(dom: &WeakDom) -> &rbx_dom_weak::Instance {
@@ -4613,6 +5509,268 @@ return xml, cf"#;
             Some(&Variant::Vector3(Vector3::new(0.0, 10.0, -5.0)))
         );
     }
+
+    #[test]
+    fn physical_properties_all_strict_variants_including_start_element_friction() {
+        let xml = r#"<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <PhysicalProperties name="CustomPhysicalProperties">
+                        <CustomPhysics>false</CustomPhysics>
+                        <Friction>0.3</Friction>
+                        <Density>0.7</Density>
+                    </PhysicalProperties>
+                </Properties>
+            </Item>
+            <Item class="Part" referent="RBX1">
+                <Properties>
+                    <PhysicalProperties name="CustomPhysicalProperties">
+                        <CustomPhysics>true</CustomPhysics>
+                        <Friction>0.8</Friction>
+                        <Elasticity>0.4</Elasticity>
+                    </PhysicalProperties>
+                </Properties>
+            </Item>
+            <Item class="Part" referent="RBX2">
+                <Properties>
+                    <PhysicalProperties name="CustomPhysicalProperties">
+                        <Friction>0.9</Friction>
+                        <Density>2.0</Density>
+                        <FuturePhysicsFlag>42</FuturePhysicsFlag>
+                    </PhysicalProperties>
+                </Properties>
+            </Item>
+            <Item class="Part" referent="RBX3">
+                <Properties>
+                    <PhysicalProperties name="CustomPhysicalProperties"/>
+                </Properties>
+            </Item>
+            <Item class="Part" referent="RBX4">
+                <Properties>
+                    <PhysicalProperties name="CustomPhysicalProperties"></PhysicalProperties>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode_xml(xml.as_bytes())
+            .expect("all PhysicalProperties variants should decode");
+        let kids = dom.root().children();
+        let p0 = dom.get_by_ref(kids[0]).unwrap();
+        let p1 = dom.get_by_ref(kids[1]).unwrap();
+        let p2 = dom.get_by_ref(kids[2]).unwrap();
+        let p3 = dom.get_by_ref(kids[3]).unwrap();
+        let p4 = dom.get_by_ref(kids[4]).unwrap();
+        assert_eq!(
+            p0.properties.get(&ustr("CustomPhysicalProperties")),
+            Some(&Variant::PhysicalProperties(PhysicalProperties::Default))
+        );
+        assert_eq!(
+            p1.properties.get(&ustr("CustomPhysicalProperties")),
+            Some(&Variant::PhysicalProperties(PhysicalProperties::Custom(
+                CustomPhysicalProperties::new(0.7, 0.8, 0.4, 1.0, 1.0, 1.0)
+            )))
+        );
+        assert_eq!(
+            p2.properties.get(&ustr("CustomPhysicalProperties")),
+            Some(&Variant::PhysicalProperties(PhysicalProperties::Custom(
+                CustomPhysicalProperties::new(2.0, 0.9, 0.5, 1.0, 1.0, 1.0)
+            )))
+        );
+        assert_eq!(
+            p3.properties.get(&ustr("CustomPhysicalProperties")),
+            Some(&Variant::PhysicalProperties(PhysicalProperties::Default))
+        );
+        assert_eq!(
+            p4.properties.get(&ustr("CustomPhysicalProperties")),
+            Some(&Variant::PhysicalProperties(PhysicalProperties::Default))
+        );
+    }
+
+    #[test]
+    fn content_content_id_and_font_uri_object_empty_and_named_weight() {
+        let xml = r#"<roblox version="4">
+            <Item class="MeshPart" referent="RBX0">
+                <Properties>
+                    <Content name="MeshContent"><object>RBX99</object></Content>
+                    <Content name="TextureContent"/>
+                </Properties>
+            </Item>
+            <Item class="ModuleScript" referent="RBX1">
+                <Properties>
+                    <ContentId name="LinkedSource"><uri>rbxassetid://12345</uri></ContentId>
+                </Properties>
+            </Item>
+            <Item class="Script" referent="RBX2">
+                <Properties>
+                    <ContentId name="LinkedSource">rbxassetid://67890</ContentId>
+                </Properties>
+            </Item>
+            <Item class="TextLabel" referent="RBX3">
+                <Properties>
+                    <Font name="FontFace">
+                        <Family><uri>rbxasset://fonts/families/GothamSSm.json</uri></Family>
+                        <Weight>SemiBold</Weight>
+                        <Style>italic</Style>
+                        <CachedFaceId><uri>rbxasset://fonts/GothamSSm-SemiBoldItalic.otf</uri></CachedFaceId>
+                        <UnknownFontTag>ignored</UnknownFontTag>
+                    </Font>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode_xml(xml.as_bytes())
+            .expect("Content, ContentId, and Font edge cases should decode");
+        let kids = dom.root().children();
+        let mp = dom.get_by_ref(kids[0]).unwrap();
+        let ms = dom.get_by_ref(kids[1]).unwrap();
+        let sc = dom.get_by_ref(kids[2]).unwrap();
+        let lbl = dom.get_by_ref(kids[3]).unwrap();
+        assert_eq!(
+            mp.properties.get(&ustr("MeshContent")),
+            Some(&Variant::Content(Content::none()))
+        );
+        assert_eq!(
+            mp.properties.get(&ustr("TextureContent")),
+            Some(&Variant::Content(Content::none()))
+        );
+        assert_eq!(
+            ms.properties.get(&ustr("LinkedSource")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://12345".to_owned())))
+        );
+        assert_eq!(
+            sc.properties.get(&ustr("LinkedSource")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://67890".to_owned())))
+        );
+        assert_eq!(
+            lbl.properties.get(&ustr("FontFace")),
+            Some(&Variant::Font(Font {
+                family: "rbxasset://fonts/families/GothamSSm.json".to_owned(),
+                weight: FontWeight::SemiBold,
+                style: FontStyle::Italic,
+                cached_face_id: Some("rbxasset://fonts/GothamSSm-SemiBoldItalic.otf".to_owned()),
+            }))
+        );
+    }
+
+    #[test]
+    fn primitive_scalars_sequences_bitflags_unique_id_and_self_closing_composites() {
+        let xml = r#"<roblox version="4">
+            <Item class="Part" referent="RBX0">
+                <Properties>
+                    <bool name="Anchored">True</bool>
+                    <bool name="CanCollide"/>
+                    <float name="Transparency"> 0.25f </float>
+                    <token name="Material"> 256 </token>
+                    <Color3uint8 name="Color3uint8">-1</Color3uint8>
+                    <SecurityCapabilities name="Capabilities"> 0 </SecurityCapabilities>
+                    <UniqueId name="UniqueId">ffffffffffffffff0000000100000002</UniqueId>
+                    <Vector3 name="Size"/>
+                    <CoordinateFrame name="CFrame"/>
+                </Properties>
+            </Item>
+            <Item class="ParticleEmitter" referent="RBX1">
+                <Properties>
+                    <NumberRange name="Lifetime">
+                        2.5
+                    </NumberRange>
+                    <NumberSequence name="Size">
+                        0 1.5 0
+                    </NumberSequence>
+                    <ColorSequence name="Color">
+                        0 1 0.5 0 0
+                    </ColorSequence>
+                </Properties>
+            </Item>
+            <Item class="ArcHandles" referent="RBX2">
+                <Properties>
+                    <Axes name="Axes"><axes>255</axes></Axes>
+                </Properties>
+            </Item>
+            <Item class="Handles" referent="RBX3">
+                <Properties>
+                    <Faces name="Faces">127</Faces>
+                </Properties>
+            </Item>
+            <Item class="Model" referent="RBX4">
+                <Properties>
+                    <OptionalCoordinateFrame name="WorldPivotData"><null/></OptionalCoordinateFrame>
+                    <Vector2int16 name="GridSize"/>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode_xml(xml.as_bytes())
+            .expect("scalars, sequences, bitflags, UniqueId, self-closing composites should decode");
+        let kids = dom.root().children();
+        let part = dom.get_by_ref(kids[0]).unwrap();
+        let pe = dom.get_by_ref(kids[1]).unwrap();
+        let arc_handles = dom.get_by_ref(kids[2]).unwrap();
+        let handles = dom.get_by_ref(kids[3]).unwrap();
+        let model = dom.get_by_ref(kids[4]).unwrap();
+
+        assert_eq!(part.properties.get(&ustr("Anchored")), Some(&Variant::Bool(true)));
+        assert_eq!(part.properties.get(&ustr("CanCollide")), Some(&Variant::Bool(false)));
+        assert_eq!(part.properties.get(&ustr("Transparency")), Some(&Variant::Float32(0.25)));
+        assert_eq!(part.properties.get(&ustr("Color")), Some(&Variant::Color3uint8(Color3uint8::new(255, 255, 255))));
+        assert_eq!(
+            part.properties.get(&ustr("Capabilities")),
+            Some(&Variant::SecurityCapabilities(SecurityCapabilities::from_bits(0)))
+        );
+        assert!(matches!(part.properties.get(&ustr("UniqueId")), Some(Variant::UniqueId(_))));
+        assert_eq!(part.properties.get(&ustr("Size")), Some(&Variant::Vector3(Vector3::new(0.0, 0.0, 0.0))));
+        assert_eq!(part.properties.get(&ustr("CFrame")), Some(&Variant::CFrame(CFrame::identity())));
+
+        assert_eq!(
+            pe.properties.get(&ustr("Lifetime")),
+            Some(&Variant::NumberRange(NumberRange { min: 2.5, max: 2.5 }))
+        );
+        assert_eq!(
+            pe.properties.get(&ustr("Size")),
+            Some(&Variant::NumberSequence(NumberSequence {
+                keypoints: vec![
+                    NumberSequenceKeypoint { time: 0.0, value: 1.5, envelope: 0.0 },
+                    NumberSequenceKeypoint { time: 1.0, value: 1.5, envelope: 0.0 },
+                ],
+            }))
+        );
+        assert_eq!(
+            pe.properties.get(&ustr("Color")),
+            Some(&Variant::ColorSequence(ColorSequence {
+                keypoints: vec![
+                    ColorSequenceKeypoint { time: 0.0, color: Color3::new(1.0, 0.5, 0.0) },
+                    ColorSequenceKeypoint { time: 1.0, color: Color3::new(1.0, 0.5, 0.0) },
+                ],
+            }))
+        );
+
+        assert_eq!(arc_handles.properties.get(&ustr("Axes")), Some(&Variant::Axes(Axes::all())));
+        assert_eq!(handles.properties.get(&ustr("Faces")), Some(&Variant::Faces(Faces::all())));
+        assert_eq!(model.properties.get(&ustr("WorldPivotData")), Some(&Variant::OptionalCFrame(None)));
+        let _ = (Vector2int16::new(0, 0), UniqueId::nil());
+    }
+
+    #[test]
+    fn structural_hardening_version_unknown_children_and_unpadded_base64() {
+        let xml = r#"<roblox version="5">
+            <UnknownRootBlock><Friction>1</Friction></UnknownRootBlock>
+            <Meta name="ExplicitAutoJoints">true</Meta>
+            <Meta>missing_name_dropped</Meta>
+            <Item class="Part" referent="RBX0">
+                <UnknownItemChild><Nested/></UnknownItemChild>
+                <Properties>
+                    <string name="Name">StructuralTest</string>
+                    <float>missing_name_prop_dropped</float>
+                    <BinaryString name="AttributesSerialize">SGVsbG8</BinaryString>
+                    <FuturePropertyType name="FutureProp"><Foo>bar</Foo></FuturePropertyType>
+                </Properties>
+            </Item>
+            <SharedStrings>
+                <BogusSharedChild/>
+                <SharedString md5="abc">SGVsbG8</SharedString>
+            </SharedStrings>
+        </roblox>"#;
+        let dom = Document::decode_xml(xml.as_bytes())
+            .expect("structural hardening and unpadded base64 should decode");
+        let part = first_child(&dom);
+        assert_eq!(part.name, "StructuralTest");
+    }
 }
 
 #[cfg(test)]
@@ -4748,7 +5906,7 @@ pub fn new_script_guid() -> String {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut word = || {
+    let word = || {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
         h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));

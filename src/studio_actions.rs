@@ -1493,6 +1493,7 @@ impl Editor {
         }
         let mut open = true;
         egui::Window::new("About rustudio")
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

@@ -771,6 +771,14 @@ impl Default for AssetManager {
 }
 
 impl AssetManager {
+    /// Whether any Asset Manager modal dialog is currently open.
+    pub fn has_modal_open(&self) -> bool {
+        self.folder_dialog.is_some()
+            || self.import_modal.is_some()
+            || self.create_place_modal.is_some()
+            || self.edit_place_modal.is_some()
+    }
+
     pub fn mark_dirty(&mut self) {
         if self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());

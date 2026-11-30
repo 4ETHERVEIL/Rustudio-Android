@@ -2485,6 +2485,7 @@ impl Editor {
         let mut open = true;
         let mut close_clicked = false;
         egui::Window::new("Config Files")
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -2611,6 +2612,7 @@ impl Editor {
         let mut close_clicked = false;
         let mut do_restart = false;
         egui::Window::new("Beta Features")
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -3850,6 +3852,7 @@ impl Editor {
         };
         let mut cancel = false;
         egui::Window::new(title)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -3869,22 +3872,71 @@ impl Editor {
         }
     }
 
+    pub(crate) fn studio_content_offline_modal_open(&self) -> bool {
+        use rustudio_core::studio_content::{self, DownloadUiStatus};
+        matches!(studio_content::download_ui_status(), DownloadUiStatus::OfflineError(_))
+            && !STUDIO_CONTENT_OFFLINE_DISMISSED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Single source of truth for whether any blocking modal, dialog, picker,
+    /// popover, or egui popup is currently open in the editor.
+    pub(crate) fn is_modal_open(&self, ctx: &egui::Context) -> bool {
+        self.ui.studio_settings.open
+            || self.ui.graphics_settings
+            || self.ui.about
+            || self.beta_features_open
+            || self.configs_window_open
+            || self.project_choice.is_some()
+            || self.project_export.is_some()
+            || self.project_settings.is_some()
+            || self.confirm_discard.is_some()
+            || self.autosave.pending_recovery.is_some()
+            || self.cloud.has_modal_open()
+            || self.asset_picker.open
+            || self.game.account.open
+            || self.account_destination.is_some()
+            || self.dialogs.busy()
+            || self.import_3d_settings.pending_path.is_some()
+            || self.game.starting_play_mode().is_some()
+            || self.mcp.panel_open
+            || !self.mcp.confirm.is_empty()
+            || self.file_sync.popover
+            || self.file_sync.never_confirm.is_some()
+            || crate::plugin_store::ui::any_modal_open(&self.plugin_store)
+            || self.plugin_bar.shortcuts.open
+            || crate::plugin_host::prompts::any_open()
+            || self.asset_manager.has_modal_open()
+            || self.toolbox.ask.is_some()
+            || self.toolbox.ui.filters_open
+            || self.toolbox.ui.hamburger
+            || self.ui.anim.has_modal_open()
+            || self.chars.open
+            || self.props.color_dialog.is_some()
+            || self.props.brick_popup.is_some()
+            || self.props.ribbon_brick.is_some()
+            || self.props.color_seq_dialog.is_some()
+            || self.props.number_seq_dialog.is_some()
+            || self.props.ref_picker.is_some()
+            || self.ui.insert_popup.is_some()
+            || egui::Popup::is_any_open(ctx)
+    }
+
     fn studio_content_offline_modal(&mut self, ctx: &egui::Context) {
         use rustudio_core::studio_content::{self, DownloadUiStatus};
-        static DISMISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let status = studio_content::download_ui_status();
         match status {
             DownloadUiStatus::Ready | DownloadUiStatus::Idle => {
-                DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                STUDIO_CONTENT_OFFLINE_DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             DownloadUiStatus::Downloading(_) => {}
             DownloadUiStatus::OfflineError(ref err) => {
-                if DISMISSED.load(std::sync::atomic::Ordering::Relaxed) {
+                if STUDIO_CONTENT_OFFLINE_DISMISSED.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 let mut retry = false;
                 let mut dismiss = false;
                 egui::Window::new("Roblox Studio Assets Unavailable")
+                    .order(egui::Order::Foreground)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -3904,11 +3956,11 @@ impl Editor {
                         });
                     });
                 if retry {
-                    DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    STUDIO_CONTENT_OFFLINE_DISMISSED.store(false, std::sync::atomic::Ordering::Relaxed);
                     self.game.assets.retry_failed();
                     studio_content::retry_background_install();
                 } else if dismiss {
-                    DISMISSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    STUDIO_CONTENT_OFFLINE_DISMISSED.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -5166,6 +5218,7 @@ impl RustudioApp {
             let mut open = true;
             let mut close_clicked = false;
             egui::Window::new("Open project")
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -5587,26 +5640,7 @@ impl RustudioApp {
         } else {
             self.panels.popped.iter().map(|w| (w.key.clone(), w.title())).collect()
         };
-        let dock_modal_open = self.ed.ui.studio_settings.open
-            || self.ed.ui.graphics_settings
-            || self.ed.ui.about
-            || self.ed.beta_features_open
-            || self.ed.configs_window_open
-            || self.ed.project_choice.is_some()
-            || self.ed.confirm_discard.is_some()
-            || self.ed.autosave.pending_recovery.is_some()
-            || self.ed.cloud.published_banner.is_some()
-            || self.ed.cloud.sync_dialog.is_some()
-            || self.ed.asset_picker.open
-            || self.ed.game.account.open
-            || self.ed.props.color_dialog.is_some()
-            || self.ed.props.brick_popup.is_some()
-            || self.ed.props.ribbon_brick.is_some()
-            || self.ed.props.color_seq_dialog.is_some()
-            || self.ed.props.number_seq_dialog.is_some()
-            || self.ed.props.ref_picker.is_some()
-            || self.ed.ui.insert_popup.is_some()
-            || egui::Popup::is_any_open(&ctx);
+        let dock_modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), dock_modal_open));
         rustudio_engine::touch_input::set_modal_open(dock_modal_open);
         let mut dock_rect = egui::Rect::NOTHING;
@@ -5668,26 +5702,7 @@ impl RustudioApp {
                 crate::panels::place(&mut self.dock, tab, &homes);
             }
         }
-        let modal_open = self.ed.ui.studio_settings.open
-            || self.ed.ui.graphics_settings
-            || self.ed.ui.about
-            || self.ed.beta_features_open
-            || self.ed.configs_window_open
-            || self.ed.project_choice.is_some()
-            || self.ed.confirm_discard.is_some()
-            || self.ed.autosave.pending_recovery.is_some()
-            || self.ed.cloud.published_banner.is_some()
-            || self.ed.cloud.sync_dialog.is_some()
-            || self.ed.asset_picker.open
-            || self.ed.game.account.open
-            || self.ed.props.color_dialog.is_some()
-            || self.ed.props.brick_popup.is_some()
-            || self.ed.props.ribbon_brick.is_some()
-            || self.ed.props.color_seq_dialog.is_some()
-            || self.ed.props.number_seq_dialog.is_some()
-            || self.ed.props.ref_picker.is_some()
-            || self.ed.ui.insert_popup.is_some()
-            || egui::Popup::is_any_open(&ctx);
+        let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
         let mobile_actions = {
@@ -5936,26 +5951,8 @@ impl RustudioApp {
         ed.import_3d_settings_modal(&ctx);
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
-        let end_modal_open = ed.ui.studio_settings.open
-            || ed.ui.graphics_settings
-            || ed.ui.about
-            || ed.beta_features_open
-            || ed.configs_window_open
-            || ed.project_choice.is_some()
-            || ed.confirm_discard.is_some()
-            || ed.autosave.pending_recovery.is_some()
-            || ed.cloud.published_banner.is_some()
-            || ed.cloud.sync_dialog.is_some()
-            || ed.asset_picker.open
-            || ed.game.account.open
-            || ed.props.color_dialog.is_some()
-            || ed.props.brick_popup.is_some()
-            || ed.props.ribbon_brick.is_some()
-            || ed.props.color_seq_dialog.is_some()
-            || ed.props.number_seq_dialog.is_some()
-            || ed.props.ref_picker.is_some()
-            || ed.ui.insert_popup.is_some()
-            || egui::Popup::is_any_open(&ctx);
+        let _ = ed;
+        let end_modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
         rustudio_engine::touch_input::set_modal_open(end_modal_open);
         #[cfg(target_os = "android")]
@@ -6000,7 +5997,35 @@ impl RustudioApp {
     }
 }
 
+static STUDIO_CONTENT_OFFLINE_DISMISSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl RustudioApp {
+    fn discord_prompt_visible(&self) -> bool {
+        #[cfg(target_os = "android")]
+        let ready = !self.bootstrapper.is_active()
+            && self.ed.game.frame_no >= 12
+            && !self.ed.place_loading();
+        #[cfg(not(target_os = "android"))]
+        let ready = self.ed.game.frame_no >= 12 && !self.ed.place_loading();
+        self.discord_prompt_open && ready && !self.ed.harness.run.no_ui
+    }
+
+    fn studio_content_offline_visible(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if self.bootstrapper.continued_offline() {
+            return false;
+        }
+        self.ed.studio_content_offline_modal_open()
+    }
+
+    fn is_modal_open(&self, ctx: &egui::Context) -> bool {
+        self.ed.is_modal_open(ctx)
+            || self.crash_dialog.is_open()
+            || self.discord_prompt_visible()
+            || self.studio_content_offline_visible()
+    }
+
     /// The end of every frame, the editor's and the no-UI mode's: the
     /// harness (shots, input, --luau), control, --bench, and repaints.
     fn finish_frame(&mut self, ctx: &egui::Context, frame_start: Instant, dt: f32) {

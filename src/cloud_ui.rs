@@ -552,6 +552,21 @@ fn disconnect_codes_name_the_server_reason() {
 }
 
 impl CloudUi {
+    /// Whether any cloud window or blocking modal dialog is currently open.
+    pub fn has_modal_open(&self) -> bool {
+        self.open
+            || self.live_collaborators_open
+            || self.settings_open
+            || self.conflict.is_some()
+            || self.confirm_copy_save.is_some()
+            || self.save_error.is_some()
+            || self.avatar_sync_warning.is_some()
+            || self.published_banner.is_some()
+            || self.confirm_revert.is_some()
+            || self.sync_dialog.is_some()
+            || self.join.is_some()
+    }
+
     pub fn new() -> Self {
         let (tx, rx) = channel();
         CloudUi {
@@ -4764,6 +4779,7 @@ impl Editor {
         let max_h = (screen.height() - 24.0).max(200.0);
         egui::Window::new("Open from Roblox")
             .open(&mut open)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .constrain_to(screen.shrink(8.0))
             .default_width(600.0f32.min(max_w))

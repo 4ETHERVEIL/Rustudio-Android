@@ -665,6 +665,7 @@ impl Dialog {
         let mut open = true;
         let mut win = egui::Window::new("Studio Settings")
             .id(egui::Id::new("studio_settings_dialog"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .frame(egui::Frame::window(&ctx.global_style()).fill(c::BG).inner_margin(egui::Margin::same(0)).corner_radius(0));
         if self.fill {
