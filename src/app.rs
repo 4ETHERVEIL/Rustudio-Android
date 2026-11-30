@@ -1218,7 +1218,10 @@ impl Editor {
         let place = st.place.clone();
         self.project = Some(st);
         match (dirty, place) {
-            (false, _) => self.info("Saved: every synced file is up to date; nothing outside them changed"),
+            (false, _) => {
+                self.game.doc.mark_saved_at(self.game.doc.revision);
+                self.info("Saved: every synced file is up to date; nothing outside them changed");
+            }
             (true, Some(p)) => {
                 self.save_to(p);
                 if let Some(st) = self.project.as_mut() {
@@ -4378,7 +4381,7 @@ impl eframe::App for RustudioApp {
             return;
         }
         // eframe can run logic without a UI pass when the root is hidden.
-        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) && !self.ed.on_start_page() {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
             Self::schedule_plugin_repaint(&self.ed, ctx);
         }
@@ -4492,7 +4495,7 @@ impl RustudioApp {
 
     pub fn tick_plugins_between_frames(&mut self, now: Instant) -> Option<Instant> {
         let active_audio = self.ed.game.play.is_none() && self.ed.game.edit_audio.has_active();
-        if self.ed.place_loading() || (!self.ed.plugins.needs_idle_tick() && !active_audio) {
+        if self.ed.place_loading() || self.ed.on_start_page() || (!self.ed.plugins.needs_idle_tick() && !active_audio) {
             return None;
         }
         let interval = if active_audio {
@@ -4525,7 +4528,7 @@ impl RustudioApp {
     }
 
     fn schedule_plugin_repaint(ed: &Editor, ctx: &egui::Context) {
-        if !ed.place_loading() && ed.plugins.needs_idle_tick() {
+        if !ed.place_loading() && !ed.on_start_page() && ed.plugins.needs_idle_tick() {
             // When an interactive plugin widget like Roblox's AnimationClipEditor
             // is open, keep RunService.Heartbeat ticking smoothly at display refresh
             // rate so animation playback and timeline scrubbing never freeze or stutter.
@@ -4577,8 +4580,27 @@ impl RustudioApp {
                     .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
             };
-            let rpc_enabled = rustudio_core::rustudio_settings::discord_rpc_enabled();
             let mut started_auth = false;
+            let mut disconnected_msg = false;
+            if let Some(action) = crate::studio_settings::take_discord_ui_action() {
+                match action {
+                    crate::studio_settings::DiscordUiAction::Connect => {
+                        rustudio_core::rustudio_settings::set_discord_rpc_enabled(true);
+                        rustudio_core::rustudio_settings::set_discord_prompt_seen(true);
+                        self.prev_discord_rpc_enabled = true;
+                        self.discord_prompt_open = false;
+                        self.discord_rpc.begin_authorize();
+                        started_auth = true;
+                    }
+                    crate::studio_settings::DiscordUiAction::Disconnect => {
+                        self.discord_rpc.disconnect();
+                        rustudio_core::rustudio_settings::set_discord_rpc_enabled(false);
+                        self.prev_discord_rpc_enabled = false;
+                        disconnected_msg = true;
+                    }
+                }
+            }
+            let rpc_enabled = rustudio_core::rustudio_settings::discord_rpc_enabled();
             if rpc_enabled && !self.prev_discord_rpc_enabled {
                 let toks = rustudio_core::rustudio_settings::discord_tokens();
                 if toks.discord_access_token.is_empty() && toks.discord_refresh_token.is_empty() {
@@ -4590,6 +4612,56 @@ impl RustudioApp {
             self.discord_rpc.tick(rpc_enabled, place_name);
             if started_auth {
                 self.ed.info("Connecting to Discord...");
+            }
+            if disconnected_msg {
+                self.ed.info("Disconnected from Discord");
+            }
+            if let Some((is_err, msg)) = self.discord_rpc.take_notice() {
+                if is_err {
+                    self.ed.warn(msg);
+                    if self.discord_rpc.auth_failed_without_tokens() {
+                        rustudio_core::rustudio_settings::set_discord_rpc_enabled(false);
+                        self.prev_discord_rpc_enabled = false;
+                    }
+                } else {
+                    self.ed.info(msg);
+                }
+            }
+            {
+                let toks = rustudio_core::rustudio_settings::discord_tokens();
+                let auth_st = self.discord_rpc.auth_state();
+                let busy = matches!(
+                    auth_st,
+                    crate::discord_rpc::AuthState::Authorizing
+                        | crate::discord_rpc::AuthState::ExchangingToken
+                        | crate::discord_rpc::AuthState::RefreshingToken
+                        | crate::discord_rpc::AuthState::UpdatingToken
+                        | crate::discord_rpc::AuthState::Connecting
+                );
+                let is_error = matches!(auth_st, crate::discord_rpc::AuthState::Error(_));
+                let has_tokens = !toks.discord_access_token.is_empty()
+                    || !toks.discord_refresh_token.is_empty();
+                let username = self
+                    .discord_rpc
+                    .connected_username()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if !toks.discord_username.is_empty() {
+                            Some(toks.discord_username.clone())
+                        } else {
+                            None
+                        }
+                    });
+                crate::studio_settings::set_discord_ui_state(
+                    crate::studio_settings::DiscordUiState {
+                        status: self.discord_rpc.status_label(),
+                        connected: self.discord_rpc.is_connected(),
+                        busy,
+                        has_tokens,
+                        username,
+                        is_error,
+                    },
+                );
             }
             if matches!(
                 self.discord_rpc.auth_state(),
@@ -4867,7 +4939,7 @@ impl RustudioApp {
         self.watchdog.stage("Play tick", "plugins");
         if !self.play_fills_screen() {
             let ed = &mut self.ed;
-            if ctx.input(|i| i.viewport().visible() != Some(false)) {
+            if ctx.input(|i| i.viewport().visible() != Some(false)) && !ed.on_start_page() {
                 if !std::mem::take(&mut self.plugins_ticked_between_frames) || ed.plugin_ui.has_queued_input() {
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
@@ -5021,6 +5093,7 @@ impl RustudioApp {
         }
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
             ctx.set_zoom_factor(ed.ui.zoom);
+            ctx.request_repaint();
         }
         #[cfg(target_os = "android")]
         if self.bootstrapper.is_active() {
@@ -5842,6 +5915,7 @@ impl RustudioApp {
         // chrome: `frame` sets it back every frame).
         if (ctx.zoom_factor() - 1.0).abs() > 1e-3 {
             ctx.set_zoom_factor(1.0);
+            ctx.request_repaint();
         }
         self.watchdog.stage("scene synchronization", "3D view");
         // (Shift+F5 stops, and the game's keys)

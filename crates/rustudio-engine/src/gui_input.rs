@@ -884,6 +884,21 @@ impl Gui {
         ]
     }
 
+    /// In Edit mode, when the docked viewport is an ultra-wide strip
+    /// (`width / height > 2.2` and `height > 0.0`, e.g. landscape Android with
+    /// Ribbon + Asset Manager/Output open), fit `StarterGui` into a centered
+    /// 16:9 sub-rect so Scale-based UIs never stretch horizontally 2x-3x.
+    /// Play mode and normal viewports (`width / height <= 2.2`) are untouched.
+    pub fn edit_screen_rect(rect: Rect) -> Rect {
+        if rect.height() > 0.0 && rect.width() / rect.height() > 2.2 {
+            let target_w = (rect.height() * (16.0 / 9.0)).min(rect.width());
+            let left = rect.center().x - target_w * 0.5;
+            Rect::from_min_size(Pos2::new(left, rect.top()), egui::vec2(target_w, rect.height()))
+        } else {
+            rect
+        }
+    }
+
     pub(crate) fn screen_root(
         &self,
         rect: Rect,
@@ -892,6 +907,11 @@ impl Gui {
         safe_insets: [f32; 4],
         playing: bool,
     ) -> (Target, [f32; 2], [f32; 2]) {
+        let rect = if !playing {
+            Self::edit_screen_rect(rect)
+        } else {
+            rect
+        };
         let [sl, st, sr, sb] = safe_insets;
         let top_ref = if playing { mech::GUI_TOP_INSET } else { 0.0 };
         match insets {
@@ -1355,7 +1375,15 @@ impl Gui {
                 // TopbarPlus's dropdowns hang below its TopbarSafeInsets gui).
                 match root.target {
                     Target::Screen(o) => {
-                        let base = Rect::from_min_max(rect.min - o.to_vec2(), rect.max - o.to_vec2());
+                        let screen_clip_rect = if !inp.playing && inp.roots == Roots::View {
+                            Self::edit_screen_rect(rect)
+                        } else {
+                            rect
+                        };
+                        let base = Rect::from_min_max(
+                            screen_clip_rect.min - o.to_vec2(),
+                            screen_clip_rect.max - o.to_vec2(),
+                        );
                         if root.clip_safe {
                             let [sl, st, sr, sb] = Self::effective_safe_insets(inp.playing, rect, ctx.viewport_rect());
                             if sl > 0.0 || st > 0.0 || sr > 0.0 || sb > 0.0 {

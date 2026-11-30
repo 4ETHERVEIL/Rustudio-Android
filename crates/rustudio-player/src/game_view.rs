@@ -2530,6 +2530,28 @@ impl Game {
                         roots: rustudio_engine::gui::Roots::View,
                     },
                 );
+                if !playing {
+                    let fitted = rustudio_engine::gui::Gui::edit_screen_rect(rect);
+                    if fitted != rect {
+                        let has_starter_gui = doc
+                            .find_child(doc.dom.root_ref(), "StarterGui")
+                            .filter(|&sg| !matches!(doc.prop(sg, "ShowDevelopmentGui"), Some(Variant::Bool(false))))
+                            .is_some_and(|sg| {
+                                doc.dom.descendants_of(sg).any(|inst| {
+                                    inst.class == "ScreenGui"
+                                        && !matches!(doc.prop(inst.referent(), "Enabled"), Some(Variant::Bool(false)))
+                                })
+                            });
+                        if has_starter_gui {
+                            painter.rect_stroke(
+                                fitted,
+                                0.0,
+                                egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
                 // The game's cursor image over the view. While LockCenter
                 // holds the mouse (shift lock, first person) Roblox draws it
                 // in the middle of the view, where its mouse is, at the

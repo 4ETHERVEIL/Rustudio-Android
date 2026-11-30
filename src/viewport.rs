@@ -3630,7 +3630,8 @@ impl Editor {
         if !rustudio_core::doc::is_a(class.as_str(), "GuiObject") {
             return None;
         }
-        let gui_rect = self.game.gui.rect_of(r, viewport)?;
+        let gui_viewport = rustudio_engine::gui::Gui::edit_screen_rect(viewport);
+        let gui_rect = self.game.gui.rect_of(r, gui_viewport)?;
         Some((r, gui_rect))
     }
 
@@ -3677,7 +3678,8 @@ impl Editor {
                 break;
             }
             if self.game.doc.class_of(p).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiObject")) {
-                return self.game.gui.rect_of(p, viewport).map(|rect| (p, rect));
+                let gui_viewport = rustudio_engine::gui::Gui::edit_screen_rect(viewport);
+                return self.game.gui.rect_of(p, gui_viewport).map(|rect| (p, rect));
             }
             cur = self.game.doc.dom.get_by_ref(p).map(|i| i.parent());
             guard += 1;
@@ -3799,7 +3801,8 @@ impl Editor {
                         Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
                         _ => Vec2::ZERO,
                     };
-                    let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, viewport);
+                    let gui_viewport = rustudio_engine::gui::Gui::edit_screen_rect(viewport);
+                    let parent_rect = self.game.gui.parent_rect_of(&self.game.doc, r, gui_viewport);
                     let ui_scale = self.game.gui.ancestor_ui_scale(&self.game.doc, r);
                     let mut extras = Vec::new();
                     if handle == GuiHandle::Move {
@@ -3833,7 +3836,7 @@ impl Editor {
                             extras.push(GuiMultiDragItem {
                                 r: sel_r,
                                 orig_pos: ep,
-                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, viewport),
+                                parent_rect: self.game.gui.parent_rect_of(&self.game.doc, sel_r, gui_viewport),
                                 ui_scale: self.game.gui.ancestor_ui_scale(&self.game.doc, sel_r),
                             });
                         }
@@ -3948,7 +3951,8 @@ impl Editor {
                                                 if sib == r || self.game.doc.selection.contains(&sib) {
                                                     continue;
                                                 }
-                                                if let Some(sr) = self.game.gui.rect_of(sib, viewport) {
+                                                let gui_viewport = rustudio_engine::gui::Gui::edit_screen_rect(viewport);
+                                                if let Some(sr) = self.game.gui.rect_of(sib, gui_viewport) {
                                                     xs.push(sr.left());
                                                     xs.push(sr.center().x);
                                                     xs.push(sr.right());

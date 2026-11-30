@@ -3303,7 +3303,40 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
             if children.is_empty() {
                 return None;
             }
-            normalize_flat(&children, &["XS", "XO", "YS", "YO"], &["0", "0", "0", "0"])
+            if let Some(flat) = normalize_flat(&children, &["XS", "XO", "YS", "YO"], &["0", "0", "0", "0"]) {
+                return Some(flat);
+            }
+            let mut xs: Option<String> = None;
+            let mut xo: Option<String> = None;
+            let mut ys: Option<String> = None;
+            let mut yo: Option<String> = None;
+            for &(name, raw) in &children {
+                let (s_slot, o_slot) = if name.eq_ignore_ascii_case("X") {
+                    (&mut xs, &mut xo)
+                } else if name.eq_ignore_ascii_case("Y") {
+                    (&mut ys, &mut yo)
+                } else {
+                    return None;
+                };
+                for (sub_name, sub_raw) in parse_child_elements(raw)? {
+                    let cleaned = clean_scalar(sub_raw);
+                    let val = if cleaned.is_empty() { None } else { Some(cleaned) };
+                    if sub_name.eq_ignore_ascii_case("Scale") || sub_name.eq_ignore_ascii_case("S") {
+                        *s_slot = val;
+                    } else if sub_name.eq_ignore_ascii_case("Offset") || sub_name.eq_ignore_ascii_case("O") {
+                        *o_slot = val;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            Some(format!(
+                "<XS>{}</XS><XO>{}</XO><YS>{}</YS><YO>{}</YO>",
+                xs.as_deref().unwrap_or("0"),
+                xo.as_deref().unwrap_or("0"),
+                ys.as_deref().unwrap_or("0"),
+                yo.as_deref().unwrap_or("0"),
+            ))
         }
         "Rect2D" => {
             if children.is_empty() {
@@ -3991,6 +4024,7 @@ fn screen_insets_read(inst: &rbx_dom_weak::Instance, name: &str) -> Variant {
     use rbx_dom_weak::types::Enum;
     let si = match inst.properties.get(&ustr("ScreenInsets")) {
         Some(Variant::Enum(e)) => e.to_u32(),
+        Some(Variant::EnumItem(e)) => e.value,
         _ => match inst.properties.get(&ustr("IgnoreGuiInset")) {
             Some(Variant::Bool(true)) => 1,
             _ => 2,
@@ -4048,6 +4082,7 @@ pub fn screen_insets_twin(class: &str, name: &str, value: &Variant) -> Option<(&
             Some(("ScreenInsets", Variant::Enum(Enum::from_u32(if *b { 1 } else { 2 }))))
         }
         ("ScreenInsets", Variant::Enum(e)) => Some(("IgnoreGuiInset", Variant::Bool(e.to_u32() != 2))),
+        ("ScreenInsets", Variant::EnumItem(e)) => Some(("IgnoreGuiInset", Variant::Bool(e.value != 2))),
         _ => None,
     }
 }
@@ -4636,6 +4671,75 @@ mod studio_defaults_tests {
         assert_eq!(d.prop(sky, "MoonTextureId"), id("rbxasset://sky/moon.jpg"), "the omitted moon keeps its default");
         assert_eq!(default_instance_name("DepthOfFieldEffect"), "DepthOfField");
         assert_eq!(default_instance_name("Atmosphere"), "Atmosphere");
+    }
+
+    #[test]
+    fn screen_insets_supports_enum_item() {
+        use rbx_dom_weak::types::{Enum, EnumItem};
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let sg = d.dom.insert(
+            root,
+            InstanceBuilder::new("ScreenGui").with_property(
+                "ScreenInsets",
+                Variant::EnumItem(EnumItem {
+                    ty: "ScreenInsets".into(),
+                    value: 1,
+                }),
+            ),
+        );
+        assert_eq!(d.prop(sg, "ScreenInsets"), Some(Variant::Enum(Enum::from_u32(1))));
+        assert_eq!(d.prop(sg, "IgnoreGuiInset"), Some(Variant::Bool(true)));
+        assert_eq!(
+            screen_insets_twin(
+                "ScreenGui",
+                "ScreenInsets",
+                &Variant::EnumItem(EnumItem {
+                    ty: "ScreenInsets".into(),
+                    value: 0,
+                }),
+            ),
+            Some(("IgnoreGuiInset", Variant::Bool(true)))
+        );
+        assert_eq!(
+            screen_insets_twin(
+                "ScreenGui",
+                "ScreenInsets",
+                &Variant::EnumItem(EnumItem {
+                    ty: "ScreenInsets".into(),
+                    value: 2,
+                }),
+            ),
+            Some(("IgnoreGuiInset", Variant::Bool(false)))
+        );
+    }
+
+    #[test]
+    fn udim2_nested_x_y_xml_normalizes_to_xs_xo_ys_yo() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let xml = r#"<roblox version="4">
+            <Item class="Frame" referent="RBX0">
+                <Properties>
+                    <UDim2 name="Size">
+                        <X><Scale>0.5</Scale><Offset>10</Offset></X>
+                        <Y><Scale>0.25</Scale><Offset>-4</Offset></Y>
+                    </UDim2>
+                    <UDim2 name="Position">
+                        <X><Scale>0.75</Scale></X>
+                    </UDim2>
+                </Properties>
+            </Item>
+        </roblox>"#;
+        let dom = Document::decode(xml.as_bytes()).expect("nested UDim2 XML should decode");
+        let frame = dom.get_by_ref(dom.root().children()[0]).unwrap();
+        assert_eq!(
+            frame.properties.get(&ustr("Size")),
+            Some(&Variant::UDim2(UDim2::new(UDim::new(0.5, 10), UDim::new(0.25, -4))))
+        );
+        assert_eq!(
+            frame.properties.get(&ustr("Position")),
+            Some(&Variant::UDim2(UDim2::new(UDim::new(0.75, 0), UDim::new(0.0, 0))))
+        );
     }
 }
 

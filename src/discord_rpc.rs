@@ -6,6 +6,7 @@
 //! `cdiscord.h`, so desktop builds and `cargo check` have zero link-time
 //! dependency on the proprietary binary.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,10 @@ const CALLBACK_POLL_ACTIVE: Duration = Duration::from_millis(75);
 const CALLBACK_POLL_IDLE: Duration = Duration::from_millis(250);
 #[cfg(target_os = "android")]
 const RP_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// Maximum time to wait in `AuthState::Authorizing` before assuming the user
+/// dismissed Custom Tabs / Discord without completing authorization.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Refresh tokens slightly before nominal expiry (60 seconds).
 pub const TOKEN_EXPIRY_MARGIN_SECS: u64 = 60;
@@ -92,6 +97,31 @@ pub fn compute_expires_at(now_secs: u64, expires_in: i32) -> u64 {
         0
     } else {
         now_secs.saturating_add(expires_in as u64)
+    }
+}
+
+/// Formats a Discord username (and display name when distinct) for storage and UI.
+pub fn format_connected_user(username: &str, display_name: &str) -> Option<String> {
+    let u = username.trim().trim_start_matches('@');
+    let d = display_name.trim();
+    if u.is_empty() {
+        if d.is_empty() {
+            None
+        } else {
+            Some(d.to_string())
+        }
+    } else if !d.is_empty() && !d.eq_ignore_ascii_case(u) {
+        Some(format!("{d} (@{u})"))
+    } else {
+        Some(u.to_string())
+    }
+}
+
+fn format_user_mention(user: &str) -> String {
+    if user.starts_with('@') || user.contains("(@") {
+        user.to_string()
+    } else {
+        format!("@{user}")
     }
 }
 
@@ -202,6 +232,12 @@ mod ffi {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct DiscordAuthorizationArgs {
+        pub opaque: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DiscordUserHandle {
         pub opaque: *mut c_void,
     }
 
@@ -362,6 +398,15 @@ mod ffi {
         pub timestamps_drop: unsafe extern "C" fn(*mut DiscordActivityTimestamps),
         pub timestamps_set_start: unsafe extern "C" fn(*mut DiscordActivityTimestamps, u64),
 
+        // Optional current-user inspection symbols (missing symbols must never fail Lib::load).
+        pub client_get_current_user_v2:
+            Option<unsafe extern "C" fn(*mut DiscordClient, *mut DiscordUserHandle) -> bool>,
+        pub user_handle_username:
+            Option<unsafe extern "C" fn(*mut DiscordUserHandle, *mut DiscordString)>,
+        pub user_handle_display_name:
+            Option<unsafe extern "C" fn(*mut DiscordUserHandle, *mut DiscordString)>,
+        pub user_handle_drop: Option<unsafe extern "C" fn(*mut DiscordUserHandle)>,
+
         pub result_fns: ResultFns,
     }
 
@@ -455,6 +500,10 @@ mod ffi {
                     timestamps_init: sym(handle, b"Discord_ActivityTimestamps_Init\0")?,
                     timestamps_drop: sym(handle, b"Discord_ActivityTimestamps_Drop\0")?,
                     timestamps_set_start: sym(handle, b"Discord_ActivityTimestamps_SetStart\0")?,
+                    client_get_current_user_v2: sym(handle, b"Discord_Client_GetCurrentUserV2\0"),
+                    user_handle_username: sym(handle, b"Discord_UserHandle_Username\0"),
+                    user_handle_display_name: sym(handle, b"Discord_UserHandle_DisplayName\0"),
+                    user_handle_drop: sym(handle, b"Discord_UserHandle_Drop\0"),
                     result_fns: ResultFns {
                         free,
                         result_successful,
@@ -628,6 +677,13 @@ pub struct DiscordRpc {
     #[allow(dead_code)]
     shared: Arc<Mutex<SharedState>>,
     state: AuthState,
+    connected_user: Option<String>,
+    #[allow(dead_code)]
+    user_queried: bool,
+    #[allow(dead_code)]
+    notified_connected: bool,
+    auth_started_at: Option<Instant>,
+    notices: VecDeque<(bool, String)>,
     #[allow(dead_code)]
     pending_code_verifier: Option<String>,
     #[allow(dead_code)]
@@ -657,6 +713,11 @@ impl Default for DiscordRpc {
             load_attempted: false,
             shared: Arc::new(Mutex::new(SharedState::default())),
             state: AuthState::NotConnected,
+            connected_user: None,
+            user_queried: false,
+            notified_connected: false,
+            auth_started_at: None,
+            notices: VecDeque::new(),
             pending_code_verifier: None,
             bootstrapped_tokens: false,
             active: false,
@@ -670,9 +731,14 @@ impl Default for DiscordRpc {
 }
 
 impl DiscordRpc {
-    /// Human-readable status for Settings / UI (`"Connected"`, `"Authorizing..."`,
-    /// `"Connecting..."`, `"Not connected"`, or `"Error: ..."`).
+    /// Human-readable status for Settings / UI (`"Connected as @username"`, `"Connected"`,
+    /// `"Authorizing..."`, `"Connecting..."`, `"Not connected"`, or `"Error: ..."`).
     pub fn status_label(&self) -> String {
+        if self.state == AuthState::Connected {
+            if let Some(user) = self.connected_user.as_deref().filter(|s| !s.is_empty()) {
+                return format!("Connected as {}", format_user_mention(user));
+            }
+        }
         self.state.label()
     }
 
@@ -684,13 +750,61 @@ impl DiscordRpc {
         self.state == AuthState::Connected
     }
 
+    /// Returns the connected Discord username (or `"Display Name (@username)"`) if known.
+    pub fn connected_username(&self) -> Option<&str> {
+        self.connected_user.as_deref()
+    }
+
+    /// Pops the next one-shot `(is_error, message)` status notice for toast/banner display.
+    pub fn take_notice(&mut self) -> Option<(bool, String)> {
+        self.notices.pop_front()
+    }
+
+    /// Returns `true` when authorization failed or was cancelled and no saved OAuth
+    /// tokens remain, signaling the UI to toggle `discord_rpc_enabled` back off.
+    pub fn auth_failed_without_tokens(&self) -> bool {
+        if !matches!(self.state, AuthState::Error(_)) {
+            return false;
+        }
+        let tokens = rustudio_core::rustudio_settings::discord_tokens();
+        tokens.discord_access_token.is_empty() && tokens.discord_refresh_token.is_empty()
+    }
+
+    /// Fully signs out of Discord: clears persisted tokens and username, disconnects
+    /// the SDK client, and resets local state to `NotConnected`.
+    pub fn disconnect(&mut self) {
+        rustudio_core::rustudio_settings::clear_discord_tokens();
+        self.connected_user = None;
+        self.clear();
+    }
+
+    fn push_notice(&mut self, is_error: bool, message: String) {
+        self.notices.push_back((is_error, message));
+    }
+
+    fn fail_auth(&mut self, err: String) {
+        self.auth_started_at = None;
+        self.pending_code_verifier = None;
+        self.state = AuthState::Error(err.clone());
+        self.push_notice(true, format!("Discord connection failed: {err}"));
+    }
+
+    fn check_auth_timeout(&mut self) {
+        if self.state == AuthState::Authorizing
+            && self.auth_started_at.is_some_and(|t| t.elapsed() >= AUTH_TIMEOUT)
+        {
+            log::warn!("discord_rpc: authorization timed out after {}s", AUTH_TIMEOUT.as_secs());
+            self.fail_auth("Authorization timed out or was cancelled".to_string());
+        }
+    }
+
     /// Starts the Discord Social SDK OAuth2 PKCE flow (Custom Tabs / Discord app).
     /// Callable from the "Connect Discord" modal button and Settings.
     pub fn begin_authorize(&mut self) {
         #[cfg(target_os = "android")]
         {
             if !self.ensure_initialized() {
-                self.state = AuthState::Error("Discord SDK unavailable".to_string());
+                self.fail_auth("Discord SDK unavailable".to_string());
                 return;
             }
             let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut()) else {
@@ -732,6 +846,9 @@ impl DiscordRpc {
 
                 self.pending_code_verifier = Some(verifier_str);
                 self.bootstrapped_tokens = true;
+                self.user_queried = false;
+                self.notified_connected = false;
+                self.auth_started_at = Some(Instant::now());
                 self.state = AuthState::Authorizing;
 
                 let ud = ffi::clone_shared_raw(&self.shared);
@@ -752,6 +869,9 @@ impl DiscordRpc {
 
         #[cfg(not(target_os = "android"))]
         {
+            self.user_queried = false;
+            self.notified_connected = false;
+            self.auth_started_at = Some(Instant::now());
             self.state = AuthState::Authorizing;
         }
     }
@@ -838,6 +958,58 @@ impl DiscordRpc {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn query_current_user(&mut self) {
+        self.user_queried = true;
+        let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut()) else {
+            return;
+        };
+        let (Some(get_user), Some(get_username)) =
+            (lib.client_get_current_user_v2, lib.user_handle_username)
+        else {
+            return;
+        };
+        unsafe {
+            let mut handle = ffi::DiscordUserHandle {
+                opaque: std::ptr::null_mut(),
+            };
+            if !(get_user)(client, &mut handle) {
+                return;
+            }
+            let mut uname_ds = ffi::DiscordString::empty();
+            (get_username)(&mut handle, &mut uname_ds);
+            let username = uname_ds.to_rust_string();
+            if !uname_ds.ptr.is_null() {
+                (lib.free)(uname_ds.ptr as *mut std::ffi::c_void);
+            }
+
+            let display_name = if let Some(get_display) = lib.user_handle_display_name {
+                let mut dname_ds = ffi::DiscordString::empty();
+                (get_display)(&mut handle, &mut dname_ds);
+                let dn = dname_ds.to_rust_string();
+                if !dname_ds.ptr.is_null() {
+                    (lib.free)(dname_ds.ptr as *mut std::ffi::c_void);
+                }
+                dn
+            } else {
+                String::new()
+            };
+
+            if let Some(drop_fn) = lib.user_handle_drop {
+                (drop_fn)(&mut handle);
+            }
+
+            if let Some(formatted) = format_connected_user(&username, &display_name) {
+                log::info!(
+                    "discord_rpc: connected as {}",
+                    format_user_mention(&formatted)
+                );
+                rustudio_core::rustudio_settings::set_discord_username(&formatted);
+                self.connected_user = Some(formatted);
+            }
+        }
+    }
+
     /// Drives the OAuth2 PKCE + connection state machine, polls `Discord_RunCallbacks`,
     /// and pushes Rich Presence updates once `Discord_Client_GetStatus == 3 (Ready)`.
     pub fn tick(&mut self, enabled: bool, place_name: Option<&str>) {
@@ -870,6 +1042,9 @@ impl DiscordRpc {
             if !self.bootstrapped_tokens {
                 self.bootstrapped_tokens = true;
                 let tokens = rustudio_core::rustudio_settings::discord_tokens();
+                if !tokens.discord_username.is_empty() && self.connected_user.is_none() {
+                    self.connected_user = Some(tokens.discord_username.clone());
+                }
                 let now = unix_now_secs();
                 if is_token_valid(&tokens.discord_access_token, tokens.discord_token_expires_at, now)
                 {
@@ -906,6 +1081,7 @@ impl DiscordRpc {
             };
 
             if let Some(auth_res) = pending_auth {
+                self.auth_started_at = None;
                 match auth_res {
                     Ok((code, redirect_uri)) => {
                         let verifier = self.pending_code_verifier.take().unwrap_or_default();
@@ -931,11 +1107,12 @@ impl DiscordRpc {
                         }
                     }
                     Err(err) => {
-                        self.pending_code_verifier = None;
-                        self.state = AuthState::Error(err);
+                        self.fail_auth(err);
                     }
                 }
             }
+
+            self.check_auth_timeout();
 
             if let Some(token_res) = pending_token {
                 match token_res {
@@ -955,8 +1132,9 @@ impl DiscordRpc {
                     TokenExchangeOutcome::Err(err) => {
                         if self.state == AuthState::RefreshingToken {
                             rustudio_core::rustudio_settings::clear_discord_tokens();
+                            self.connected_user = None;
                         }
-                        self.state = AuthState::Error(err);
+                        self.fail_auth(err);
                     }
                 }
             }
@@ -973,7 +1151,7 @@ impl DiscordRpc {
                         }
                     }
                     Err(err) => {
-                        self.state = AuthState::Error(err);
+                        self.fail_auth(err);
                     }
                 }
             }
@@ -996,16 +1174,30 @@ impl DiscordRpc {
 
             if sdk_status == STATUS_READY {
                 self.state = AuthState::Connected;
+                self.auth_started_at = None;
+                if !self.user_queried {
+                    self.query_current_user();
+                }
+                if !self.notified_connected {
+                    self.notified_connected = true;
+                    let msg = match self.connected_user.as_deref().filter(|s| !s.is_empty()) {
+                        Some(u) => format!("Connected to Discord as {}", format_user_mention(u)),
+                        None => "Connected to Discord".to_string(),
+                    };
+                    self.push_notice(false, msg);
+                }
             } else if matches!(sdk_status, STATUS_CONNECTING | STATUS_CONNECTED | STATUS_RECONNECTING | STATUS_HTTP_WAIT)
                 && !matches!(self.state, AuthState::Authorizing | AuthState::ExchangingToken | AuthState::RefreshingToken | AuthState::UpdatingToken)
             {
                 self.state = AuthState::Connecting;
             } else if sdk_status == STATUS_DISCONNECTED && self.state == AuthState::Connected {
                 self.active = false;
-                self.state = match last_sdk_err {
-                    Some(err) => AuthState::Error(err),
-                    None => AuthState::NotConnected,
-                };
+                self.user_queried = false;
+                self.notified_connected = false;
+                match last_sdk_err {
+                    Some(err) => self.fail_auth(err),
+                    None => self.state = AuthState::NotConnected,
+                }
             }
 
             // Only push Rich Presence once status == 3 (Ready) and outside any retry cooldown.
@@ -1058,6 +1250,7 @@ impl DiscordRpc {
 
         #[cfg(not(target_os = "android"))]
         {
+            self.check_auth_timeout();
             if !self.active || self.last_details != details || self.last_state != state {
                 self.last_details = details;
                 self.last_state = state;
@@ -1075,7 +1268,17 @@ impl DiscordRpc {
         self.last_state.clear();
         self.bootstrapped_tokens = false;
         self.pending_code_verifier = None;
+        self.user_queried = false;
+        self.notified_connected = false;
+        self.auth_started_at = None;
         self.state = AuthState::NotConnected;
+        if let Ok(mut st) = self.shared.lock() {
+            st.pending_auth = None;
+            st.pending_token = None;
+            st.pending_update_token = None;
+            st.rp_failed = false;
+            st.last_sdk_error = None;
+        }
         #[cfg(target_os = "android")]
         if let (Some(lib), Some(client)) = (self.lib.as_ref(), self.client.as_mut()) {
             unsafe {
@@ -1157,5 +1360,86 @@ mod tests {
         rpc.clear();
         assert_eq!(rpc.status_label(), "Not connected");
         assert!(!rpc.active);
+    }
+
+    #[test]
+    fn format_connected_user_and_status_label() {
+        assert_eq!(format_connected_user("", ""), None);
+        assert_eq!(format_connected_user("alice", ""), Some("alice".to_string()));
+        assert_eq!(format_connected_user("@alice", "Alice"), Some("alice".to_string()));
+        assert_eq!(
+            format_connected_user("alice", "Alice Dev"),
+            Some("Alice Dev (@alice)".to_string())
+        );
+        assert_eq!(format_connected_user("", "Alice Dev"), Some("Alice Dev".to_string()));
+
+        let mut rpc = DiscordRpc::default();
+        rpc.state = AuthState::Connected;
+        assert_eq!(rpc.status_label(), "Connected");
+        assert_eq!(rpc.connected_username(), None);
+
+        rpc.connected_user = Some("alice".to_string());
+        assert_eq!(rpc.connected_username(), Some("alice"));
+        assert_eq!(rpc.status_label(), "Connected as @alice");
+
+        rpc.connected_user = Some("Alice Dev (@alice)".to_string());
+        assert_eq!(rpc.status_label(), "Connected as Alice Dev (@alice)");
+    }
+
+    #[test]
+    fn auth_timeout_emits_error_notice_and_flags_missing_tokens() {
+        rustudio_core::rustudio_settings::clear_discord_tokens();
+
+        let mut rpc = DiscordRpc::default();
+        rpc.begin_authorize();
+        assert_eq!(rpc.state, AuthState::Authorizing);
+        assert!(rpc.take_notice().is_none());
+        assert!(!rpc.auth_failed_without_tokens());
+
+        // Simulate elapsed time past AUTH_TIMEOUT.
+        rpc.auth_started_at = Some(Instant::now() - AUTH_TIMEOUT - Duration::from_secs(1));
+        rpc.tick(true, Some("TestPlace"));
+
+        assert_eq!(
+            rpc.state,
+            AuthState::Error("Authorization timed out or was cancelled".to_string())
+        );
+        assert!(rpc.auth_failed_without_tokens());
+        assert_eq!(
+            rpc.take_notice(),
+            Some((
+                true,
+                "Discord connection failed: Authorization timed out or was cancelled".to_string()
+            ))
+        );
+        // Notice queue is one-shot.
+        assert!(rpc.take_notice().is_none());
+
+        // If tokens exist, auth_failed_without_tokens returns false.
+        rustudio_core::rustudio_settings::set_discord_tokens("acc", "ref", 9_999_999_999);
+        assert!(!rpc.auth_failed_without_tokens());
+        rustudio_core::rustudio_settings::clear_discord_tokens();
+    }
+
+    #[test]
+    fn disconnect_clears_tokens_username_and_resets_state() {
+        rustudio_core::rustudio_settings::set_discord_tokens("acc", "ref", 9_999_999_999);
+        rustudio_core::rustudio_settings::set_discord_username("alice");
+
+        let mut rpc = DiscordRpc::default();
+        rpc.state = AuthState::Connected;
+        rpc.connected_user = Some("alice".to_string());
+        rpc.active = true;
+
+        rpc.disconnect();
+
+        assert_eq!(rpc.state, AuthState::NotConnected);
+        assert_eq!(rpc.connected_username(), None);
+        assert_eq!(rpc.status_label(), "Not connected");
+        assert!(!rpc.active);
+        assert_eq!(
+            rustudio_core::rustudio_settings::discord_tokens(),
+            rustudio_core::rustudio_settings::DiscordTokens::default()
+        );
     }
 }

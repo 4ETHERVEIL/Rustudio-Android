@@ -1483,6 +1483,8 @@ pub struct DiscordTokens {
     pub discord_refresh_token: String,
     #[serde(default)]
     pub discord_token_expires_at: u64,
+    #[serde(default)]
+    pub discord_username: String,
 }
 
 pub fn discord_tokens() -> DiscordTokens {
@@ -1496,6 +1498,9 @@ pub fn discord_tokens() -> DiscordTokens {
         discord_token_expires_at: saved("discord_token_expires_at")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
+        discord_username: saved("discord_username")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
     }
 }
 
@@ -1515,10 +1520,19 @@ pub fn set_discord_tokens(access_token: &str, refresh_token: &str, expires_at: u
     flush();
 }
 
+pub fn set_discord_username(username: &str) {
+    set(
+        "discord_username",
+        (!username.is_empty()).then(|| Value::String(username.to_owned())),
+    );
+    flush();
+}
+
 pub fn clear_discord_tokens() {
     set("discord_access_token", None);
     set("discord_refresh_token", None);
     set("discord_token_expires_at", None);
+    set("discord_username", None);
     flush();
 }
 
@@ -2169,13 +2183,20 @@ mod tests {
         assert!(empty.discord_access_token.is_empty());
         assert!(empty.discord_refresh_token.is_empty());
         assert_eq!(empty.discord_token_expires_at, 0);
+        assert!(empty.discord_username.is_empty());
 
         set_discord_tokens("acc_123", "ref_456", 1_900_000_000);
+        set_discord_username("octocat");
         let loaded = discord_tokens();
         assert_eq!(loaded.discord_access_token, "acc_123");
         assert_eq!(loaded.discord_refresh_token, "ref_456");
         assert_eq!(loaded.discord_token_expires_at, 1_900_000_000);
+        assert_eq!(loaded.discord_username, "octocat");
 
+        set_discord_username("");
+        assert!(discord_tokens().discord_username.is_empty());
+
+        set_discord_username("octocat");
         clear_discord_tokens();
         assert_eq!(discord_tokens(), DiscordTokens::default());
 

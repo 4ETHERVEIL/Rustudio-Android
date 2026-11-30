@@ -121,9 +121,17 @@ impl crate::app::Editor {
         (id == self.game.doc.id || self.game.play_saved_doc().is_some_and(|d| d.id == id)).then_some(live)
     }
 
+    /// True when the Start Page is visible over its placeholder document.
+    pub fn on_start_page(&self) -> bool {
+        self.start.visible && self.game.doc.id == self.start.doc_id
+    }
+
     /// What leaving the open document (closing, quitting, opening another)
     /// needs. See the module comment.
     pub(crate) fn leave_check(&self) -> Leave {
+        if self.on_start_page() {
+            return Leave::Free;
+        }
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         let live = self.live_of_this_document().map(|l| lacking(doc, l));
         let ended = self.cloud.ended_live.as_ref().filter(|e| e.document_id == doc.id);
@@ -221,5 +229,27 @@ mod tests {
     fn ordinary_documents_keep_the_unsaved_prompt() {
         assert_eq!(leave_decision(true, None, None), Leave::Ask { lacking: Vec::new(), note: String::new() });
         assert_eq!(leave_decision(false, None, None), Leave::Free);
+    }
+
+    #[test]
+    fn start_page_leaves_freely_even_when_dirty() {
+        let mut harness = crate::app::Harness::interactive();
+        harness.run.no_ui = true;
+        harness.no_plugins = true;
+        let mut app = crate::app::RustudioApp::new_in(
+            &egui::Context::default(),
+            None,
+            None,
+            None,
+            harness,
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = true;
+        ed.start.doc_id = ed.game.doc.id;
+        ed.game.doc.mark_all();
+        assert!(ed.game.doc.dirty());
+        assert!(ed.on_start_page());
+        assert_eq!(ed.leave_check(), Leave::Free);
     }
 }
