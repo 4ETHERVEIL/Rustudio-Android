@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.0.9-r3 (2026-12-01)
+
+A focused hotfix release over `v1.0.9r2` fixing Toolbox/Asset Manager imports, invisible R6 rig rendering, and Playtest fullscreen movement, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842768`) for seamless in-place upgrades.
+
+### Highlights & Fixes
+- **Playtest Fullscreen Movement Fix**:
+  - Fixed a regression where the `"Opening Play Test…"` modal left `modal_open = true` and stale `mobile_window_rects` active after entering fullscreen Playtest (`play_full_frame`), blocking thumbstick/jump/camera movement until tapping the minimize/window button.
+- **Invisible Toolbox Rig & Model Rendering Fixes**:
+  - Fixed Toolbox-imported R6 rigs (`CharacterMesh` / `SpecialMesh` parts) rendering completely invisible with only a blue selection outline whenever cloud meshes were pending or unavailable — regular `Part` primitives now keep their visible fallback geometry instead of forcing `alpha = 0`.
+  - Fixed `SpecialMesh.MeshType` defaulting to `FileMesh` instead of Roblox's `Head` default.
+  - Added `BodyColors` sibling support for R6/R15 character limb coloring and live scene invalidation.
+  - Filtered invisible helper parts (`HumanoidRootPart`, `alpha <= 0.001`) out of selection outlines when visible parts are selected alongside them.
+- **Toolbox & Asset Manager Import Overhaul**:
+  - Added direct `Document::paste_dom_groups` (and `Color3 <-> Color3uint8` serialization coercion) so Toolbox insertions no longer fail with `"Toolbox failed to encode asset"` or sever cross-group `Ref`s during unnecessary binary round-trips.
+  - Fixed Android touch drag-and-drop from Toolbox into the 3D viewport cancelling and deleting the asset on finger release (`pointer_hover_pos()` fallback to `pointer_latest_pos()` / last drag position).
+  - Fixed scattered/floating placement on multi-service and `Folder`-wrapped Toolbox models (skipping non-Workspace services, `ViewportFrame`/GUI subtrees, and invisible trigger parts in AABB placement; sanitizing stale `WorldPivotData` on nested `Model`s; skipping script subtrees during drag-in).
+  - Fixed raw Mesh (`type_id == 4`) and Image (`type_id == 1`) inserts with proper `CFrame`, `Size`, `MeshContent`/`TextureContent`/`AudioContent`/`VideoContent` twins, automatic raw byte sniffing for Asset Manager in-experience meshes/images/audio, and automatic `acquire_free` for free Creator Store assets and fonts.
+  - Guarded Toolbox cards and audio rows against accidental double-inserts on touch, kept scripted model thumbnails visible with a corner badge, capped the audio preview cache at 12 tracks (fixing playback-hijack races), set `detailed: true` on `develop` fallbacks, and eliminated 2x duplicate Group Inventory HTTP requests in Asset Manager.
+- **3D Model & File Import Polish**:
+  - Fixed OBJ and FBX `Import 3D` writing `Color3` instead of `Color3uint8` on `MeshPart.Color`, upgraded FBX bone parenting to topological multi-pass ordering, removed dead duplicate FBX texture registration, fixed `.mesh` format detection, and surfaced real decode errors in `Insert from File`.
+
 ## v1.0.9-r2 (2026-12-01)
 
 A major stability, 3D import, memory, UI editor, input, and Roblox Studio parity update over `v1.0.9r1`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842767`) for seamless in-place upgrades.

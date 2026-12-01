@@ -254,16 +254,35 @@ pub struct Player {
 }
 
 impl Player {
+    pub const MAX_CACHED_AUDIO: usize = 12;
+
     pub fn position(&self, id: u64) -> f64 {
         match (&self.audio, self.playing) {
             (Some(a), Some(p)) if p == id => a.position(id),
             _ => 0.0,
         }
     }
+    pub fn cache_bytes(&mut self, id: u64, b: Arc<Vec<u8>>) {
+        self.bytes.insert(id, b);
+        while self.bytes.len() > Self::MAX_CACHED_AUDIO {
+            let victim = self
+                .bytes
+                .keys()
+                .copied()
+                .find(|&k| k != id && self.playing != Some(k) && self.loading != Some(k));
+            match victim {
+                Some(k) => {
+                    self.bytes.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
     pub fn stop(&mut self) {
         if let (Some(a), Some(p)) = (self.audio.as_mut(), self.playing.take()) {
             a.stop(p);
         }
+        self.loading = None;
         self.paused = false;
     }
 }
@@ -733,15 +752,22 @@ impl Toolbox {
                 Msg::Insert(r) => ready.push(r),
                 Msg::PreviewModel { id, result } => self.preview.loaded(id, result),
                 Msg::AudioBytes { id, result } => {
-                    if self.player.loading == Some(id) {
+                    let was_loading = self.player.loading == Some(id);
+                    if was_loading {
                         self.player.loading = None;
                     }
                     match result {
                         Ok(b) => {
-                            self.player.bytes.insert(id, b);
-                            self.play(id);
+                            self.player.cache_bytes(id, b);
+                            if was_loading {
+                                self.play(id);
+                            }
                         }
-                        Err(e) => self.player.error = Some((id, e.describe())),
+                        Err(e) => {
+                            if was_loading {
+                                self.player.error = Some((id, e.describe()));
+                            }
+                        }
                     }
                 }
                 Msg::Sent { what, result } => {
@@ -761,6 +787,9 @@ impl Toolbox {
                 a.resume(id);
             }
             self.player.paused = false;
+            return;
+        }
+        if self.player.loading == Some(id) && !self.player.bytes.contains_key(&id) {
             return;
         }
         self.player.stop();

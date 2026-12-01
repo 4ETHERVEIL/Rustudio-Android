@@ -2191,11 +2191,18 @@ impl Editor {
         #[allow(clippy::type_complexity)]
         let mut meshes: rustc_hash::FxHashMap<(usize, usize), (Option<std::sync::Arc<Vec<[Vec3; 3]>>>, Option<std::sync::Arc<rustudio_render::skin::Base>>)> =
             rustc_hash::FxHashMap::default();
+        let any_visible = refs
+            .iter()
+            .any(|r| self.game.scene.get(*r).is_some_and(|sp| sp.draw.alpha > 0.001));
         for r in refs {
             let Some(sp) = self.game.scene.get(*r) else {
                 parts.push(None);
                 continue;
             };
+            if any_visible && sp.draw.alpha <= 0.001 {
+                parts.push(None);
+                continue;
+            }
             let d = self.game.renderer.as_ref().and_then(|renderer| renderer.item_draws(*r))
                 .and_then(|draws| draws.first()).unwrap_or(&sp.draw);
             let (asset, skin) = match &sp.mesh_asset {

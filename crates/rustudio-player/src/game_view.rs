@@ -918,16 +918,31 @@ impl Game {
                     }
                 } else {
                     // No mesh yet (downloading) or none to have (Roblox refused
-                    // the download, or it doesn't parse): Studio draws such a
-                    // part as nothing until its mesh is in (tools/fidelity
-                    // Place B), not a striped box. A pending one is redone when
-                    // it arrives.
+                    // the download, or it doesn't parse): MeshParts have no box
+                    // fallback in Studio, so hide them until their mesh is in.
+                    // Regular Parts (e.g. R6 CharacterMesh limbs or SpecialMesh
+                    // Parts) fall back visibly to their primitive shape while
+                    // pending or if the cloud mesh is unavailable.
                     if matches!(meshes.state(&asset.id), Some(Err(_))) {
                         waiting = false;
                     }
-                    d.alpha = 0.0;
-                    d.placeholder = false;
-                    alpha_forced = true;
+                    let is_mesh_part = self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+                    let has_primitive = matches!(
+                        d.mesh,
+                        rustudio_render::render::MeshKind::Block
+                            | rustudio_render::render::MeshKind::Cylinder
+                            | rustudio_render::render::MeshKind::Ball
+                            | rustudio_render::render::MeshKind::Wedge
+                            | rustudio_render::render::MeshKind::CornerWedge
+                    );
+                    if !is_mesh_part && has_primitive {
+                        d.placeholder = false;
+                        d.alpha = sp.draw.alpha;
+                    } else {
+                        d.alpha = 0.0;
+                        d.placeholder = false;
+                        alpha_forced = true;
+                    }
                 }
             }
             let sd_tex = rustudio_core::bench::scope("sd_texture");

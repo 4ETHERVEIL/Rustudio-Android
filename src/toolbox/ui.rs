@@ -258,7 +258,9 @@ impl Editor {
         let tb = &mut self.toolbox;
         match c {
             Cmd::Insert(id) => {
-                self.toolbox_insert(id, Target::Click);
+                if !self.toolbox.inserts.iter().any(|j| j.id == id) {
+                    self.toolbox_insert(id, Target::Click);
+                }
             }
             Cmd::Open(id) => {
                 tb.want_details(vec![id]);
@@ -1031,7 +1033,7 @@ impl Editor {
         if resp.drag_started() {
             egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(id));
         }
-        if resp.clicked() && !pb.hovered() {
+        if resp.clicked() && !pb.clicked() && !pb.hovered() {
             cmds.push(Cmd::Insert(id));
         }
         if resp.secondary_clicked() {
@@ -1059,7 +1061,7 @@ impl Editor {
     fn store_asset(&mut self, ui: &mut egui::Ui, id: u64, cmds: &mut Vec<Cmd>) {
         let a = self.toolbox.asset(id).cloned().unwrap_or(Asset { id, ..Default::default() });
         let kind = Kind::from_asset_type(a.type_id).unwrap_or(Kind::Model);
-        let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package) && a.type_id != 0;
+        let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package) && a.type_id != 0 && a.type_id != 4;
         if three_d && self.toolbox.preview.wants(id) {
             self.toolbox.preview.start(id);
             self.toolbox.pool.run(move |h| {
@@ -1491,11 +1493,11 @@ impl Editor {
                         let resp = ui.interact(r, ui.id().with(("tbsmall", id)), Sense::click_and_drag());
                         let tr = Rect::from_min_size(r.min, Vec2::splat(cell));
                         ui.painter().rect_filled(tr, 4.0, if resp.hovered() { TILE_HOVER } else { TILE });
+                        self.paint_thumb(ui, id, tr.shrink(3.0), thumbs::SIZE);
                         if kind == Kind::Model && a.has_scripts {
-                            ui.painter().circle_filled(tr.center(), cell * 0.33, Color32::from_rgb(30, 31, 36));
-                            icon(ui.painter(), Rect::from_center_size(tr.center(), Vec2::splat(cell * 0.36)), "code", Color32::WHITE);
-                        } else {
-                            self.paint_thumb(ui, id, tr.shrink(3.0), thumbs::SIZE);
+                            let br = Rect::from_min_size(tr.left_bottom() + Vec2::new(4.0, -20.0), Vec2::splat(16.0));
+                            ui.painter().rect_filled(br, 3.0, Color32::from_black_alpha(170));
+                            icon(ui.painter(), br.shrink(2.0), "code", Color32::WHITE);
                         }
                         let g = clipped(ui, if a.name.is_empty() { "…" } else { &a.name }, FontId::proportional(12.0), LINK, cell, 2);
                         let gh = g.size().y;
