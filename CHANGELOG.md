@@ -18,9 +18,8 @@ A major stability, 3D import, memory, UI editor, input, and Roblox Studio parity
   - Reused per-frame Playtest scratch buffers, patched restyled parts in-place in `Scene::apply()`, and skipped redundant second `physics.sync` passes.
 - **100% Hardened Roblox XML (`.rbxlx` / `.rbxmx`) Loader**:
   - Audited all 28 `rbx_xml 3.0.1` deserializers and hardened `normalize_roblox_xml` to fix `StartElement(Friction)` / `PhysicalProperties` failures, `Content`/`ContentId`, `Font`, `OptionalCoordinateFrame`, all composite/bitflag/sequence/scalar edge cases, unpadded base64, malformed entities, control characters, and strict document structure.
-- **Team Create Sync & Playtest Topbar**:
+- **Team Create Sync Fixes & Failure Dialog**:
   - Fixed Team Create cold-start stalls, skipped non-replicated twins (`ScreenGui.IgnoreGuiInset`, `Lighting.ClockTime`, `MaterialService.Use2022Materials`), deduplicated benign notices, and added an interactive **Sync Warning** modal (**Continue Anyway** / **Retry** / **Cancel**) with a clickable status bar badge.
-  - Restored the Playtest Roblox topbar fallback (**Roblox Menu**, **Chat**, **People / Leaderboard**, **Emotes**) with Android display-cutout safe-inset alignment whenever `CoreGui.TopBarApp` does not visibly render.
 - **Toolbox Group Inventory Fix**:
   - Fixed HTTP 404 (*"This asset doesn't exist or was removed."*) on Group Inventory categories (`Group Audio`, `Group Models`, etc.) by routing through `/toolbox-service/v1/creations/group/{g}/{type}`.
 - **Modal & Floating Window Touch Isolation**:
