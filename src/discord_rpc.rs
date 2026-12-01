@@ -19,6 +19,15 @@ const REPAINT_INTERVAL_ACTIVE: Duration = Duration::from_millis(80);
 const REPAINT_INTERVAL_IDLE: Duration = Duration::from_millis(500);
 const RP_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 
+/// Fast post-connect verification delay: if the initial `UpdateRichPresence` call
+/// right after `STATUS_READY` has not been acknowledged (e.g. silent Gateway drop
+/// before the mobile session finishes binding), re-send after 3s instead of 60s.
+pub const POST_CONNECT_VERIFY_DELAY: Duration = Duration::from_secs(3);
+
+/// Maximum fast unconfirmed verification retries before falling back to the 60s
+/// periodic refresh cadence.
+pub const MAX_UNCONFIRMED_RP_RETRIES: u32 = 2;
+
 /// Re-broadcast cached Rich Presence periodically while Ready so Discord never
 /// drops presence after long idle windows or silent session resets.
 pub const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -787,6 +796,8 @@ pub struct DiscordRpc {
     last_rp_sent: Option<Instant>,
     #[allow(dead_code)]
     last_rp_fail: Option<Instant>,
+    rp_confirmed: bool,
+    unconfirmed_rp_retries: u32,
     consecutive_rp_failures: u32,
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
@@ -829,6 +840,8 @@ impl Default for DiscordRpc {
             last_tick: now,
             last_rp_sent: None,
             last_rp_fail: None,
+            rp_confirmed: false,
+            unconfirmed_rp_retries: 0,
             consecutive_rp_failures: 0,
             reconnect_attempt: 0,
             next_reconnect_at: None,
@@ -905,7 +918,10 @@ impl DiscordRpc {
         if !enabled {
             return None;
         }
-        if self.state.is_busy() {
+        if self.state.is_busy()
+            || !self.bootstrapped_tokens
+            || (self.state == AuthState::Connected && !self.rp_confirmed)
+        {
             Some(REPAINT_INTERVAL_ACTIVE)
         } else if self.state == AuthState::Connected || self.next_reconnect_at.is_some() {
             Some(REPAINT_INTERVAL_IDLE)
@@ -924,6 +940,8 @@ impl DiscordRpc {
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         self.next_reconnect_at = Some(now + delay);
         self.active = false;
+        self.rp_confirmed = false;
+        self.unconfirmed_rp_retries = 0;
         self.needs_presence_repush = true;
         self.state = AuthState::Connecting;
         self.state_entered_at = now;
@@ -1206,8 +1224,10 @@ impl DiscordRpc {
         }
         self.last_tick = now;
 
-        // On first enabled tick, restore persisted OAuth tokens if present.
-        if !self.bootstrapped_tokens {
+        // On first enabled tick with persisted OAuth tokens, restore and connect immediately.
+        // Do not latch `bootstrapped_tokens` when `tokens` are still empty (e.g. before
+        // Android filesDir/settings load completes), so cold start connects as soon as they appear.
+        if !self.bootstrapped_tokens && has_tokens {
             self.bootstrapped_tokens = true;
             if !tokens.discord_username.is_empty() && self.connected_user.is_none() {
                 self.connected_user = Some(tokens.discord_username.clone());
@@ -1257,9 +1277,13 @@ impl DiscordRpc {
         // between ticks) invalidates the remote presence state and requires an immediate re-push.
         if status_transitioned {
             self.active = false;
+            self.rp_confirmed = false;
+            self.unconfirmed_rp_retries = 0;
             self.needs_presence_repush = true;
         }
         if rp_succeeded {
+            self.rp_confirmed = true;
+            self.unconfirmed_rp_retries = 0;
             self.consecutive_rp_failures = 0;
         }
 
@@ -1362,6 +1386,7 @@ impl DiscordRpc {
 
         if rp_failed {
             self.active = false;
+            self.rp_confirmed = false;
             self.needs_presence_repush = true;
             self.last_rp_fail = Some(now);
             self.consecutive_rp_failures = self.consecutive_rp_failures.saturating_add(1);
@@ -1388,6 +1413,8 @@ impl DiscordRpc {
         if sdk_status == STATUS_READY {
             if !in_auth_or_token_op && self.next_reconnect_at.is_none() {
                 if self.state != AuthState::Connected {
+                    self.rp_confirmed = false;
+                    self.unconfirmed_rp_retries = 0;
                     self.needs_presence_repush = true;
                     self.state = AuthState::Connected;
                     self.state_entered_at = now;
@@ -1542,23 +1569,45 @@ impl DiscordRpc {
         let periodic_due = self
             .last_rp_sent
             .map_or(true, |t| now.saturating_duration_since(t) >= PRESENCE_REFRESH_INTERVAL);
+        let unconfirmed_verify_due = self.active
+            && !self.rp_confirmed
+            && self.unconfirmed_rp_retries < MAX_UNCONFIRMED_RP_RETRIES
+            && self
+                .last_rp_sent
+                .is_some_and(|t| now.saturating_duration_since(t) >= POST_CONNECT_VERIFY_DELAY);
+        let has_valid_presence = !details.trim().is_empty() && !state.trim().is_empty();
         if sdk_status == STATUS_READY && cooldown_ok && self.next_reconnect_at.is_none() {
-            if !self.active
-                || self.needs_presence_repush
-                || periodic_due
-                || self.last_details != details
-                || self.last_state != state
-            {
-                self.last_details = details.to_string();
-                self.last_state = state.to_string();
-                self.active = true;
-                self.needs_presence_repush = false;
-                self.last_rp_sent = Some(now);
-                actions.push(SdkAction::PushPresence {
-                    details: details.to_string(),
-                    state: state.to_string(),
-                    start_ms: self.session_start_ms,
-                });
+            if !has_valid_presence {
+                self.needs_presence_repush = true;
+            } else {
+                let primary_push_due = !self.active
+                    || self.needs_presence_repush
+                    || periodic_due
+                    || self.last_details != details
+                    || self.last_state != state;
+                if primary_push_due || unconfirmed_verify_due {
+                    if primary_push_due {
+                        self.unconfirmed_rp_retries = 0;
+                    } else {
+                        self.unconfirmed_rp_retries = self.unconfirmed_rp_retries.saturating_add(1);
+                        log::info!(
+                            "discord_rpc: post-connect verification push #{} (unconfirmed after {}s)",
+                            self.unconfirmed_rp_retries,
+                            POST_CONNECT_VERIFY_DELAY.as_secs()
+                        );
+                    }
+                    self.last_details = details.to_string();
+                    self.last_state = state.to_string();
+                    self.active = true;
+                    self.rp_confirmed = false;
+                    self.needs_presence_repush = false;
+                    self.last_rp_sent = Some(now);
+                    actions.push(SdkAction::PushPresence {
+                        details: details.to_string(),
+                        state: state.to_string(),
+                        start_ms: self.session_start_ms,
+                    });
+                }
             }
         }
 
@@ -1739,6 +1788,8 @@ impl DiscordRpc {
         self.last_state.clear();
         self.last_rp_sent = None;
         self.last_rp_fail = None;
+        self.rp_confirmed = false;
+        self.unconfirmed_rp_retries = 0;
         self.consecutive_rp_failures = 0;
         self.reconnect_attempt = 0;
         self.next_reconnect_at = None;
@@ -2117,6 +2168,8 @@ mod tests {
             }]
         );
 
+        // Simulate SDK ACK for the reconnect push so steady-state periodic refresh is tested.
+        rpc.shared.lock().unwrap().rp_succeeded = true;
         // Periodic refresh after PRESENCE_REFRESH_INTERVAL (60s) -> re-broadcasts presence.
         // Keep last_tick advancing in 5s steps so resume-gap detection does not trigger.
         for step in 1..12 {
@@ -2292,9 +2345,19 @@ mod tests {
         let toks = valid_tokens(unix0);
         rpc.bootstrapped_tokens = true;
 
-        // Connected -> idle repaint interval must stay alive (500ms) when enabled.
+        // Connected (before ACK) -> active repaint interval; after ACK -> idle (500ms).
         let _ = rpc.step_state_machine(
             t0,
+            unix0,
+            STATUS_READY,
+            "Editing City",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.next_repaint_interval(true), Some(REPAINT_INTERVAL_ACTIVE));
+        rpc.shared.lock().unwrap().rp_succeeded = true;
+        let _ = rpc.step_state_machine(
+            t0 + Duration::from_millis(100),
             unix0,
             STATUS_READY,
             "Editing City",
@@ -2360,6 +2423,9 @@ mod tests {
         );
         assert_eq!(rpc.state, AuthState::Connected);
 
+        // Simulate SDK confirming the initial presence push before testing proactive token refresh.
+        rpc.rp_confirmed = true;
+
         // Advance time so token is inside TOKEN_EXPIRY_MARGIN_SECS and TOKEN_CHECK_INTERVAL elapsed.
         let nearing_expiry_toks = rustudio_core::rustudio_settings::DiscordTokens {
             discord_access_token: "access_ok".to_string(),
@@ -2409,5 +2475,145 @@ mod tests {
         assert_eq!(rpc.state, AuthState::Connected);
         assert!(actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
         rustudio_core::rustudio_settings::clear_discord_tokens();
+    }
+
+    #[test]
+    fn cold_start_unconfirmed_presence_retries_fast_at_3s_instead_of_60s() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Initial STATUS_READY push (no ACK arrives — simulates Discord mobile Gateway silent drop).
+        let actions = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
+        assert!(!rpc.rp_confirmed);
+
+        // At +2s (< POST_CONNECT_VERIFY_DELAY): no retry yet.
+        let actions = rpc.step_state_machine(
+            t0 + Duration::from_secs(2),
+            unix0 + 2,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.is_empty());
+
+        // At +3s (POST_CONNECT_VERIFY_DELAY): fast verification push fires automatically!
+        let t_verify = t0 + POST_CONNECT_VERIFY_DELAY;
+        let actions = rpc.step_state_machine(
+            t_verify,
+            unix0 + 3,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(
+            actions,
+            vec![SdkAction::PushPresence {
+                details: "Editing Baseplate".to_string(),
+                state: "RustudioAndroid".to_string(),
+                start_ms: rpc.session_start_ms,
+            }]
+        );
+        assert_eq!(rpc.unconfirmed_rp_retries, 1);
+
+        // Once SDK ACKs the push, no further verification retries fire.
+        rpc.shared.lock().unwrap().rp_succeeded = true;
+        let actions = rpc.step_state_machine(
+            t_verify + Duration::from_secs(4),
+            unix0 + 7,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.is_empty());
+        assert!(rpc.rp_confirmed);
+        assert_eq!(rpc.unconfirmed_rp_retries, 0);
+    }
+
+    #[test]
+    fn cold_start_empty_tokens_does_not_latch_bootstrap_and_connects_when_tokens_appear() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let empty = rustudio_core::rustudio_settings::DiscordTokens::default();
+
+        // First tick before settings/tokens are available: must NOT latch bootstrapped_tokens.
+        let actions = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_DISCONNECTED,
+            "Browsing Start Page",
+            "RustudioAndroid",
+            &empty,
+        );
+        assert!(actions.is_empty());
+        assert!(!rpc.bootstrapped_tokens);
+        assert_eq!(rpc.next_repaint_interval(true), Some(REPAINT_INTERVAL_ACTIVE));
+
+        // Next tick once saved tokens are loaded: immediately emits UpdateToken with zero backoff!
+        let toks = valid_tokens(unix0);
+        let actions = rpc.step_state_machine(
+            t0 + Duration::from_millis(100),
+            unix0,
+            STATUS_DISCONNECTED,
+            "Browsing Start Page",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(rpc.bootstrapped_tokens);
+        assert_eq!(actions, vec![SdkAction::UpdateToken("access_ok".to_string())]);
+        assert_eq!(rpc.connected_username(), Some("alice"));
+    }
+
+    #[test]
+    fn cold_start_empty_details_defers_push_until_non_empty() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // STATUS_READY arrives while details is empty -> must not push empty strings.
+        let actions = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "   ",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(!actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
+        assert!(!rpc.active);
+
+        // Once place details arrive -> immediately pushes presence.
+        let actions = rpc.step_state_machine(
+            t0 + Duration::from_millis(100),
+            unix0,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(
+            actions,
+            vec![SdkAction::PushPresence {
+                details: "Editing Baseplate".to_string(),
+                state: "RustudioAndroid".to_string(),
+                start_ms: rpc.session_start_ms,
+            }]
+        );
     }
 }

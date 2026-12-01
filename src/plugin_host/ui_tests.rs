@@ -234,3 +234,226 @@ fn actions_by_id_or_action_id_and_binding_flags() {
         .collect();
     assert_eq!(bindable, ["Act"], "allowBinding false and AddNewAction actions aren't listed");
 }
+
+
+#[test]
+fn active_plugin_mouse_and_coregui_passthrough_with_3d_target() {
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let part = doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("RightArm")
+            .with_property("Locked", false),
+    );
+    let mut h = PluginHost::default();
+    h.load(src(
+        "AnimPlugin",
+        r#"
+        local CoreGui = game:GetService("CoreGui")
+        local UIS = game:GetService("UserInputService")
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "Eclipse"
+        local full = Instance.new("Frame")
+        full.Name = "Frame"
+        full.Active = false
+        full.BackgroundTransparency = 1
+        full.Size = UDim2.fromScale(1, 1)
+        full.Parent = sg
+        sg.Parent = CoreGui
+
+        plugin:Activate(true)
+        local mouse = plugin:GetMouse()
+        mouse.Button1Down:Connect(function()
+            print("m_down", mouse.Target and mouse.Target.Name, math.floor(mouse.Hit.Position.Z))
+        end)
+        mouse.Move:Connect(function()
+            print("m_move", math.floor(mouse.X), math.floor(mouse.Y))
+        end)
+        mouse.Button1Up:Connect(function()
+            print("m_up")
+        end)
+        UIS.InputBegan:Connect(function(inp, gp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+                print("uis_down", gp, UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+            end
+        end)
+        UIS.InputEnded:Connect(function(inp, gp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+                print("uis_up", gp, UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+            end
+        end)
+        "#,
+    ))
+    .unwrap();
+    frames(&mut h, &mut doc, 2);
+    assert!(h.active_plugin().is_some());
+    assert!(h.active_plugin_exclusive_mouse());
+
+    // Simulate viewport pointer over the 3D part with CoreGui non-Active overlay present.
+    let active_mouse = h.active_mouse().expect("PluginMouse");
+    h.tick_with_pre(&mut doc, 1.0 / 60.0, true, false, |rt| {
+        if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
+            w.input.mouse_xy = [120.0, 80.0];
+            w.input.mouse_ray = (glam::Vec3::new(0.0, 5.0, 10.0), glam::Vec3::NEG_Z);
+            w.input.mouse_target = Some(part);
+            w.input.mouse_hit = Some(rustudio_core::math::Xform {
+                pos: glam::Vec3::new(0.0, 5.0, -4.0),
+                rot: glam::Mat3::IDENTITY,
+            });
+        }
+        crate::plugin_host::api::mouse::set_pointer_in_view(&rt.lua, true);
+        rt.fire(active_mouse, "Move", vec![]);
+        rt.fire(active_mouse, "Button1Down", vec![]);
+        rt.dispatch();
+        let s_begin = rt.lua.create_string("Begin").unwrap();
+        let s_mb1 = rt.lua.create_string("MouseButton1").unwrap();
+        let s_unk = rt.lua.create_string("Unknown").unwrap();
+        rt.spawn_global(
+            "__rs_input_event",
+            vec![
+                mlua::Value::String(s_begin),
+                mlua::Value::String(s_mb1),
+                mlua::Value::String(s_unk),
+                mlua::Value::Number(120.0),
+                mlua::Value::Number(80.0),
+                mlua::Value::Number(0.0),
+                mlua::Value::Number(0.0),
+                mlua::Value::Number(0.0),
+                mlua::Value::Boolean(false),
+            ],
+        );
+        rt.dispatch();
+    });
+    h.tick_with_pre(&mut doc, 1.0 / 60.0, true, false, |rt| {
+        rt.fire(active_mouse, "Button1Up", vec![]);
+        rt.dispatch();
+        let s_end = rt.lua.create_string("End").unwrap();
+        let s_mb1 = rt.lua.create_string("MouseButton1").unwrap();
+        let s_unk = rt.lua.create_string("Unknown").unwrap();
+        rt.spawn_global(
+            "__rs_input_event",
+            vec![
+                mlua::Value::String(s_end),
+                mlua::Value::String(s_mb1),
+                mlua::Value::String(s_unk),
+                mlua::Value::Number(120.0),
+                mlua::Value::Number(80.0),
+                mlua::Value::Number(0.0),
+                mlua::Value::Number(0.0),
+                mlua::Value::Number(0.0),
+                mlua::Value::Boolean(false),
+            ],
+        );
+        rt.dispatch();
+    });
+    let o = out(&mut h);
+    assert!(o.iter().any(|l| l == "m_move 120 80"), "{o:?}");
+    assert!(o.iter().any(|l| l == "m_down RightArm -4"), "{o:?}");
+    assert!(o.iter().any(|l| l == "uis_down false true"), "{o:?}");
+    assert!(o.iter().any(|l| l == "m_up"), "{o:?}");
+    assert!(o.iter().any(|l| l == "uis_up false false"), "{o:?}");
+}
+
+#[test]
+fn handles_and_archandles_adornments_connect_and_fire_drag_events() {
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let _part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Torso"));
+    let mut h = PluginHost::default();
+    h.load(src(
+        "HandlePlugin",
+        r#"
+        local CoreGui = game:GetService("CoreGui")
+        local torso = workspace:WaitForChild("Torso")
+        local mh = Instance.new("Handles")
+        mh.Adornee = torso
+        mh.Parent = CoreGui
+        mh.MouseButton1Down:Connect(function(face) print("h_down", tostring(face)) end)
+        mh.MouseDrag:Connect(function(face, dist) print("h_drag", tostring(face), dist) end)
+        mh.MouseButton1Up:Connect(function(face) print("h_up", tostring(face)) end)
+
+        local ah = Instance.new("ArcHandles")
+        ah.Adornee = torso
+        ah.Parent = CoreGui
+        ah.MouseDrag:Connect(function(axis, angle) print("a_drag", tostring(axis), angle) end)
+
+        local cone = Instance.new("ConeHandleAdornment")
+        cone.Adornee = torso
+        cone.AlwaysOnTop = true
+        cone.Parent = CoreGui
+        print("ready", mh.Adornee == torso, ah.Adornee == torso, cone.Adornee == torso)
+        "#,
+    ))
+    .unwrap();
+    frames(&mut h, &mut doc, 2);
+    let o = out(&mut h);
+    assert!(o.iter().any(|l| l == "ready true true true"), "{o:?}");
+}
+
+#[test]
+fn plugin_touch_hits_3d_target_allows_sky_and_locked_baseplate_look() {
+    let ctx = egui::Context::default();
+    let mut app = crate::app::RustudioApp::new_in(&ctx, None, Some(false), None, crate::app::Harness::interactive(), false);
+    let ed = &mut app.ed;
+    let ws = ed.game.doc.workspace().unwrap();
+    // Baseplate (Locked = true) sits under the camera; unlocked RigPart sits in front of it.
+    let _base = ed.game.doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("Baseplate")
+            .with_property("Locked", true)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(100.0, 2.0, 100.0))
+            .with_property(
+                "CFrame",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(0.0, -5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            ),
+    );
+    let _rig = ed.game.doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("UpperTorso")
+            .with_property("Locked", false)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+            .with_property(
+                "CFrame",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(0.0, 2.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            ),
+    );
+    ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+    ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+    ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+    ed.game.scene.sync(&mut ed.game.doc);
+
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+    // Center of viewport hits unlocked UpperTorso -> 1-finger drag goes to plugin (Primary).
+    assert!(ed.plugin_touch_hits_3d_target(rect, egui::Pos2::new(400.0, 300.0)));
+    // Top-left sky hits nothing -> 1-finger drag orbits/looks camera (Mode::Look).
+    assert!(!ed.plugin_touch_hits_3d_target(rect, egui::Pos2::new(40.0, 40.0)));
+    // Bottom-left hits Locked Baseplate -> 1-finger drag orbits/looks camera (Mode::Look).
+    assert!(!ed.plugin_touch_hits_3d_target(rect, egui::Pos2::new(100.0, 560.0)));
+}
+
+#[test]
+fn eclipse_animator_rbxmx_loads_if_present() {
+    let candidates = [
+        "/working_dir/c_9011c79f826bdb1d/user_uploaded_files/ttl=63d/user_uploaded/Eclipse Animator-v1.0988.rbxmx",
+        "/working_dir/c_b057670275c68050/user_uploaded_files/ttl=63d/user_uploaded/Eclipse Animator-v1.0988.rbxmx",
+    ];
+    let Some(path) = candidates.iter().map(std::path::PathBuf::from).find(|p| p.exists()) else {
+        return;
+    };
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(PluginSource::File(path)).expect("Eclipse Animator .rbxmx loads");
+    frames(&mut h, &mut doc, 5);
+    let logs = h.take_log();
+    let errors: Vec<String> = logs
+        .iter()
+        .filter(|(lvl, _)| *lvl == crate::app::Level::Error)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert!(errors.is_empty(), "Eclipse Animator startup errors: {errors:#?}");
+    let g = ribbon(&h, &doc);
+    assert!(!g.is_empty(), "Eclipse Animator should register a plugin toolbar");
+}

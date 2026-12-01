@@ -466,6 +466,16 @@ impl PluginUi {
         self.text_focus.is_some() || self.core.focus.is_some()
     }
 
+    /// True when the pointer is over an interactive CoreGui object (Active, button, TextBox, etc.).
+    pub(crate) fn core_pointer_over_sink(&self) -> bool {
+        self.core.pointer_over_sink()
+    }
+
+    /// True when a scroll wheel at `p` lands on a CoreGui object that consumes scroll/pointer input.
+    pub(crate) fn core_sinks_wheel_at(&self, p: Pos2) -> bool {
+        self.core.sinks_wheel_at(p)
+    }
+
     /// Clears local TextBox focus across CoreGui and all plugin widget slots
     /// (preserving `focus_events` already queued by Android keyboard dismissal).
     pub fn release_all_text_focus(&mut self) {
@@ -1182,7 +1192,8 @@ impl Editor {
             })
             .or(event_pos)
             .filter(|p| rect.contains(*p));
-        let was_over = self.plugin_ui.view.xy.is_some();
+        let prev_xy = self.plugin_ui.view.xy;
+        let was_over = prev_xy.is_some();
         let now_over = pointer.is_some();
         if was_over != now_over {
             self.plugin_ui.queue.push(In::ViewportHover(now_over));
@@ -1248,15 +1259,23 @@ impl Editor {
         } else {
             false
         };
-        let over_gui = show_gui && pointer.is_some_and(|p| plugin_ui.core.object_at(p).is_some());
+        // Only interactive CoreGui objects (Active, GuiButton, TextBox, ScrollingFrame,
+        // UIDragDetector) sink pointer input; transparent/non-Active CoreGui containers
+        // (e.g. Eclipse Animator's full-screen layout Frame) pass clicks and drags straight
+        // through to 3D models, HandleAdornments, PluginMouse, and UserInputService.
+        let over_gui = show_gui && (gui_took || plugin_ui.core.pointer_over_sink());
+        let wheel_over_gui = show_gui && pointer.is_some_and(|p| plugin_ui.core.sinks_wheel_at(p));
+        let pos_changed = prev_xy != plugin_ui.view.xy && plugin_ui.view.xy.is_some();
         let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
-        // The active plugin's PluginMouse (F57: not over CoreGui GUI).
+        // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
         let (adorn_hot, adorn_handles) = {
             let s = rustudio_engine::gui::share();
             (s.adorn_hot, s.adorn_handles)
         };
-        let mut took = gui_took || (adorn_hot && pointer.is_some());
+        let mut took = gui_took
+            || (over_gui && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
+            || (adorn_hot && pointer.is_some());
         let mut defer_b1_up = false;
         if active && pointer.is_some() && !over_gui {
             let q = &mut self.plugin_ui.queue;
@@ -1274,7 +1293,7 @@ impl Editor {
             // A press on a handle is the handle's: the PluginMouse gets no
             // Button1Down, only the Button1Up (captures/studio-core.txt).
             let handle = adorn_handles;
-            if moved {
+            if moved || pos_changed {
                 q.push(In::Mouse("Move", None));
             }
             let mut saw_b1_down = false;
@@ -1320,10 +1339,12 @@ impl Editor {
                     })
                     .sum()
             });
-            if wheel > 0.0 {
-                self.plugin_ui.queue.push(In::Mouse("WheelForward", None));
-            } else if wheel < 0.0 {
-                self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
+            if !wheel_over_gui {
+                if wheel > 0.0 {
+                    self.plugin_ui.queue.push(In::Mouse("WheelForward", None));
+                } else if wheel < 0.0 {
+                    self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
+                }
             }
             if ctx.input(|i| i.pointer.primary_down()) {
                 took = true;
@@ -1363,13 +1384,20 @@ impl Editor {
                 (i.pointer.delta(), w)
             });
             let gp = over_gui || adorn_handles;
-            if delta != egui::Vec2::ZERO || !was_over {
+            if delta != egui::Vec2::ZERO || !was_over || pos_changed {
+                let d = if delta != egui::Vec2::ZERO {
+                    [delta.x, delta.y]
+                } else if let Some(old) = prev_xy {
+                    [xy[0] - old[0], xy[1] - old[1]]
+                } else {
+                    [0.0, 0.0]
+                };
                 self.plugin_ui.queue.push(In::Uis {
                     state: "Change",
                     uit: "MouseMovement",
                     key: "Unknown".into(),
                     pos: [xy[0], xy[1], 0.0],
-                    delta: [delta.x, delta.y],
+                    delta: d,
                     gp,
                 });
             }
@@ -1405,6 +1433,17 @@ impl Editor {
                     self.plugin_ui
                         .queue
                         .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    if pointer.is_none() {
+                        let last_xy = prev_xy.unwrap_or([0.0, 0.0]);
+                        self.plugin_ui.queue.push(In::Uis {
+                            state: "End",
+                            uit: if i == 0 { "MouseButton1" } else { "MouseButton2" },
+                            key: "Unknown".into(),
+                            pos: [last_xy[0], last_xy[1], 0.0],
+                            delta: [0.0; 2],
+                            gp: false,
+                        });
+                    }
                 }
             }
         }
@@ -2154,6 +2193,91 @@ impl Editor {
             }
         }
         best.map(|(t, r)| (r, t))
+    }
+
+    /// True when a touch landing at `pos` inside `rect` hits an interactive
+    /// plugin target (CoreGui sink, 3D Handles/ArcHandles/HandleAdornment
+    /// including Eclipse Animator's CurrentCamera Axis gizmos, or an unlocked
+    /// 3D part such as a rig body part). Empty sky and locked background parts
+    /// like Baseplate return false so 1-finger drags smoothly orbit/look the
+    /// camera even while an exclusive-mouse plugin is active.
+    pub(crate) fn plugin_touch_hits_3d_target(&self, rect: Rect, pos: Pos2) -> bool {
+        if self.ui.show_gui && self.plugin_ui.core.pointer_over_sink() {
+            return true;
+        }
+        if rustudio_engine::gui::share().adorn_hot {
+            return true;
+        }
+        {
+            let _ch = rustudio_engine::gui::share_channel(1);
+            if rustudio_engine::gui::share().adorn_hot {
+                return true;
+            }
+        }
+        // Check visible HandleAdornments (e.g. Eclipse Animator's 3D Axis move/rotate
+        // gizmos parented under workspace.CurrentCamera or CoreGui) with a generous
+        // touch-friendly screen hit radius so dragging gizmo arrows/rings is effortless.
+        const ADORN_TOUCH_PX: f32 = 32.0;
+        let doc = &self.game.doc;
+        let root = doc.dom.root_ref();
+        for container_name in ["Workspace", "CoreGui"] {
+            let Some(container) = doc.find_child(root, container_name) else {
+                continue;
+            };
+            let mut stack = vec![container];
+            while let Some(r) = stack.pop() {
+                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                let cls = inst.class.as_str();
+                if matches!(
+                    cls,
+                    "BoxHandleAdornment"
+                        | "SphereHandleAdornment"
+                        | "CylinderHandleAdornment"
+                        | "ConeHandleAdornment"
+                        | "LineHandleAdornment"
+                        | "ImageHandleAdornment"
+                        | "Handles"
+                        | "ArcHandles"
+                ) {
+                    let visible = match doc.prop(r, "Visible") {
+                        Some(Variant::Bool(b)) => b,
+                        _ => true,
+                    };
+                    if visible {
+                        let adornee = match doc.prop(r, "Adornee") {
+                            Some(Variant::Ref(a)) if doc.exists(a) => Some(a),
+                            _ => None,
+                        };
+                        let target_ref = adornee.or_else(|| {
+                            let par = inst.parent();
+                            doc.exists(par).then_some(par)
+                        });
+                        if let Some(tr) = target_ref {
+                            if let Some(Variant::CFrame(cf)) = doc.prop(tr, "CFrame") {
+                                    let world_pos = rustudio_core::math::v3(cf.position);
+                                    if let Some(sp) = self.game.cam.project(rect, world_pos) {
+                                        if sp.distance(pos) <= ADORN_TOUCH_PX {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        // Unlocked 3D parts (e.g. character rig limbs/body parts, models) route 1-finger
+        // drags to the active plugin; locked background parts (e.g. Baseplate) fall
+        // through to camera look so users can always look left/right around their scene.
+        let ray = self.game.cam.ray(rect, pos);
+        if let Some((hit_ref, _)) = self.plugin_pick(&ray) {
+            let locked = matches!(doc.prop(hit_ref, "Locked"), Some(Variant::Bool(true)));
+            if !locked {
+                return true;
+            }
+        }
+        false
     }
 }
 

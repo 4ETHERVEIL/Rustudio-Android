@@ -368,6 +368,13 @@ pub struct Editor {
     /// view's Fill the Screen button undoes it. Not saved: the next Play
     /// fills the screen again.
     pub play_full_exit: bool,
+    /// Fullscreen Plugin Mode: hides Studio chrome and built-in panels so the
+    /// 3D viewport, plugin CoreGui UI, and plugin dock widgets get the whole screen.
+    pub plugin_mode: bool,
+    /// Press memory for the floating "Exit Plugin Mode" pill button.
+    pub plugin_mode_exit_pressed: bool,
+    /// Screen rect of the floating "Exit Plugin Mode" pill button (for touch blocking).
+    pub plugin_mode_exit_rect: Option<egui::Rect>,
     /// The open project folder (files are the truth; src/project_sync.rs).
     pub project: Option<crate::project_sync::ProjectState>,
     /// A folder with several project files: (folder, the files) to choose from.
@@ -629,6 +636,9 @@ impl RustudioApp {
             stop_pressed: false,
             full_pressed: false,
             play_full_exit: false,
+            plugin_mode: false,
+            plugin_mode_exit_pressed: false,
+            plugin_mode_exit_rect: None,
             project: None,
             project_choice: None,
             project_export: None,
@@ -5477,6 +5487,10 @@ impl RustudioApp {
             self.watchdog.complete();
             return;
         }
+        if self.ed.plugin_mode && self.ed.game.play.is_none() {
+            self.plugin_mode_frame(ui, &ctx, frame_start, dt);
+            return;
+        }
         #[cfg(target_os = "android")]
         let hide_ribbon_for_kb = {
             let focused_in_ribbon = ctx
@@ -6235,6 +6249,113 @@ impl RustudioApp {
         }
     }
 
+    /// Fullscreen Plugin Mode: hides the menu bar, ribbon, status bar,
+    /// bottom tray, and built-in Studio panels (Explorer, Properties, Toolbox,
+    /// Output, Asset Manager) while keeping the 3D viewport, plugin CoreGui UI,
+    /// open plugin dock widgets, Virtual Mouse, and a floating Exit pill active.
+    fn plugin_mode_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
+        self.ed.ui.viewport_hidden = false;
+        // Seed mobile_window_rects with last frame's plugin dock widgets and
+        // Exit pill so viewport_ui blocks touch/pointer passthrough over them.
+        self.ed.mobile_window_rects.clear();
+        for (_, r) in self.ed.plugin_widget_rects() {
+            self.ed.mobile_window_rects.push(r);
+        }
+        if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
+            self.ed.mobile_window_rects.push(exit_r);
+        }
+        self.ed.mobile_drag_rects.clear();
+        self.ed.game.touch.zones.direct_drag.clear();
+
+        let modal_open = self.is_modal_open(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
+        rustudio_engine::touch_input::set_modal_open(modal_open);
+
+        let mut dock_rect = egui::Rect::NOTHING;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(ui, |ui| {
+                let _p = rustudio_core::bench::scope("viewport");
+                dock_rect = ui.max_rect();
+                self.ed.viewport_ui(ui);
+            });
+
+        // Open plugin DockWidgetPluginGuis over the fullscreen viewport.
+        crate::plugin_host::widgets_ui::set_dock_area(dock_rect);
+        self.ed.plugin_noui_widgets(ctx);
+        self.ed.plugin_drag_tick(ctx);
+        self.ed.plugin_widget_shots(ctx);
+
+        // Floating foreground Exit pill (safely inset inside display cutouts).
+        let exit_clicked = self.ed.plugin_mode_exit_pill(ctx);
+
+        // Refresh mobile_window_rects and Android touch UI zones with this
+        // frame's plugin dock widgets and Exit pill so taps never leak to 3D.
+        self.ed.mobile_window_rects.clear();
+        for (_, r) in self.ed.plugin_widget_rects() {
+            self.ed.mobile_window_rects.push(r);
+            self.ed.game.touch.zones.ui.push(r);
+        }
+        if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
+            self.ed.mobile_window_rects.push(exit_r);
+            self.ed.game.touch.zones.ui.push(exit_r);
+        }
+
+        let ed = &mut self.ed;
+        ed.plugins_ui(ctx);
+        ed.user_screenshot_tick(ctx);
+        rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        ed.confirm_ui(ctx);
+        ed.account_window(ctx);
+        ed.cloud_windows(ctx);
+        ed.mcp_windows(ctx);
+        let _ = ed;
+
+        let end_modal_open = self.is_modal_open(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
+        rustudio_engine::touch_input::set_modal_open(end_modal_open);
+
+        let esc_exit = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !ctx.egui_wants_keyboard_input()
+            && !self.ed.plugin_ui.has_text_focus()
+            && !end_modal_open
+            && !self.ed.plugins.active_plugin_exclusive_mouse();
+        if exit_clicked || esc_exit {
+            self.ed.plugin_mode = false;
+            self.ed.plugin_mode_exit_rect = None;
+            self.ed.plugin_mode_exit_pressed = false;
+            ctx.request_repaint();
+        }
+
+        #[cfg(target_os = "android")]
+        let (vm_kb_open, vm_safe_rect) = (self.keyboard.height(ctx) > 0.0, ctx.content_rect());
+        #[cfg(not(target_os = "android"))]
+        let (vm_kb_open, vm_safe_rect) = (false, ctx.content_rect());
+        self.ed.virtual_mouse.show(ctx, vm_safe_rect, vm_kb_open, &mut self.ed.game.touch.zones);
+
+        self.watchdog.stage("3D view", "harness and screenshot readback");
+        self.finish_frame(ctx, frame_start, dt);
+
+        #[cfg(target_os = "android")]
+        {
+            let textbox = self.ed.textbox_focused();
+            let want = crate::android::keyboard::wanted(ctx, textbox);
+            self.text_bar.end_frame(ctx, &self.keyboard, want);
+            if let Some(sr) = self.text_bar.slider_rect {
+                self.ed.game.touch.zones.direct_drag.push(sr);
+            }
+            self.keyboard.end_frame(ctx, textbox, false);
+            let doing = match &self.ed.game.doc.path {
+                Some(p) => format!(
+                    "editing {}",
+                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                ),
+                None => String::new(),
+            };
+            crate::android::memory::tick(&doing);
+        }
+    }
+
     /// `--no-ui`: the 3D view alone over the whole window, nothing of the
     /// editor built or drawn (no menus, ribbon, dock, Explorer, Properties,
     /// Output, status bar, panel windows or editor shortcuts). In Edit state
@@ -6426,6 +6547,78 @@ impl Editor {
             return true;
         }
         false
+    }
+
+    /// Compact semi-transparent floating "Exit Plugin Mode" pill rendered on
+    /// `egui::Order::Foreground` in the top-right corner, safely inset from
+    /// Android display cutouts / notches so plugin widgets never bury it.
+    pub fn plugin_mode_exit_pill(&mut self, ctx: &egui::Context) -> bool {
+        use egui::{Color32, FontId, Sense, Stroke, Vec2};
+        let [_, raw_t, raw_r, _] = rustudio_engine::runtime::domains::gui_input::device_safe_insets();
+        let win = ctx.viewport_rect();
+        let content = ctx.content_rect();
+        let safe_top = (win.min.y + raw_t - content.min.y).max(0.0);
+        let safe_right = (content.max.x - (win.max.x - raw_r)).max(0.0);
+        let margin_top = 8.0_f32.max(safe_top + 4.0);
+        let margin_right = 10.0_f32.max(safe_right + 4.0);
+
+        let mut hit = false;
+        let area_resp = egui::Area::new(egui::Id::new("plugin_mode_exit_pill"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-margin_right, margin_top))
+            .interactable(true)
+            .show(ctx, |ui| {
+                let label = "Exit Plugin Mode";
+                let font = FontId::proportional(12.5);
+                let text_w = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().x
+                });
+                let pill_size = Vec2::new((text_w + 38.0).max(128.0), 30.0);
+                let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
+                let resp = resp.on_hover_text("Return to Rustudio GUI (Esc)");
+                let radius = pill_size.y * 0.5;
+                let down_on = resp.is_pointer_button_down_on();
+                let bg = if down_on {
+                    Color32::from_rgba_unmultiplied(45, 50, 62, 230)
+                } else if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(34, 38, 48, 218)
+                } else {
+                    Color32::from_rgba_unmultiplied(20, 22, 28, 192)
+                };
+                let p = ui.painter();
+                p.rect_filled(r, radius, bg);
+                p.rect_stroke(
+                    r,
+                    radius,
+                    Stroke::new(1.0, Color32::from_white_alpha(64)),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_r = egui::Rect::from_center_size(
+                    egui::pos2(r.min.x + 17.0, r.center().y),
+                    Vec2::splat(14.0),
+                );
+                rustudio_engine::ti::paint(p, icon_r, "arrows-minimize", Color32::from_rgb(235, 240, 250));
+                p.text(
+                    egui::pos2(r.min.x + 29.0, r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    font,
+                    Color32::from_rgb(240, 244, 252),
+                );
+
+                // Match play_top_right_button's touch-tolerant press/release so
+                // slow frames or resting fingers on Android always exit cleanly.
+                let (released, at) = ui.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
+                let let_go = released && self.plugin_mode_exit_pressed && at.is_some_and(|pt| r.contains(pt));
+                self.plugin_mode_exit_pressed = down_on
+                    || (self.plugin_mode_exit_pressed && !released && ui.input(|i| i.pointer.any_down()));
+                if resp.clicked() || let_go {
+                    self.plugin_mode_exit_pressed = false;
+                    hit = true;
+                }
+            });
+        self.plugin_mode_exit_rect = Some(area_resp.response.rect);
+        hit
     }
 
     pub fn finish_run(&mut self, ctx: &egui::Context, reason: &str) {

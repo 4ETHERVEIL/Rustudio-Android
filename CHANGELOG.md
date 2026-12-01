@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.0.9-r5 (2026-12-01)
+
+A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliability & Discord RPC** update over `v1.0.9r4`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842770`) for seamless in-place upgrades.
+
+### Highlights & Fixes
+- **New Roblox Studio Luau Language & Scripting Updates (Oct–Nov 2026)**:
+  - **`if local` / `if const` & `while local` / `while const`**: Enabled Luau's native `LuauExperimentalIfLocalSyntax` and `DebugLuauWhileLocalSyntax` flags in `luau_flags()` for `if local`, `elseif local`, `if const`, `if local ... then ... else ...` expressions, and `while local` / `while const` loops with per-iteration closure capture.
+  - **Luau Modularity (`export` Values & Cyclic `require`s)**: Enabled `LuauExportValueSyntax`, `LuauOptimizeExportTable`, and `LuauExportedTypesParticipateInScc` (`export local`, `export const`, `export function`, frozen export tables), and added cyclic `require()` placeholder/freeze support for mutually dependent `export` modules (raising clear cyclic errors if an uninitialized field is accessed early or if a non-`export` module participates in a cycle).
+  - **New Roblox Studio APIs**: Added WCAG 2.1 `Color3:GetLuminance()`, `Color3:GetContrastRatio(other)`, and `Color3:GetContrastingColor(...)` methods plus read-only `game.ServerRegion`.
+  - **Script Editor & IntelliSense**: Added syntax highlighting, auto-close, and scope-aware type inference (with `T? -> T` optional narrowing) for `const`, `export`, `if local`/`if const`, and `while local`/`while const`; added `require(...)` completion for `export` module members with cycle guards; added `Color3` contrast/luminance and `game.ServerRegion` completions.
+- **Plugin Freedom, 3D Model Interaction & Eclipse Animator Compatibility**:
+  - **Camera Look / Orbit Unblocked**: Removed the blanket `active_plugin_exclusive_mouse` block on viewport camera look, zoom, and orbit; on Android, 1-finger drags on empty sky or locked background parts (such as `Baseplate`) freely orbit/look around while drags on unlocked rig body parts, 3D `Handles`/`ArcHandles`/`HandleAdornment` gizmos (including Eclipse Animator's `CurrentCamera` Axis gizmos with a 32px touch hit radius), or interactive `CoreGui` controls drive the plugin.
+  - **`CoreGui` Passthrough & Touch Delivery**: Switched plugin `CoreGui` hit-testing to `pointer_over_sink()` so full-screen transparent `Active = false` plugin containers (like Eclipse Animator's layout root) no longer swallow 3D clicks or set `gameProcessed = true`; ensured `PluginMouse.Move` / `UserInputService.InputChanged` fire on Android touch frames and `InputEnded` always fires on lift/out-of-bounds release.
+- **Fullscreen Plugin Mode**:
+  - Added a 1-tap **Plugin Mode** toggle in the **Plugins** ribbon tab and top quick bar that hides all Studio chrome and built-in panels to give the 3D viewport, plugin `CoreGui`, and plugin dock widgets the entire screen (respecting Android display cutouts), with a guaranteed floating **"Exit Plugin Mode"** pill button to restore the full Rustudio GUI.
+- **Editor Button & Dropdown Touch Responsiveness**:
+  - Fixed long-session touch degradation where dropped Android `TouchPhase::End`/`Cancel` events leaked orphaned touch IDs in `touch_input` / `touch_gestures` and blocked future button taps; stopped `Event::PointerGone` from being swallowed; aligned UI tap slop (`12pt`, `16pt` when popups/dropdowns are open) with Android's `max_click_dist`; stopped floating mobile windows from stealing z-order focus over open dropdown menus and cleared stale `title_press` state.
+- **Discord Rich Presence Cold-Start Reliability**:
+  - Fixed cold-start cases where Discord status stayed blank until app restart by adding ACK tracking with a 3s post-connect verification retry (instead of waiting 60s), deferring `bootstrapped_tokens` latching until tokens are loaded, and deferring presence pushes while place details are blank.
+
 ## v1.0.9-r4 (2026-12-01)
 
 A comprehensive **Properties Panel & Roblox Studio Parity** update over `v1.0.9r3`, fixing `Model.Scale`, `PivotOffset`, `WorldPivot`, `Origin`, Android property sliders, `Attachment`/`Bone` world properties, and compound property editors — packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842769`) for seamless in-place upgrades.

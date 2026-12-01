@@ -53,7 +53,7 @@ pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, e
 fn ribbon_icon_color(icon: &str) -> Color32 {
     let rgb = match icon {
         "cube" | "circle-dot" | "link" | "link-plus" | "sparkles" => [183, 135, 242],
-        "mountain" => [89, 210, 190],
+        "mountain" | "arrows-maximize" => [89, 210, 190],
         "user-plus" | "user-cog" | "accessible" | "hanger" | "shirt" | "checklist" |
         "movie" | "chart-line" => [255, 160, 35],
         "app-window" | "square" | "typography" | "click" | "forms" | "border-corner-rounded" |
@@ -155,6 +155,27 @@ impl Editor {
             self.ui_rects.insert("test.device_simulator", dev_resp.rect);
             if dev_enabled && dev_resp.clicked() {
                 rustudio_engine::gui::Gui::toggle_device_emulator();
+            }
+            let pm_enabled = mode.is_none();
+            let pm_color = if self.plugin_mode && pm_enabled { theme::ACCENT } else { theme::TEXT };
+            let pm_resp = top_icon(ui, "arrows-maximize", pm_color, pm_enabled).on_hover_text(
+                if self.plugin_mode {
+                    "Plugin Mode: On (click to return to Studio GUI)"
+                } else {
+                    "Plugin Mode: Fullscreen viewport & plugins (hides Studio GUI)"
+                },
+            );
+            if self.plugin_mode && pm_enabled {
+                ui.painter().rect_stroke(
+                    pm_resp.rect,
+                    3.0,
+                    egui::Stroke::new(1.5, theme::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            self.ui_rects.insert("test.plugin_mode", pm_resp.rect);
+            if pm_enabled && pm_resp.clicked() {
+                self.plugin_mode = !self.plugin_mode;
             }
 
             // The tabs, centred like Studio's.
@@ -492,6 +513,13 @@ impl Editor {
                 // Plugins Folder are in the Plugins menu): src/plugin_host/ui_ribbon.rs.
                 RibbonTab::Plugins => {
                     self.rb(ui, "file-import", "Import Plugin", "import_local_plugin", false, a);
+                    let pm_enabled = self.game.play.is_none();
+                    let pm_resp = ribbon_button(ui, "arrows-maximize", "Plugin Mode", self.plugin_mode, pm_enabled)
+                        .on_hover_text("Fullscreen viewport & plugins (hides Studio GUI)");
+                    self.ui_rects.insert("plugins.plugin_mode", pm_resp.rect);
+                    if pm_enabled && pm_resp.clicked() {
+                        self.plugin_mode = !self.plugin_mode;
+                    }
                     divider(ui);
                     self.plugins_ribbon(ui);
                 }

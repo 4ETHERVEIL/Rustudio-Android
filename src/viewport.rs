@@ -1391,7 +1391,7 @@ impl Editor {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && resp.hovered() && notches != 0.0 {
+        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -1403,9 +1403,10 @@ impl Editor {
             let _ = self.game.update_look_grab(&ctx, &resp, Vec2::ZERO);
         }
         if !driving && !modal_open && !press_started_on_overlay && !ui_pointer && !ui_scrolling && (!hover_on_overlay || self.game.look_grab.is_some()) && (!over_selector || self.game.look_grab.is_some()) {
-            let allow_look = !self.plugins.active_plugin_exclusive_mouse()
-                || self.game.look_grab.is_some()
-                || (ctx.input(|i| i.pointer.secondary_down()) && !self.game.touch.any());
+            // Camera look (mouse RMB drag, virtual mouse RMB drag, and Android touch Mode::Look)
+            // must ALWAYS remain available even while a plugin like Eclipse Animator is active.
+            let allow_look = self.game.look_grab.is_some()
+                || !(self.ui.show_gui && self.plugin_ui.core_pointer_over_sink());
             if allow_look {
                 let look = self.game.update_look_grab(&ctx, &resp, delta);
                 if let Some(d) = look {
@@ -1420,7 +1421,7 @@ impl Editor {
             if resp.dragged_by(PointerButton::Middle) {
                 self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
-            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !self.plugins.active_plugin_exclusive_mouse() {
+            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !(self.ui.show_gui && self.plugin_ui.core_pointer_over_sink()) {
                 self.game.cam.orbit(delta.x, delta.y);
             }
         }
@@ -1708,10 +1709,16 @@ impl Editor {
                 direct_drag,
                 stick,
                 jump,
-                handle_hover: hover_handle.is_some() || self.drag.is_some() || rustudio_engine::gui::share().adorn_hot || { let _ch = rustudio_engine::gui::share_channel(1); rustudio_engine::gui::share().adorn_hot },
+                handle_hover: hover_handle.is_some()
+                    || self.drag.is_some()
+                    || rustudio_engine::gui::share().adorn_hot
+                    || { let _ch = rustudio_engine::gui::share_channel(1); rustudio_engine::gui::share().adorn_hot }
+                    || (!driving && self.ui.show_gui && self.plugin_ui.core_pointer_over_sink()),
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
-                plugin_exclusive_mouse: !driving && self.plugins.active_plugin_exclusive_mouse(),
+                plugin_exclusive_mouse: !driving
+                    && self.plugins.active_plugin_exclusive_mouse()
+                    && pointer.is_some_and(|p| self.plugin_touch_hits_3d_target(rect, p)),
                 virtual_mouse_pad: self.game.touch.zones.virtual_mouse_pad,
                 virtual_mouse_pill: self.game.touch.zones.virtual_mouse_pill,
                 frame: self.game.frame_no,

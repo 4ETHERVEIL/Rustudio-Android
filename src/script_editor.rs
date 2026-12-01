@@ -16,7 +16,7 @@ use rustudio_engine::runtime;
 use rustudio_engine::theme;
 
 const KEYWORDS: &[&str] = &[
-    "and", "break", "continue", "do", "else", "elseif", "end", "export", "false", "for",
+    "and", "break", "const", "continue", "do", "else", "elseif", "end", "false", "for",
     "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
     "type", "until", "while",
 ];
@@ -112,9 +112,10 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        // `local function foo(a, b)` or `function foo(a, b)` or `function Mod:Bar(a)`
+        // `export function foo(a, b)`, `local function foo(a, b)`, `function foo(a, b)`, `function Mod:Bar(a)`
         if let Some(rest) = line
-            .strip_prefix("local function ")
+            .strip_prefix("export function ")
+            .or_else(|| line.strip_prefix("local function "))
             .or_else(|| line.strip_prefix("function "))
         {
             let rest = rest.trim_start();
@@ -143,8 +144,16 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
             }
             continue;
         }
-        // `local a, b = ...`
-        if let Some(rest) = line.strip_prefix("local ") {
+        // `if local x = ... then`, `elseif local x = ... then`, `if const x = ... then`,
+        // `elseif const x = ... then`, `while local x = ... do`, `while const x = ... do`
+        if let Some(rest) = line
+            .strip_prefix("if local ")
+            .or_else(|| line.strip_prefix("if const "))
+            .or_else(|| line.strip_prefix("elseif local "))
+            .or_else(|| line.strip_prefix("elseif const "))
+            .or_else(|| line.strip_prefix("while local "))
+            .or_else(|| line.strip_prefix("while const "))
+        {
             let lhs = rest.split('=').next().unwrap_or(rest);
             for var in lhs.split(',') {
                 let name = var.split(':').next().unwrap_or("").trim();
@@ -152,6 +161,42 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
                     && name.chars().all(is_ident_char)
                 {
                     push(name);
+                }
+            }
+            continue;
+        }
+        // `export local a = ...`, `export const A = ...`, `local a, b = ...`, `const a, b = ...`
+        if let Some(rest) = line
+            .strip_prefix("export local ")
+            .or_else(|| line.strip_prefix("export const "))
+            .or_else(|| line.strip_prefix("local "))
+            .or_else(|| line.strip_prefix("const "))
+        {
+            let lhs = rest.split('=').next().unwrap_or(rest);
+            for var in lhs.split(',') {
+                let name = var.split(':').next().unwrap_or("").trim();
+                if name.chars().next().is_some_and(is_ident_start)
+                    && name.chars().all(is_ident_char)
+                {
+                    push(name);
+                }
+            }
+            // Also scrape inline `if local x = ... then` / `if const x = ... then` expressions on RHS.
+            if let Some((_, rhs)) = rest.split_once('=') {
+                let rhs = rhs.trim();
+                if let Some(cond_rest) = rhs
+                    .strip_prefix("if local ")
+                    .or_else(|| rhs.strip_prefix("if const "))
+                {
+                    let inner_lhs = cond_rest.split('=').next().unwrap_or(cond_rest);
+                    for var in inner_lhs.split(',') {
+                        let name = var.split(':').next().unwrap_or("").trim();
+                        if name.chars().next().is_some_and(is_ident_start)
+                            && name.chars().all(is_ident_char)
+                        {
+                            push(name);
+                        }
+                    }
                 }
             }
             continue;
@@ -294,20 +339,36 @@ fn line_block_closer(raw_line: &str) -> Option<&'static str> {
 fn block_balance(src: &str) -> (isize, isize) {
     let mut end_bal: isize = 0;
     let mut repeat_bal: isize = 0;
+    let mut prev_sig: Option<(Tok, &str)> = None;
     for (range, tok) in tokenize(src) {
-        if tok != Tok::Keyword {
+        let text = &src[range];
+        if tok == Tok::Comment || (tok == Tok::Plain && text.trim().is_empty()) {
             continue;
         }
-        match &src[range] {
-            // In Luau: `if ... then`, `for ... do`, `while ... do`, bare `do`,
-            // and `function ...` each close with `end`. Counting `do` covers
-            // `for`, `while`, and bare `do` without double-counting.
-            "if" | "do" | "function" => end_bal += 1,
-            "end" => end_bal -= 1,
-            "repeat" => repeat_bal += 1,
-            "until" => repeat_bal -= 1,
-            _ => {}
+        if tok == Tok::Keyword {
+            match text {
+                // In Luau: `if ... then`, `for ... do`, `while ... do`, bare `do`,
+                // and `function ...` each close with `end`. Counting `do` covers
+                // `for`, `while`, and bare `do` without double-counting.
+                // Skip `if` expressions (preceded by `=`, `(`, `,`, `{`, `return`, `and`, `or`, `not`, etc.).
+                "if" => {
+                    let is_if_expr = matches!(
+                        prev_sig,
+                        Some((Tok::Op, "=" | "(" | "," | "{" | "[" | "+" | "-" | "*" | "/" | ".."))
+                            | Some((Tok::Keyword, "return" | "and" | "or" | "not"))
+                    );
+                    if !is_if_expr {
+                        end_bal += 1;
+                    }
+                }
+                "do" | "function" => end_bal += 1,
+                "end" => end_bal -= 1,
+                "repeat" => repeat_bal += 1,
+                "until" => repeat_bal -= 1,
+                _ => {}
+            }
         }
+        prev_sig = Some((tok, text));
     }
     (end_bal, repeat_bal)
 }
@@ -499,8 +560,15 @@ fn tokenize(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                 i += 1;
             }
             let word = &src[start..i];
-            let after_dot = start > 0 && b[start - 1] == b'.' || start > 0 && b[start - 1] == b':';
-            let t = if KEYWORDS.contains(&word) {
+            let after_dot = start > 0 && (b[start - 1] == b'.' || b[start - 1] == b':');
+            let is_export_kw = word == "export" && !after_dot && {
+                let rest = src[i..].trim_start_matches([' ', '\t']);
+                let next_end = rest
+                    .find(|c: char| !is_ident_char(c))
+                    .unwrap_or(rest.len());
+                matches!(&rest[..next_end], "local" | "const" | "function" | "type")
+            };
+            let t = if KEYWORDS.contains(&word) || is_export_kw {
                 Tok::Keyword
             } else if GLOBALS.contains(&word) && !after_dot {
                 Tok::Global
@@ -3030,5 +3098,91 @@ mod tests {
         assert_eq!(tm, "  -- local a = 1\n  -- local b = 2\n  local c = 3");
         let (tm2, _, _) = toggle_comment_lines(&tm, mlo, mhi);
         assert_eq!(tm2, multi);
+    }
+
+    #[test]
+    fn highlights_const_and_contextual_export() {
+        let src = "export const MAX = 10
+export local x = 1
+export function foo()
+end
+export type Foo = number
+local export = 5
+print(m.export)";
+        let toks: Vec<(&str, Tok)> = tokenize(src)
+            .into_iter()
+            .map(|(r, k)| (&src[r], k))
+            .filter(|(s, _)| !s.trim().is_empty())
+            .collect();
+
+        // First 4 `export` occurrences (before const/local/function/type) must be Tok::Keyword.
+        let export_toks: Vec<Tok> = toks
+            .iter()
+            .filter(|(s, _)| *s == "export")
+            .map(|(_, k)| *k)
+            .collect();
+        assert_eq!(
+            export_toks,
+            vec![
+                Tok::Keyword,
+                Tok::Keyword,
+                Tok::Keyword,
+                Tok::Keyword,
+                Tok::Plain,
+                Tok::Plain,
+            ]
+        );
+        assert!(toks.iter().any(|(s, k)| *s == "const" && *k == Tok::Keyword));
+    }
+
+    #[test]
+    fn auto_close_if_local_while_local_and_export_function() {
+        // `if local x = foo() then`
+        let (t, _) = apply_auto_edit(
+            "if local x = foo() then",
+            23,
+            "if local x = foo() then
+",
+            24,
+        )
+        .unwrap();
+        assert_eq!(t, "if local x = foo() then
+    
+end");
+
+        // `elseif local y = bar() then` should NOT insert another `end`
+        assert!(line_block_closer("elseif local y = bar() then").is_none());
+
+        // `while local item = next() do`
+        let (t, _) = apply_auto_edit(
+            "while local item = next() do",
+            28,
+            "while local item = next() do
+",
+            29,
+        )
+        .unwrap();
+        assert_eq!(t, "while local item = next() do
+    
+end");
+
+        // `export function greet(name)`
+        let (t, _) = apply_auto_edit(
+            "export function greet(name)",
+            27,
+            "export function greet(name)
+",
+            28,
+        )
+        .unwrap();
+        assert_eq!(t, "export function greet(name)
+    
+end");
+
+        // `if local` expression should not unbalance block_balance
+        let expr_src = "local v = if local x = opt then x else 0
+if ok then
+end";
+        assert_eq!(block_balance(expr_src), (0, 0));
     }
 }

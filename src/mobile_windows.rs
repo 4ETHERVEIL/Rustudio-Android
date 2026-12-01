@@ -894,7 +894,10 @@ impl MobileWindowManager {
         order.sort_by_key(|&i| (self.windows[i].z_order, i));
 
         let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
         let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let suppress_z_focus = modal_open || popup_open;
 
         let mut actions = Vec::new();
         let mut to_remove: Vec<String> = Vec::new();
@@ -920,19 +923,22 @@ impl MobileWindowManager {
                 .constrain(false)
                 .interactable(!modal_open)
                 .show(ctx, |ui| {
-                    // Only enforce Middle z_order when no modal dialog is open above us.
-                    if !modal_open {
+                    // Only enforce Middle z_order when no modal dialog or dropdown popup is open above us.
+                    if !suppress_z_focus {
                         ui.ctx().move_to_top(ui.layer_id());
                     }
 
                     let (win_rect, _bg_resp) = ui.allocate_exact_size(vis_size, Sense::click_and_drag());
                     let painter = ui.painter().clone();
 
-                    // Promote focus on pointer press anywhere inside the window.
-                    // Because we iterate back-to-front, the topmost window under the
-                    // pointer naturally wins `to_focus`.
-                    if primary_pressed
-                        && pointer_pos.is_some_and(|p| win_rect.contains(p))
+                    // Promote focus on pointer press anywhere inside the window, unless a
+                    // foreground dropdown/popup/modal owns the layer under the pointer.
+                    if !suppress_z_focus
+                        && primary_pressed
+                        && pointer_pos.is_some_and(|p| {
+                            win_rect.contains(p)
+                                && !ctx.layer_id_at(p).is_some_and(|l| l.order > Order::Middle)
+                        })
                     {
                         to_focus = Some(win_id.clone());
                     }
@@ -1313,12 +1319,16 @@ impl MobileWindowManager {
         }
 
         for id in to_minimize {
+            self.title_press.remove(&id);
             if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
                 w.minimized = true;
             }
         }
         for id in to_remove {
             self.close(&id);
+        }
+        if !primary_down {
+            self.title_press.clear();
         }
 
         actions
@@ -1604,5 +1614,56 @@ mod tests {
 
         // Only the expanded Explorer body should render; collapsed Output hides its body.
         assert_eq!(rendered_tabs, vec![Tab::Explorer]);
+    }
+
+    #[test]
+    fn stale_title_press_clears_when_pointer_is_not_down() {
+        let ctx = egui::Context::default();
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        // Simulate an interrupted title-bar press that never received drag_stopped/clicked.
+        mgr.title_press.insert(
+            "explorer".to_string(),
+            TitlePressState {
+                press_origin: Pos2::new(50.0, 50.0),
+                start_window_pos: [10.0, 10.0],
+                accumulated_dist: 42.0,
+                moved_beyond_slop: true,
+            },
+        );
+        assert!(!mgr.title_press.is_empty());
+
+        let input = egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = mgr.show(ui.ctx(), bounds, false, |body_ui, _| {
+                body_ui.label("body");
+            });
+        });
+        out.textures_delta.clear();
+        assert!(mgr.title_press.is_empty(), "stale title_press must clear when pointer is up");
+    }
+
+    #[test]
+    fn minimized_and_closed_windows_leave_no_stale_hit_or_drag_rects() {
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        mgr.open_or_focus(Tab::Properties, "Properties".into(), bounds);
+        assert_eq!(mgr.hit_rects().len(), 2);
+        assert!(!mgr.drag_handle_rects().is_empty());
+
+        // Minimize Explorer -> must disappear from hit_rects and drag_handle_rects.
+        mgr.windows_mut()[0].minimized = true;
+        assert_eq!(mgr.hit_rects().len(), 1);
+        assert_eq!(mgr.minimized_windows().len(), 1);
+
+        // Close Properties -> zero hit_rects and zero drag_handle_rects remain.
+        mgr.close("properties");
+        assert!(mgr.hit_rects().is_empty());
+        assert!(mgr.drag_handle_rects().is_empty());
     }
 }
