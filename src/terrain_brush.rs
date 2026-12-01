@@ -455,31 +455,31 @@ pub fn step(v: &mut Voxels, p: &Params, hit: Vec3, st: &mut StrokeState) -> Opti
                 let (lo, n) = clamp_bounds(pos, r, bh);
                 let geometric = (!p.subtract || !p.ignore_water) && !p.auto_material;
                 if geometric {
-                    match p.shape {
-                        Shape::Sphere => fill_ball(v, pos, r, mat),
+                    let changed = match p.shape {
+                        Shape::Sphere => fill_ball_bounds(v, pos, r, mat),
                         Shape::Cube => {
                             let h = Vec3::new(bs, bh, bs) * 0.5;
-                            v.fill((pos - h).to_array(), (pos + h).to_array(), mat, |c| {
+                            v.fill_returning_bounds((pos - h).to_array(), (pos + h).to_array(), mat, |c| {
                                 let d = (Vec3::from(c) - pos).abs() - h;
                                 d.max(Vec3::ZERO).length() + d.max_element().min(0.0)
-                            });
+                            })
                         }
                         Shape::Cylinder => {
                             if n[0] as f32 * VR <= 2.0 * VR {
-                                fill_ball(v, pos, r, mat);
+                                fill_ball_bounds(v, pos, r, mat)
                             } else {
                                 let hh = bh * 0.5;
-                                v.fill((pos - Vec3::new(r, hh, r)).to_array(), (pos + Vec3::new(r, hh, r)).to_array(), mat, |c| {
+                                v.fill_returning_bounds((pos - Vec3::new(r, hh, r)).to_array(), (pos + Vec3::new(r, hh, r)).to_array(), mat, |c| {
                                     let d = Vec3::from(c) - pos;
                                     let q = glam::Vec2::new(glam::Vec2::new(d.x, d.z).length() - r, d.y.abs() - hh);
                                     q.max(glam::Vec2::ZERO).length() + q.max_element().min(0.0)
-                                });
+                                })
                             }
                         }
+                    };
+                    if let Some((clo, chi)) = changed {
+                        note_box(clo, chi);
                     }
-                    let pad_lo = [lo[0] - 1, lo[1] - 1, lo[2] - 1];
-                    let pad_hi = [lo[0] + n[0], lo[1] + n[1], lo[2] + n[2]];
-                    note_box(pad_lo, pad_hi);
                     continue;
                 }
                 // Voxel path: Auto Material, or Subtract with Ignore Water.
@@ -600,7 +600,12 @@ pub fn step(v: &mut Voxels, p: &Params, hit: Vec3, st: &mut StrokeState) -> Opti
 
 /// Terrain:FillBall (the engine's share rule, `Voxels::fill`).
 pub fn fill_ball(v: &mut Voxels, c: Vec3, r: f32, mat: u8) {
-    v.fill((c - Vec3::splat(r)).to_array(), (c + Vec3::splat(r)).to_array(), mat, |q| (Vec3::from(q) - c).length() - r);
+    fill_ball_bounds(v, c, r, mat);
+}
+
+#[inline]
+fn fill_ball_bounds(v: &mut Voxels, c: Vec3, r: f32, mat: u8) -> Option<([i32; 3], [i32; 3])> {
+    v.fill_returning_bounds((c - Vec3::splat(r)).to_array(), (c + Vec3::splat(r)).to_array(), mat, |q| (Vec3::from(q) - c).length() - r)
 }
 
 const N6: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];

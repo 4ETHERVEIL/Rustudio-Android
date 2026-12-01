@@ -405,16 +405,17 @@ impl Editor {
                     let refs = self.game.doc.paste_dom_groups(dom, groups, &label);
                     if !refs.is_empty() {
                         self.select(refs.clone());
-                        if is_anim_asset {
-                            let clip_r = refs.iter().find_map(|&r| {
-                                self.game.doc.dom.descendants_of(r).find_map(|d| {
-                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
-                                        .then_some(d.referent())
-                                })
-                            });
-                            if let Some(cr) = clip_r {
-                                self.select_imported_clip(cr);
-                            }
+                        // Auto-load into the Animation Editor whenever an inserted Toolbox asset
+                        // contains a KeyframeSequence or CurveAnimation (including Rig+Animation
+                        // bundles like "Best Walk Animation R6" / "Best Run Animation R6").
+                        let clip_r = refs.iter().find_map(|&r| {
+                            self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                    .then_some(d.referent())
+                            })
+                        });
+                        if let Some(cr) = clip_r {
+                            self.select_imported_clip(cr);
                         }
                     }
                     refs

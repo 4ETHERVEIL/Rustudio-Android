@@ -799,7 +799,7 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
         drop(tx);
         // Air is only written over chunks that held terrain before (the
         // rest of the box is Air already); keys are voxel >> 5.
-        let mut held = std::collections::HashSet::new();
+        let mut held = rustc_hash::FxHashSet::default();
         if v.count() > 0 {
             for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
                 for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
@@ -818,7 +818,7 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
             nx: i32,
             rows: Vec<u32>,
             cells: std::vec::IntoIter<(u8, f32)>,
-            held: &'a std::collections::HashSet<[i32; 3]>,
+            held: &'a rustc_hash::FxHashSet<[i32; 3]>,
             xi: i32,
             zi: i32,
             col: usize,
@@ -952,7 +952,7 @@ pub fn import(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], hm: &Image, cm: Opti
     if hm.w == 0 || hm.h == 0 || size.iter().any(|s| *s < 1) {
         return;
     }
-    let mut held = std::collections::HashSet::new();
+    let mut held = rustc_hash::FxHashSet::default();
     if v.count() > 0 {
         for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
             for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
@@ -966,7 +966,7 @@ pub fn import(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], hm: &Image, cm: Opti
     }
     let inv_sx = 1.0 / size[0] as f32;
     let inv_sz = 1.0 / size[2] as f32;
-    let mut writes = Vec::new();
+    let mut writes = Vec::with_capacity((size[0] as usize) * (size[2] as usize) * 4);
     for xi in 0..size[0] {
         let u = (xi as f32 + 0.5) * inv_sx;
         let x = lo[0] + xi;

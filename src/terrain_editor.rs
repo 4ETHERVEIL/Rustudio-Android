@@ -203,7 +203,7 @@ struct RegionDrag {
     sea: bool,
 }
 
-type OrigChunks = std::collections::HashMap<[i32; 3], Option<(Box<[u8]>, Box<[u8]>)>>;
+type OrigChunks = rustc_hash::FxHashMap<[i32; 3], Option<(Box<[u8]>, Box<[u8]>)>>;
 
 /// A brush stroke in progress: the grid before it (for undo), the plane
 /// Plane Lock Auto keeps, Flatten's plane height, incremental per-touched-chunk
@@ -281,6 +281,9 @@ pub struct TerrainEditor {
     pub import_material: u8,
     /// The brush's centre and the surface normal there (last frame).
     pub hover: Option<(Vec3, Vec3)>,
+    /// Cached hover raycast `(doc_rev, ray_origin, ray_dir, ignore_water, ignore_parts, hit)`
+    /// to skip redundant voxel ray marching while pointer and camera are stationary.
+    hover_ray_cache: Option<(u64, [f32; 3], [f32; 3], bool, bool, Option<(Vec3, Vec3)>)>,
     stroke: Option<BrushStroke>,
     pub clipboard: Option<(Region, RegionBox)>,
     lift: Option<Lift>,
@@ -346,6 +349,7 @@ impl Default for TerrainEditor {
             colormap: None,
             import_material: 2,
             hover: None,
+            hover_ray_cache: None,
             stroke: None,
             clipboard: None,
             lift: None,
@@ -750,6 +754,23 @@ impl Editor {
                     return brush::ray_plane(ray.origin, ray.dir, o, n).map(|q| (q, n));
                 }
             }
+            let can_cache = te.stroke.is_none()
+                && self.game.terrain_brushed.is_none()
+                && !self.game.scene.terrain_dirty;
+            let ray_o = ray.origin.to_array();
+            let ray_d = ray.dir.to_array();
+            if can_cache {
+                if let Some((rev, co, cd, ciw, cip, cached_hit)) = te.hover_ray_cache {
+                    if rev == self.game.doc.revision
+                        && co == ray_o
+                        && cd == ray_d
+                        && ciw == te.ignore_water
+                        && cip == te.ignore_parts
+                    {
+                        return cached_hit;
+                    }
+                }
+            }
             let v = self
                 .game
                 .terrain_brushed
@@ -765,9 +786,20 @@ impl Editor {
                     }
                 }
             }
-            best.or_else(|| {
+            let resolved = best.or_else(|| {
                 brush::ray_plane(ray.origin, ray.dir, Vec3::ZERO, Vec3::Y).map(|q| (q, brush::camera_look_plane(look)))
-            })
+            });
+            if can_cache {
+                self.terrain_ed.hover_ray_cache = Some((
+                    self.game.doc.revision,
+                    ray_o,
+                    ray_d,
+                    self.terrain_ed.ignore_water,
+                    self.terrain_ed.ignore_parts,
+                    resolved,
+                ));
+            }
+            resolved
         });
         let hit = hit.map(|(p, n)| (if self.terrain_ed.snap_voxels { brush::snap_to_voxel(p) } else { p }, n));
         self.terrain_ed.hover = hit.map(|(p, n)| (brush::brush_center(p, &params, false), n));
@@ -791,7 +823,7 @@ impl Editor {
             // Incremental copy-on-write chunk snapshot for Draw raycasting:
             // O(1) click latency, only copies chunks touched by the stroke.
             let orig_chunks = (op == BrushOp::Draw && self.terrain_ed.plane_lock == PlaneLock::Off)
-                .then(std::collections::HashMap::new);
+                .then(rustc_hash::FxHashMap::default);
             self.terrain_ed.stroke = Some(BrushStroke {
                 before,
                 plane,
@@ -813,9 +845,19 @@ impl Editor {
                 let steps = if op == BrushOp::Flatten { ticks * brush::FLATTEN_STEPS_PER_FRAME } else { ticks.min(1) };
                 if let Some((id, r, mut v)) = self.game.terrain_drawn.take() {
                     let mut changed: Option<([i32; 3], [i32; 3])> = None;
+                    let mut water = params.material == WATER;
                     for _ in 0..steps {
-                        if let Some(orig) = stroke.orig_chunks.as_mut() {
-                            if let Some((blo, bhi)) = brush::step_bounds(&params, p, &stroke.state) {
+                        let need_bounds = stroke.orig_chunks.is_some() || (!water && !params.ignore_water);
+                        let bounds = if need_bounds {
+                            brush::step_bounds(&params, p, &stroke.state)
+                        } else {
+                            None
+                        };
+                        if let Some((blo, bhi)) = bounds {
+                            if !water && !params.ignore_water && v.has_water_in_box(blo, bhi) {
+                                water = true;
+                            }
+                            if let Some(orig) = stroke.orig_chunks.as_mut() {
                                 for cy in (blo[1] >> 5)..=(bhi[1] >> 5) {
                                     for cz in (blo[2] >> 5)..=(bhi[2] >> 5) {
                                         for cx in (blo[0] >> 5)..=(bhi[0] >> 5) {
@@ -836,7 +878,7 @@ impl Editor {
                     }
                     if let Some((lo, hi)) = changed {
                         stroke.applied = true;
-                        let water = params.material == WATER || !params.ignore_water;
+                        self.terrain_ed.hover_ray_cache = None;
                         self.game.terrain_brushed = Some((v, rustudio_core::terrain::dirty_box(lo, hi), water));
                         self.game.terrain_drawn = Some((id, r, Voxels::empty()));
                         self.game.scene.terrain_dirty = true;
@@ -1320,9 +1362,66 @@ fn ray_voxels_with_orig<'a>(
     let inv_dx = if dir.x.abs() > 1e-7 { 1.0 / dir.x } else { 0.0 };
     let inv_dy = if dir.y.abs() > 1e-7 { 1.0 / dir.y } else { 0.0 };
     let inv_dz = if dir.z.abs() > 1e-7 { 1.0 / dir.z } else { 0.0 };
+    // Intersect ray with conservative world AABB of stored + orig chunks to skip
+    // empty sky / far empty space in O(1).
+    let mut bounds = v.chunk_bounds();
+    if let Some(map) = orig {
+        for (k, saved) in map {
+            if saved.is_some() {
+                bounds = Some(match bounds {
+                    None => (*k, *k),
+                    Some((lo, hi)) => (
+                        [lo[0].min(k[0]), lo[1].min(k[1]), lo[2].min(k[2])],
+                        [hi[0].max(k[0]), hi[1].max(k[1]), hi[2].max(k[2])],
+                    ),
+                });
+            }
+        }
+    }
+    let Some((min_ck, max_ck)) = bounds else {
+        return None;
+    };
+    let aabb_lo = [
+        min_ck[0] as f32 * CHUNK_STUDS,
+        min_ck[1] as f32 * CHUNK_STUDS,
+        min_ck[2] as f32 * CHUNK_STUDS,
+    ];
+    let aabb_hi = [
+        (max_ck[0] + 1) as f32 * CHUNK_STUDS,
+        (max_ck[1] + 1) as f32 * CHUNK_STUDS,
+        (max_ck[2] + 1) as f32 * CHUNK_STUDS,
+    ];
+    let mut t_enter = 0.0f32;
+    let mut t_limit = max;
+    let o_arr = origin.to_array();
+    let d_arr = dir.to_array();
+    let inv_arr = [inv_dx, inv_dy, inv_dz];
+    for a in 0..3 {
+        if d_arr[a].abs() <= 1e-7 {
+            if o_arr[a] < aabb_lo[a] || o_arr[a] >= aabb_hi[a] {
+                return None;
+            }
+        } else {
+            let mut t0 = (aabb_lo[a] - o_arr[a]) * inv_arr[a];
+            let mut t1 = (aabb_hi[a] - o_arr[a]) * inv_arr[a];
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            if t0 > t_enter {
+                t_enter = t0;
+            }
+            if t1 < t_limit {
+                t_limit = t1;
+            }
+            if t_enter > t_limit {
+                return None;
+            }
+        }
+    }
     let mut cached_key: Option<[i32; 3]> = None;
     let mut cached_chunk: Option<(&[u8], &[u8])> = None;
-    let mut t = 0.0f32;
+    let mut t = (t_enter * 2.0).floor() * 0.5;
+    let max = t_limit.min(max);
     while t < max {
         let p = origin + dir * t;
         let vx = (p.x * INV_VOXEL).floor() as i32;
@@ -1333,10 +1432,10 @@ fn ray_voxels_with_orig<'a>(
             cached_key = Some(ck);
             cached_chunk = chunk_at(ck);
         }
-        if let Some((c_mat, c_occ)) = cached_chunk {
+        if let Some((c_mat, _c_occ)) = cached_chunk {
             let li = (vx & 31) as usize | (((vz & 31) as usize) << 5) | (((vy & 31) as usize) << 10);
             let m = c_mat[li];
-            if m != 0 && !(ignore_water && m == WATER) && terrain::occupancy_from_byte(c_occ[li]) > 0.0 {
+            if m != 0 && !(ignore_water && m == WATER) {
                 let e = VOXEL;
                 let g = Vec3::new(
                     occ_at(p - Vec3::X * e) - occ_at(p + Vec3::X * e),

@@ -4955,15 +4955,8 @@ impl RustudioApp {
                     },
                 );
             }
-            if matches!(
-                self.discord_rpc.auth_state(),
-                crate::discord_rpc::AuthState::Authorizing
-                    | crate::discord_rpc::AuthState::ExchangingToken
-                    | crate::discord_rpc::AuthState::RefreshingToken
-                    | crate::discord_rpc::AuthState::UpdatingToken
-                    | crate::discord_rpc::AuthState::Connecting
-            ) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            if let Some(interval) = self.discord_rpc.next_repaint_interval(rpc_enabled) {
+                ctx.request_repaint_after(interval);
             }
             #[cfg(target_os = "android")]
             let ready_for_discord_prompt = !self.bootstrapper.is_active()
