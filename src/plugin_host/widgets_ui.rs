@@ -451,6 +451,9 @@ pub struct PluginUi {
     /// Last non-`None` pointer position (used right after touch `PointerGone`
     /// so `GetRelativeMousePosition()` still resolves the tap location).
     last_pointer_pos: Option<Pos2>,
+    /// Whether `self.core.focus` currently points to a visible, on-screen,
+    /// user-editable TextBox (false for hidden shortcut-capture sinks).
+    core_text_focus_visible: bool,
     /// Set centrally in `plugin_ui_note_open` when Android's soft keyboard
     /// releases a TextBox, consumed by `plugin_widget_ui` to surrender egui focus.
     #[cfg(target_os = "android")]
@@ -460,10 +463,12 @@ pub struct PluginUi {
 impl PluginUi {
     pub fn has_queued_input(&self) -> bool { !self.queue.is_empty() || !self.next_frame_queue.is_empty() }
 
-    /// A plugin GUI's TextBox has the keyboard (the editor's shortcuts and
-    /// camera keys leave it alone).
+    /// A visible, user-editable plugin GUI TextBox has the keyboard (the editor's
+    /// shortcuts, camera keys, and Android soft keyboard follow this). Hidden
+    /// shortcut-capture TextBoxes (e.g. 1x1 transparent focus sinks) return false
+    /// while still receiving hardware keyboard events inside their Gui.
     pub fn has_text_focus(&self) -> bool {
-        self.text_focus.is_some() || self.core.focus.is_some()
+        self.text_focus.is_some() || (self.core.focus.is_some() && self.core_text_focus_visible)
     }
 
     /// True when the pointer is over an interactive CoreGui object (Active, button, TextBox, etc.).
@@ -484,6 +489,7 @@ impl PluginUi {
             s.gui.clear_local_focus();
         }
         self.text_focus = None;
+        self.core_text_focus_visible = false;
     }
 
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
@@ -1135,7 +1141,8 @@ impl Editor {
             slot.focused = false;
             q.push(In::Focus(r, false));
         }
-        if typing {
+        let wants_kbd = typing && slot.gui.focused_textbox_wants_soft_keyboard(doc, Some(rect));
+        if wants_kbd {
             plugin_ui.text_focus = Some(n as u32);
             // (egui's keyboard focus: the editor's shortcuts leave the keys alone)
             resp.request_focus();
@@ -1251,12 +1258,15 @@ impl Editor {
             }
             let gt = plugin_ui.core.input(ctx, resp, rect);
             plugin_ui.core.keyboard(ctx, doc);
+            plugin_ui.core_text_focus_visible =
+                plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
             let events = std::mem::take(&mut plugin_ui.core.events);
             if !events.is_empty() {
                 plugin_ui.queue.push(In::Gui(events));
             }
             gt
         } else {
+            plugin_ui.core_text_focus_visible = false;
             false
         };
         // Only interactive CoreGui objects (Active, GuiButton, TextBox, ScrollingFrame,
@@ -2254,11 +2264,99 @@ impl Editor {
                         });
                         if let Some(tr) = target_ref {
                             if let Some(Variant::CFrame(cf)) = doc.prop(tr, "CFrame") {
-                                    let world_pos = rustudio_core::math::v3(cf.position);
-                                    if let Some(sp) = self.game.cam.project(rect, world_pos) {
-                                        if sp.distance(pos) <= ADORN_TOUCH_PX {
-                                        return true;
+                                let ad_xf = rustudio_core::math::Xform::from_cframe(&cf);
+                                let ad_size = match doc.prop(tr, "Size") {
+                                    Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                                    _ => glam::Vec3::ZERO,
+                                };
+                                let rel = match doc.prop(r, "SizeRelativeOffset") {
+                                    Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                                    _ => glam::Vec3::ZERO,
+                                };
+                                let local = match doc.prop(r, "CFrame") {
+                                    Some(Variant::CFrame(lcf)) => rustudio_core::math::Xform::from_cframe(&lcf),
+                                    _ => rustudio_core::math::Xform {
+                                        pos: glam::Vec3::ZERO,
+                                        rot: glam::Mat3::IDENTITY,
+                                    },
+                                };
+                                let off_xf = rustudio_core::math::Xform {
+                                    pos: ad_xf.apply(ad_size * rel * 0.5),
+                                    rot: ad_xf.rot,
+                                };
+                                let base = rustudio_core::math::Xform {
+                                    pos: off_xf.apply(local.pos),
+                                    rot: off_xf.rot * local.rot,
+                                };
+                                let num_prop = |k: &str, def: f32| match doc.prop(r, k) {
+                                    Some(Variant::Float32(v)) => v,
+                                    Some(Variant::Float64(v)) => v as f32,
+                                    _ => def,
+                                };
+                                let seg_hit = |p0: glam::Vec3, p1: glam::Vec3| -> bool {
+                                    match (self.game.cam.project(rect, p0), self.game.cam.project(rect, p1)) {
+                                        (Some(a), Some(b)) => {
+                                            let ab = b - a;
+                                            let len2 = ab.length_sq();
+                                            let t = if len2 > 1e-4 {
+                                                ((pos - a).dot(ab) / len2).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            (a + ab * t).distance(pos) <= ADORN_TOUCH_PX
+                                        }
+                                        (Some(a), None) => a.distance(pos) <= ADORN_TOUCH_PX,
+                                        (None, Some(b)) => b.distance(pos) <= ADORN_TOUCH_PX,
+                                        (None, None) => false,
                                     }
+                                };
+                                let hit = match cls {
+                                    "ConeHandleAdornment" => {
+                                        let h = num_prop("Height", 1.0);
+                                        seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -h)))
+                                    }
+                                    "CylinderHandleAdornment" => {
+                                        let h = num_prop("Height", 1.0) * 0.5;
+                                        let r_ad = num_prop("Radius", 1.0);
+                                        seg_hit(
+                                            base.apply(glam::Vec3::new(0.0, 0.0, -h)),
+                                            base.apply(glam::Vec3::new(0.0, 0.0, h)),
+                                        ) || seg_hit(
+                                            base.apply(glam::Vec3::new(-r_ad, 0.0, 0.0)),
+                                            base.apply(glam::Vec3::new(r_ad, 0.0, 0.0)),
+                                        ) || seg_hit(
+                                            base.apply(glam::Vec3::new(0.0, -r_ad, 0.0)),
+                                            base.apply(glam::Vec3::new(0.0, r_ad, 0.0)),
+                                        )
+                                    }
+                                    "LineHandleAdornment" => {
+                                        let l = num_prop("Length", 5.0);
+                                        seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -l)))
+                                    }
+                                    "BoxHandleAdornment" => {
+                                        let sz = match doc.prop(r, "Size") {
+                                            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v) * 0.5,
+                                            _ => glam::Vec3::splat(0.5),
+                                        };
+                                        seg_hit(
+                                            base.apply(glam::Vec3::new(0.0, 0.0, -sz.z)),
+                                            base.apply(glam::Vec3::new(0.0, 0.0, sz.z)),
+                                        ) || seg_hit(
+                                            base.apply(glam::Vec3::new(-sz.x, 0.0, 0.0)),
+                                            base.apply(glam::Vec3::new(sz.x, 0.0, 0.0)),
+                                        ) || seg_hit(
+                                            base.apply(glam::Vec3::new(0.0, -sz.y, 0.0)),
+                                            base.apply(glam::Vec3::new(0.0, sz.y, 0.0)),
+                                        )
+                                    }
+                                    _ => self
+                                        .game
+                                        .cam
+                                        .project(rect, base.pos)
+                                        .is_some_and(|sp| sp.distance(pos) <= ADORN_TOUCH_PX),
+                                };
+                                if hit {
+                                    return true;
                                 }
                             }
                         }

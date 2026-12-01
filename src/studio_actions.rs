@@ -225,6 +225,10 @@ impl Editor {
                         && self.ui.anim.mode == crate::studio_panels::anim_editor::AnimViewMode::Graph,
                 ),
             ),
+            "ru_animator" => (
+                true,
+                Some(self.ui.panels_open.contains("Animation Editor") || self.ui.anim.anim_open),
+            ),
             "avatar_setup" => {
                 if self.builtin_tools.plugins_enabled {
                     let s = self.builtin_button_state("AvatarCompatibilityPreviewer", Some("AvatarPreviewer"), Some("previewAvatar"));
@@ -974,6 +978,12 @@ impl Editor {
                     Some(true)
                 };
                 self.ui.anim.mode = crate::studio_panels::anim_editor::AnimViewMode::Graph;
+                self.ui.panel_requests.push((Tab::AnimEditor, want));
+            }
+            "ru_animator" => {
+                let already_open = self.ui.panels_open.iter().any(|&p| p == "Animation Editor");
+                let want = Some(!already_open);
+                self.ui.anim.mode = crate::studio_panels::anim_editor::AnimViewMode::Clip;
                 self.ui.panel_requests.push((Tab::AnimEditor, want));
             }
             "avatar_setup" => {

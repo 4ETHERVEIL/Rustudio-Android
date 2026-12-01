@@ -6,7 +6,7 @@
 //! - Layered Clothing / Wrap Inspector (WrapLayer / WrapTarget inspector & editor)
 //! - UGC Validation (real checks on selected Model/Accessory)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -68,7 +68,42 @@ struct UgcCheckResult {
     level: CheckLevel,
 }
 
-/// Persistent UI and playback state for Animation Editor and Avatar Tools.
+// Eclipse-inspired dark-violet palette for RuANIMATOR
+const ECLIPSE_BG: Color32 = Color32::from_rgb(19, 18, 28);
+const ECLIPSE_HEADER: Color32 = Color32::from_rgb(28, 25, 42);
+const ECLIPSE_TOOLBAR: Color32 = Color32::from_rgb(24, 22, 36);
+const ECLIPSE_ROW_EVEN: Color32 = Color32::from_rgb(23, 22, 34);
+const ECLIPSE_ROW_ODD: Color32 = Color32::from_rgb(29, 27, 42);
+const ECLIPSE_ROW_SEL: Color32 = Color32::from_rgb(56, 42, 92);
+const ECLIPSE_BORDER: Color32 = Color32::from_rgb(54, 48, 78);
+const ECLIPSE_ACCENT: Color32 = Color32::from_rgb(156, 112, 255);
+const ECLIPSE_ACCENT_DARK: Color32 = Color32::from_rgb(46, 33, 78);
+const ECLIPSE_PLAYHEAD: Color32 = Color32::from_rgb(198, 140, 255);
+const ECLIPSE_EVENT_COL: Color32 = Color32::from_rgb(76, 220, 245);
+const ECLIPSE_LOCK_COL: Color32 = Color32::from_rgb(245, 170, 75);
+const ECLIPSE_MUTE_COL: Color32 = Color32::from_rgb(230, 95, 110);
+const ECLIPSE_RECORD_COL: Color32 = Color32::from_rgb(240, 82, 98);
+
+const FPS_OPTIONS: [u32; 3] = [24, 30, 60];
+
+#[derive(Clone)]
+struct KeyframeClipboard {
+    poses: HashMap<String, (Xform, PoseEasingStyle, PoseEasingDirection)>,
+    markers: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+struct GraphDragState {
+    kf_ref: Ref,
+    joint_name: String,
+    channel: usize, // 0..3 = RX,RY,RZ (deg), 3..6 = PX,PY,PZ (studs)
+    orig_time: f32,
+    cur_time: f32,
+    orig_xf: Xform,
+    cur_val: f32,
+}
+
+/// Persistent UI and playback state for Animation Editor (RuANIMATOR) and Avatar Tools.
 pub struct AnimEditorState {
     pub anim_open: bool,
     pub plugin_popup_dismissed: bool,
@@ -90,10 +125,31 @@ pub struct AnimEditorState {
     // Playback state
     pub playing: bool,
     looping: bool,
+    ping_pong: bool,
+    ping_pong_reverse: bool,
     speed: f32,
     time: f32,
     timeline_length: f32,
     last_tick: Option<Instant>,
+
+    // RuANIMATOR Timeline, Pro Toolkit & Mobile UI state
+    fps: u32,
+    snap_frames: bool,
+    auto_key: bool,
+    ruler_in_frames: bool,
+    timeline_zoom: f32,
+    timeline_pan: f32, // 0.0..=1.0 normalized pan offset when zoomed in
+    pose_drawer_open: bool,
+    import_bar_open: bool,
+    collapsed_joints: HashSet<String>,
+    locked_joints: HashSet<String>,
+    muted_joints: HashSet<String>,
+    pose_clipboard: Option<HashMap<String, Xform>>,
+    kf_clipboard: Option<KeyframeClipboard>,
+    adding_marker_inline: bool,
+    editing_marker: Option<(Ref, String, String)>,
+    graph_channels: [bool; 6],
+    graph_drag: Option<GraphDragState>,
 
     // Pose snapshot for restoring rest pose on Stop / Close
     active_pose_rig: Option<Ref>,
@@ -164,10 +220,30 @@ impl Default for AnimEditorState {
 
             playing: false,
             looping: true,
+            ping_pong: false,
+            ping_pong_reverse: false,
             speed: 1.0,
             time: 0.0,
             timeline_length: 2.0,
             last_tick: None,
+
+            fps: 30,
+            snap_frames: true,
+            auto_key: true,
+            ruler_in_frames: true,
+            timeline_zoom: 1.0,
+            timeline_pan: 0.0,
+            pose_drawer_open: !cfg!(target_os = "android"),
+            import_bar_open: false,
+            collapsed_joints: HashSet::new(),
+            locked_joints: HashSet::new(),
+            muted_joints: HashSet::new(),
+            pose_clipboard: None,
+            kf_clipboard: None,
+            adding_marker_inline: false,
+            editing_marker: None,
+            graph_channels: [true, true, true, false, false, false],
+            graph_drag: None,
 
             active_pose_rig: None,
             rest_root: None,
@@ -469,6 +545,17 @@ impl PoseEasingStyle {
             Self::Elastic => "Elastic",
             Self::Bounce => "Bounce",
             Self::CubicV2 => "CubicV2",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            Self::Linear => Color32::from_rgb(235, 195, 78),
+            Self::Constant => Color32::from_rgb(240, 102, 108),
+            Self::Cubic => Color32::from_rgb(104, 190, 255),
+            Self::CubicV2 => Color32::from_rgb(162, 128, 255),
+            Self::Elastic => Color32::from_rgb(94, 230, 156),
+            Self::Bounce => Color32::from_rgb(255, 150, 84),
         }
     }
 
@@ -1340,6 +1427,280 @@ fn cframe_identity() -> CFrame {
 }
 
 // ---------------------------------------------------------------------------
+// RuANIMATOR Pro Helpers (Snapping, Ping-Pong, Mirroring, Hierarchy, Retiming)
+// ---------------------------------------------------------------------------
+
+/// Snaps a timestamp to the nearest frame at `fps` when `snap` is enabled,
+/// or rounds cleanly to 0.01s otherwise.
+fn snap_time_to_fps(time: f32, fps: u32, snap: bool) -> f32 {
+    let t = time.max(0.0);
+    if snap && fps > 0 {
+        let f = (t * fps as f32).round();
+        ((f / fps as f32) * 10000.0).round() / 10000.0
+    } else {
+        (t * 100.0).round() / 100.0
+    }
+}
+
+fn time_to_frame(time: f32, fps: u32) -> i32 {
+    (time.max(0.0) * fps.max(1) as f32).round() as i32
+}
+
+/// Advances playback time with optional looping and ping-pong bounce.
+/// Returns `(new_time, new_reverse_flag, still_playing)`.
+fn advance_playback_time(
+    time: f32,
+    dt: f32,
+    speed: f32,
+    duration: f32,
+    looping: bool,
+    ping_pong: bool,
+    reverse: bool,
+) -> (f32, bool, bool) {
+    let dur = duration.max(1e-4);
+    let step = dt.max(0.0) * speed.max(0.0);
+    if !ping_pong {
+        let next = time + step;
+        if next > dur {
+            if looping {
+                (next % dur, false, true)
+            } else {
+                (dur, false, false)
+            }
+        } else {
+            (next.max(0.0), false, true)
+        }
+    } else {
+        let mut t = time.clamp(0.0, dur);
+        let mut rev = reverse;
+        let mut rem = step;
+        let mut guard = 0;
+        while rem > 1e-6 && guard < 16 {
+            guard += 1;
+            if !rev {
+                let to_end = dur - t;
+                if rem >= to_end {
+                    t = dur;
+                    rem -= to_end;
+                    rev = true;
+                } else {
+                    t += rem;
+                    rem = 0.0;
+                }
+            } else {
+                let to_start = t;
+                if rem >= to_start {
+                    t = 0.0;
+                    rem -= to_start;
+                    if looping {
+                        rev = false;
+                    } else {
+                        return (0.0, false, false);
+                    }
+                } else {
+                    t -= rem;
+                    rem = 0.0;
+                }
+            }
+        }
+        (t.clamp(0.0, dur), rev, true)
+    }
+}
+
+/// Mirrors a joint name between Left and Right across R6, R15, Mixamo, and Blender conventions.
+/// Returns `None` for center/unpaired joints (e.g. `Head`, `Torso`, `HumanoidRootPart`).
+fn mirror_joint_name(name: &str) -> Option<String> {
+    // 1. Word-level Left/Right swap (case-preserving, works for R6, R15, Mixamo)
+    for (a, b) in [("Left", "Right"), ("left", "right"), ("LEFT", "RIGHT")] {
+        if let Some(pos) = name.find(a) {
+            let mut out = String::with_capacity(name.len() + 1);
+            out.push_str(&name[..pos]);
+            out.push_str(b);
+            out.push_str(&name[pos + a.len()..]);
+            return Some(out);
+        }
+        if let Some(pos) = name.find(b) {
+            let mut out = String::with_capacity(name.len());
+            out.push_str(&name[..pos]);
+            out.push_str(a);
+            out.push_str(&name[pos + b.len()..]);
+            return Some(out);
+        }
+    }
+    // 2. Blender / custom suffix conventions (.L/.R, _L/_R, -L/-R, .l/.r, _l/_r, -l/-r)
+    for (a, b) in [
+        (".L", ".R"),
+        ("_L", "_R"),
+        ("-L", "-R"),
+        (".l", ".r"),
+        ("_l", "_r"),
+        ("-l", "-r"),
+    ] {
+        if let Some(stem) = name.strip_suffix(a) {
+            return Some(format!("{stem}{b}"));
+        }
+        if let Some(stem) = name.strip_suffix(b) {
+            return Some(format!("{stem}{a}"));
+        }
+    }
+    // 3. Prefix conventions (L_/R_, L./R., l_/r_)
+    for (a, b) in [("L_", "R_"), ("L.", "R."), ("l_", "r_"), ("l.", "r.")] {
+        if let Some(rest) = name.strip_prefix(a) {
+            return Some(format!("{b}{rest}"));
+        }
+        if let Some(rest) = name.strip_prefix(b) {
+            return Some(format!("{a}{rest}"));
+        }
+    }
+    None
+}
+
+/// Mirrors a local joint `Xform` across the YZ sagittal plane:
+/// negates X translation and negates Y and Z rotation while preserving X pitch rotation.
+fn mirror_xform_lr(xf: Xform) -> Xform {
+    let pos = Vec3::new(-xf.pos.x, xf.pos.y, xf.pos.z);
+    let q = safe_quat_from_mat3(&xf.rot);
+    let mq = Quat::from_xyzw(q.x, -q.y, -q.z, q.w);
+    let mq = if mq.is_finite() && mq.length_squared() > 1e-8 {
+        mq.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    Xform {
+        pos,
+        rot: Mat3::from_quat(mq),
+    }
+}
+
+/// Mirrors an entire pose map Left <-> Right (swapping paired limb names and mirroring transforms).
+fn mirror_pose_map(poses: &HashMap<String, Xform>) -> HashMap<String, Xform> {
+    let mut out = HashMap::with_capacity(poses.len());
+    for (name, xf) in poses {
+        let target = mirror_joint_name(name).unwrap_or_else(|| name.clone());
+        out.insert(target, mirror_xform_lr(*xf));
+    }
+    out
+}
+
+#[derive(Clone)]
+struct JointTreeRow {
+    joint_idx: usize,
+    depth: usize,
+    has_children: bool,
+}
+
+/// Builds a depth-first parent->child hierarchy for R6, R15, and Bone rigs,
+/// honoring `collapsed` joint names.
+fn build_joint_tree(joints: &[RigJointInfo], collapsed: &HashSet<String>) -> Vec<JointTreeRow> {
+    if joints.is_empty() {
+        return Vec::new();
+    }
+    let name_to_idx: HashMap<&str, usize> = joints
+        .iter()
+        .enumerate()
+        .map(|(i, j)| (j.part1_name.as_str(), i))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        if let Some(&parent_idx) = name_to_idx.get(j.part0_name.as_str()) {
+            if parent_idx != i {
+                children[parent_idx].push(i);
+                continue;
+            }
+        }
+        roots.push(i);
+    }
+
+    fn dfs(
+        idx: usize,
+        depth: usize,
+        joints: &[RigJointInfo],
+        children: &[Vec<usize>],
+        collapsed: &HashSet<String>,
+        visited: &mut [bool],
+        out: &mut Vec<JointTreeRow>,
+    ) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        let has_children = !children[idx].is_empty();
+        out.push(JointTreeRow {
+            joint_idx: idx,
+            depth,
+            has_children,
+        });
+        if has_children && !collapsed.contains(&joints[idx].part1_name) {
+            for &ch in &children[idx] {
+                dfs(ch, depth + 1, joints, children, collapsed, visited, out);
+            }
+        }
+    }
+
+    let mut visited = vec![false; joints.len()];
+    let mut out = Vec::with_capacity(joints.len());
+    for r in roots {
+        dfs(r, 0, joints, &children, collapsed, &mut visited, &mut out);
+    }
+    // Include any cyclic/orphan joints safely
+    for i in 0..joints.len() {
+        if !visited[i] {
+            dfs(i, 0, joints, &children, collapsed, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
+/// Retimes a `Keyframe` instance in `doc` with optional FPS snapping and returns the final timestamp.
+#[allow(dead_code)]
+fn retime_keyframe_in_doc(
+    doc: &mut Document,
+    kf_r: Ref,
+    new_time: f32,
+    fps: u32,
+    snap: bool,
+) -> f32 {
+    let snapped = snap_time_to_fps(new_time.max(0.0), fps, snap);
+    if doc.exists(kf_r) {
+        doc.set_props(
+            "Retime Keyframe",
+            vec![(kf_r, ustr("Time"), Variant::Float32(snapped))],
+            None,
+        );
+    }
+    snapped
+}
+
+/// Reverses all `Keyframe` timestamps in a `KeyframeSequence` around its max duration
+/// in a single atomic undo step. Returns `true` if reversed.
+fn reverse_clip_in_doc(doc: &mut Document, clip_r: Ref) -> bool {
+    if doc.class_of(clip_r).as_deref() != Some("KeyframeSequence") {
+        return false;
+    }
+    let kfs = read_keyframes(doc, clip_r);
+    if kfs.len() < 2 {
+        return false;
+    }
+    let max_t = clip_duration(&kfs);
+    if max_t <= 1e-5 {
+        return false;
+    }
+    let mut edits = Vec::with_capacity(kfs.len());
+    for kf in &kfs {
+        if kf.kf_ref.is_some() {
+            let rev_t = (((max_t - kf.time).max(0.0)) * 10000.0).round() / 10000.0;
+            edits.push((kf.kf_ref, ustr("Time"), Variant::Float32(rev_t)));
+        }
+    }
+    if edits.is_empty() {
+        return false;
+    }
+    doc.set_props("Reverse Animation Clip", edits, None);
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Editor Integration Methods
 // ---------------------------------------------------------------------------
 
@@ -1598,7 +1959,7 @@ impl Editor {
     /// Commits a clean undo step for a 3D joint gizmo pose edit, auto-creating a default clip
     /// if `clip_ref` is `None` so the rig is never permanently corrupted.
     pub(crate) fn commit_joint_pose_edit(&mut self, rig_r: Ref, joint_name: &str, xf: Xform) {
-        if !self.game.doc.exists(rig_r) {
+        if !self.game.doc.exists(rig_r) || self.ui.anim.locked_joints.contains(joint_name) {
             return;
         }
         if self.ui.anim.clip_ref.is_none_or(|c| !self.game.doc.exists(c)) {
@@ -1607,11 +1968,16 @@ impl Editor {
         let Some(clip_r) = self.ui.anim.clip_ref else {
             return;
         };
-        let t = (self.ui.anim.time * 100.0).round() / 100.0;
-        self.write_joint_pose_inner(clip_r, t, joint_name, xf, false);
+        if self.ui.anim.auto_key {
+            let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+            self.write_joint_pose_inner(clip_r, t, joint_name, xf, false);
+            self.ui.anim.selected_kf_time = Some(t);
+        }
         self.ui.anim.selected_joint = Some(joint_name.to_string());
         self.ui.anim.pose_euler_cache = None;
-        self.apply_live_pose(rig_r, clip_r);
+        if self.ui.anim.auto_key {
+            self.apply_live_pose(rig_r, clip_r);
+        }
     }
 
     /// Fits the timeline length to `clip_r`'s actual duration (so short 0.60s loops
@@ -1706,12 +2072,19 @@ impl Editor {
                 .get_by_ref(j.part1)
                 .map(|i| i.name.as_str())
                 .unwrap_or("");
-            let xf = lookup_joint_value(&evaluated, p1_name, Some(j.name.as_str()))
-                .copied()
-                .unwrap_or(Xform {
+            let xf = if self.ui.anim.muted_joints.contains(p1_name) {
+                Xform {
                     pos: Vec3::ZERO,
                     rot: Mat3::IDENTITY,
-                });
+                }
+            } else {
+                lookup_joint_value(&evaluated, p1_name, Some(j.name.as_str()))
+                    .copied()
+                    .unwrap_or(Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    })
+            };
             transforms.insert(j.motor, xf);
             self.game
                 .doc
@@ -1735,12 +2108,19 @@ impl Editor {
             .map(|j| (j.motor, j.part1_name))
             .collect();
         for (bone_r, bone_name) in bone_joints {
-            let xf = lookup_joint_value(&evaluated, &bone_name, None)
-                .copied()
-                .unwrap_or(Xform {
+            let xf = if self.ui.anim.muted_joints.contains(&bone_name) {
+                Xform {
                     pos: Vec3::ZERO,
                     rot: Mat3::IDENTITY,
-                });
+                }
+            } else {
+                lookup_joint_value(&evaluated, &bone_name, None)
+                    .copied()
+                    .unwrap_or(Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    })
+            };
             self.game
                 .doc
                 .set_prop_live(bone_r, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
@@ -1777,7 +2157,7 @@ impl Editor {
         }
         let Some(clip_r) = self.ui.anim.clip_ref else { return };
         let rig = Rig::read(&self.game.doc, rig_r);
-        let t = (self.ui.anim.time * 100.0).round() / 100.0;
+        let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         let mut any_captured = false;
         for &part_r in moved_parts {
             let Some(j) = rig.joints.iter().find(|j| {
@@ -1793,6 +2173,9 @@ impl Editor {
             let Some(p1_name) = self.game.doc.dom.get_by_ref(j.part1).map(|i| i.name.clone()) else {
                 continue;
             };
+            if self.ui.anim.locked_joints.contains(&p1_name) {
+                continue;
+            }
             // Snapshot rest pose before mutating (if not already snapshotted)
             self.ui.anim.playing = false;
             self.ui.anim.last_tick = None;
@@ -2406,15 +2789,20 @@ impl Editor {
                         self.ui.anim.timeline_length
                     }
                     .max(0.05);
-                    self.ui.anim.time += dt * self.ui.anim.speed;
-                    if self.ui.anim.time > dur {
-                        if self.ui.anim.looping {
-                            self.ui.anim.time = if dur > 0.0 { self.ui.anim.time % dur } else { 0.0 };
-                        } else {
-                            self.ui.anim.time = dur;
-                            self.ui.anim.playing = false;
-                            self.ui.anim.last_tick = None;
-                        }
+                    let (new_t, new_rev, still_playing) = advance_playback_time(
+                        self.ui.anim.time,
+                        dt,
+                        self.ui.anim.speed,
+                        dur,
+                        self.ui.anim.looping,
+                        self.ui.anim.ping_pong,
+                        self.ui.anim.ping_pong_reverse,
+                    );
+                    self.ui.anim.time = new_t;
+                    self.ui.anim.ping_pong_reverse = new_rev;
+                    if !still_playing {
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
                     }
                     self.apply_live_pose(rig_r, clip_r);
                     ctx.request_repaint();
@@ -2560,135 +2948,454 @@ impl Editor {
     }
 
     // -----------------------------------------------------------------------
-    // 1. Native Animation Editor UI (Clip Editor & Graph Editor)
+    // 1. RuANIMATOR — Eclipse-Inspired Mobile-Friendly Pro Animation Editor
     // -----------------------------------------------------------------------
+
+    fn duplicate_active_clip(&mut self, rig_r: Ref, clip_r: Ref) {
+        let Some(orig) = self.game.doc.dom.get_by_ref(clip_r) else {
+            return;
+        };
+        let parent = orig.parent();
+        let target_parent = if parent.is_some() && self.game.doc.exists(parent) {
+            parent
+        } else {
+            rig_r
+        };
+        let mut bytes = Vec::new();
+        if rbx_binary::to_writer(&mut bytes, &self.game.doc.dom, &[clip_r]).is_err() {
+            return;
+        }
+        let orig_name = orig.name.clone();
+        let inserted = self
+            .game
+            .doc
+            .paste(&bytes, target_parent, "Duplicate Animation Clip");
+        if let Some(&new_r) = inserted.first() {
+            let new_name = format!("{orig_name}_Copy");
+            self.game.doc.set_props(
+                "Rename Duplicated Clip",
+                vec![(new_r, ustr("Name"), Variant::String(new_name))],
+                None,
+            );
+            self.ui.anim.clip_ref = Some(new_r);
+            self.ui.anim.time = 0.0;
+            self.sync_timeline_to_clip(new_r);
+            self.apply_live_pose(rig_r, new_r);
+        }
+    }
+
+    fn export_active_clip(&mut self, clip_r: Ref) {
+        if !self.game.doc.exists(clip_r) {
+            return;
+        }
+        self.game.doc.selection = vec![clip_r];
+        self.save_selection();
+    }
+
+    fn copy_current_pose(&mut self, kfs: &[KeyframeData]) {
+        let evaluated = evaluate_clip(kfs, self.ui.anim.time);
+        if !evaluated.is_empty() {
+            self.ui.anim.pose_clipboard = Some(evaluated);
+        }
+    }
+
+    fn paste_pose_at_playhead(&mut self, rig_r: Ref, clip_r: Ref, mirrored: bool) {
+        let Some(clip_poses) = self.ui.anim.pose_clipboard.clone() else {
+            return;
+        };
+        if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
+            return;
+        }
+        let to_apply = if mirrored {
+            mirror_pose_map(&clip_poses)
+        } else {
+            clip_poses
+        };
+        let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+        for (joint_name, xf) in &to_apply {
+            if !self.ui.anim.locked_joints.contains(joint_name) {
+                self.write_joint_pose_inner(clip_r, t, joint_name, *xf, false);
+            }
+        }
+        self.ui.anim.selected_kf_time = Some(t);
+        self.ui.anim.pose_euler_cache = None;
+        self.apply_live_pose(rig_r, clip_r);
+    }
+
+    fn copy_current_keyframe(&mut self, kfs: &[KeyframeData]) {
+        let nearest = kfs
+            .iter()
+            .filter(|k| (k.time - self.ui.anim.time).abs() < 0.05)
+            .min_by(|a, b| {
+                (a.time - self.ui.anim.time)
+                    .abs()
+                    .partial_cmp(&(b.time - self.ui.anim.time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let Some(kf) = nearest else {
+            return;
+        };
+        let poses = kf
+            .poses
+            .iter()
+            .filter(|(_, p)| p.weight > 0.0)
+            .map(|(k, p)| (k.clone(), (p.xform, p.easing_style, p.easing_dir)))
+            .collect();
+        let markers = kf
+            .markers
+            .iter()
+            .map(|m| (m.name.clone(), m.value.clone()))
+            .collect();
+        self.ui.anim.kf_clipboard = Some(KeyframeClipboard { poses, markers });
+    }
+
+    fn paste_keyframe_at_time(&mut self, rig_r: Ref, clip_r: Ref, target_t: f32) {
+        let Some(cb) = self.ui.anim.kf_clipboard.clone() else {
+            return;
+        };
+        if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
+            return;
+        }
+        let t = snap_time_to_fps(target_t, self.ui.anim.fps, self.ui.anim.snap_frames);
+        let kf_r = self.ensure_keyframe_at(clip_r, t);
+        for (joint_name, (xf, style, dir)) in &cb.poses {
+            if self.ui.anim.locked_joints.contains(joint_name) {
+                continue;
+            }
+            self.write_joint_pose_inner(clip_r, t, joint_name, *xf, false);
+            if let Some(pr) = self
+                .game
+                .doc
+                .dom
+                .descendants_of(kf_r)
+                .find(|i| i.class == "Pose" && i.name == *joint_name)
+                .map(|i| i.referent())
+            {
+                self.game.doc.set_props(
+                    "Paste Keyframe Easing",
+                    vec![
+                        (pr, ustr("EasingStyle"), style.to_variant()),
+                        (pr, ustr("EasingDirection"), dir.to_variant()),
+                    ],
+                    None,
+                );
+            }
+        }
+        for (mname, mval) in &cb.markers {
+            self.game.doc.insert(
+                kf_r,
+                InstanceBuilder::new("KeyframeMarker")
+                    .with_name(mname.clone())
+                    .with_property("Value", Variant::String(mval.clone())),
+            );
+        }
+        self.ui.anim.time = t;
+        self.ui.anim.selected_kf_time = Some(t);
+        self.ui.anim.pose_euler_cache = None;
+        self.apply_live_pose(rig_r, clip_r);
+    }
+
+    fn duplicate_current_keyframe(&mut self, rig_r: Ref, clip_r: Ref, kfs: &[KeyframeData], duration: f32) {
+        self.copy_current_keyframe(kfs);
+        if self.ui.anim.kf_clipboard.is_none() {
+            return;
+        }
+        let step = 1.0 / self.ui.anim.fps.max(1) as f32;
+        let target_t = (self.ui.anim.time + step * 3.0).min(duration);
+        self.paste_keyframe_at_time(rig_r, clip_r, target_t);
+    }
+
+    fn reset_all_joints_at_playhead(&mut self, rig_r: Ref, clip_r: Ref) {
+        if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
+            return;
+        }
+        let joints = rig_joints(&self.game.doc, rig_r);
+        let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+        let id_xf = Xform {
+            pos: Vec3::ZERO,
+            rot: Mat3::IDENTITY,
+        };
+        for j in &joints {
+            if !self.ui.anim.locked_joints.contains(&j.part1_name) {
+                self.write_joint_pose_inner(clip_r, t, &j.part1_name, id_xf, false);
+            }
+        }
+        self.ui.anim.pose_euler_cache = None;
+        self.apply_live_pose(rig_r, clip_r);
+    }
+
+    fn jump_prev_keyframe(&mut self, rig_r: Ref, clip_r: Ref, kfs: &[KeyframeData]) {
+        if let Some(prev) = kfs.iter().rev().find(|k| k.time < self.ui.anim.time - 0.005) {
+            self.ui.anim.time = prev.time;
+            self.ui.anim.selected_kf_time = Some(prev.time);
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+            self.ui.anim.pose_euler_cache = None;
+            self.apply_live_pose(rig_r, clip_r);
+        }
+    }
+
+    fn jump_next_keyframe(&mut self, rig_r: Ref, clip_r: Ref, kfs: &[KeyframeData]) {
+        if let Some(next) = kfs.iter().find(|k| k.time > self.ui.anim.time + 0.005) {
+            self.ui.anim.time = next.time;
+            self.ui.anim.selected_kf_time = Some(next.time);
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+            self.ui.anim.pose_euler_cache = None;
+            self.apply_live_pose(rig_r, clip_r);
+        }
+    }
 
     fn anim_editor_body_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
 
+        let is_mobile = cfg!(target_os = "android") || ui.available_width() < 640.0;
+        let btn_h = if cfg!(target_os = "android") { 28.0 } else { 22.0 };
         let rigs = find_all_rigs(&self.game.doc);
         let rig_r = self.ui.anim.rig_ref;
         let clips = find_clips(&self.game.doc, rig_r);
         let clip_r = self.ui.anim.clip_ref;
 
-        // Top toolbar: Rig selector, Clip selector, + New Clip, Mode tabs, Publish
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Rig:").strong());
-            let rig_label = rig_r
-                .and_then(|r| self.game.doc.dom.get_by_ref(r))
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "(No Rig)".into());
-            egui::ComboBox::from_id_salt("anim_rig_combo")
-                .selected_text(rig_label)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (r, name) in &rigs {
-                        if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
-                            self.stop_anim_preview();
-                            self.ui.anim.rig_ref = Some(*r);
-                            self.ui.anim.clip_ref = None;
-                            self.ui.anim.selected_joint = None;
-                        }
-                    }
-                });
+        // -------------------------------------------------------------------
+        // Top Toolbar Row 1: RuANIMATOR Branding, Rig/Clip, View Toggle, 3D Gizmo
+        // -------------------------------------------------------------------
+        egui::Frame::new()
+            .fill(ECLIPSE_HEADER)
+            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
 
-            ui.separator();
-            ui.label(RichText::new("Clip:").strong());
-            let clip_label = clip_r
-                .and_then(|c| self.game.doc.dom.get_by_ref(c))
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "(None)".into());
-            egui::ComboBox::from_id_salt("anim_clip_combo")
-                .selected_text(clip_label)
-                .width(140.0)
-                .show_ui(ui, |ui| {
-                    for (c, name) in &clips {
-                        if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
-                            self.ui.anim.clip_ref = Some(*c);
-                            self.ui.anim.time = 0.0;
-                            self.sync_timeline_to_clip(*c);
-                            if let Some(Variant::Bool(l)) = self.game.doc.prop(*c, "Loop") {
-                                self.ui.anim.looping = l;
-                            }
-                            if let Some(rr) = rig_r {
-                                self.apply_live_pose(rr, *c);
-                            }
-                        }
-                    }
-                });
+                    // Crisp RuANIMATOR brand badge
+                    egui::Frame::new()
+                        .fill(ECLIPSE_ACCENT_DARK)
+                        .stroke(Stroke::new(1.0, ECLIPSE_ACCENT))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("RuANIMATOR")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(235, 224, 255)),
+                            );
+                        });
 
-            if let Some(rr) = rig_r {
-                if ui.button("+ New Clip").clicked() {
-                    self.create_new_clip(rr);
-                }
-            }
-
-            ui.separator();
-            if ui
-                .selectable_label(self.ui.anim.mode == AnimViewMode::Clip, "Clip Editor")
-                .clicked()
-            {
-                self.ui.anim.mode = AnimViewMode::Clip;
-            }
-            if ui
-                .selectable_label(self.ui.anim.mode == AnimViewMode::Graph, "Graph Editor")
-                .clicked()
-            {
-                self.ui.anim.mode = AnimViewMode::Graph;
-            }
-
-            ui.separator();
-            let can_publish = clip_r.is_some();
-            if ui
-                .add_enabled(can_publish, egui::Button::new("Publish Animation to Roblox"))
-                .clicked()
-            {
-                if let Some(cr) = clip_r {
-                    let cname = self
-                        .game
-                        .doc
-                        .dom
-                        .get_by_ref(cr)
+                    // Rig Selector
+                    let rig_label = rig_r
+                        .and_then(|r| self.game.doc.dom.get_by_ref(r))
                         .map(|i| i.name.clone())
-                        .unwrap_or_else(|| "Animation".into());
-                    self.open_publish_dialog("Animation", vec![cr], cname);
-                }
-            }
+                        .unwrap_or_else(|| "(No Rig)".into());
+                    egui::ComboBox::from_id_salt("anim_rig_combo")
+                        .selected_text(format!("Rig: {rig_label}"))
+                        .width(if is_mobile { 96.0 } else { 116.0 })
+                        .show_ui(ui, |ui| {
+                            for (r, name) in &rigs {
+                                if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
+                                    self.stop_anim_preview();
+                                    self.ui.anim.rig_ref = Some(*r);
+                                    self.ui.anim.clip_ref = None;
+                                    self.ui.anim.selected_joint = None;
+                                }
+                            }
+                        });
 
-            ui.separator();
-            let importing = self.ui.anim.import_rx.is_some();
-            let resp = ui.add_enabled(
-                !importing,
-                egui::TextEdit::singleline(&mut self.ui.anim.import_asset_input)
-                    .hint_text("rbxassetid://...")
-                    .desired_width(135.0),
-            );
-            let enter_pressed =
-                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui
-                .add_enabled(!importing, egui::Button::new("Import"))
-                .on_hover_text("Fetch a Roblox animation by rbxassetid:// and load its KeyframeSequence")
-                .clicked()
-                || (enter_pressed && !importing)
-            {
-                self.start_import_animation();
-            }
-            if importing {
-                ui.spinner();
-            }
-            if let Some(status) = self.ui.anim.import_status.as_deref() {
-                let col = if status.starts_with("Imported") {
-                    Color32::from_rgb(90, 220, 120)
-                } else if status.starts_with("Fetching") {
-                    theme::TEXT_DIM
-                } else {
-                    theme::WARN
-                };
-                ui.label(RichText::new(status).small().color(col));
-            }
-        });
+                    // Clip Selector
+                    let clip_label = clip_r
+                        .and_then(|c| self.game.doc.dom.get_by_ref(c))
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| "(None)".into());
+                    egui::ComboBox::from_id_salt("anim_clip_combo")
+                        .selected_text(clip_label)
+                        .width(if is_mobile { 104.0 } else { 130.0 })
+                        .show_ui(ui, |ui| {
+                            for (c, name) in &clips {
+                                if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
+                                    self.ui.anim.clip_ref = Some(*c);
+                                    self.ui.anim.time = 0.0;
+                                    self.ui.anim.ping_pong_reverse = false;
+                                    self.sync_timeline_to_clip(*c);
+                                    if let Some(Variant::Bool(l)) = self.game.doc.prop(*c, "Loop") {
+                                        self.ui.anim.looping = l;
+                                    }
+                                    if let Some(rr) = rig_r {
+                                        self.apply_live_pose(rr, *c);
+                                    }
+                                }
+                            }
+                        });
 
-        ui.separator();
+                    // Clip file operations: New / Duplicate / Import / Save / Publish
+                    if let Some(rr) = rig_r {
+                        if ui.add(egui::Button::new("+ New").min_size(Vec2::new(46.0, btn_h))).clicked() {
+                            self.create_new_clip(rr);
+                        }
+                    }
+                    if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
+                        if ui
+                            .add(egui::Button::new("Dup").min_size(Vec2::new(36.0, btn_h)))
+                            .on_hover_text("Duplicate active animation clip")
+                            .clicked()
+                        {
+                            self.duplicate_active_clip(rr, cr);
+                        }
+                    }
+                    let import_btn = egui::Button::new("Import")
+                        .min_size(Vec2::new(48.0, btn_h))
+                        .fill(if self.ui.anim.import_bar_open {
+                            ECLIPSE_ACCENT_DARK
+                        } else {
+                            ui.visuals().widgets.inactive.weak_bg_fill
+                        });
+                    if ui
+                        .add(import_btn)
+                        .on_hover_text("Import Roblox animation via rbxassetid://")
+                        .clicked()
+                    {
+                        self.ui.anim.import_bar_open = !self.ui.anim.import_bar_open;
+                    }
+                    if let Some(cr) = clip_r {
+                        if ui
+                            .add(egui::Button::new("Save").min_size(Vec2::new(42.0, btn_h)))
+                            .on_hover_text("Save / Export clip as .rbxm")
+                            .clicked()
+                        {
+                            self.export_active_clip(cr);
+                        }
+                        if ui
+                            .add(egui::Button::new("Publish").min_size(Vec2::new(54.0, btn_h)))
+                            .on_hover_text("Publish Animation to Roblox Cloud")
+                            .clicked()
+                        {
+                            let cname = self
+                                .game
+                                .doc
+                                .dom
+                                .get_by_ref(cr)
+                                .map(|i| i.name.clone())
+                                .unwrap_or_else(|| "Animation".into());
+                            self.open_publish_dialog("Animation", vec![cr], cname);
+                        }
+                    }
+
+                    ui.separator();
+
+                    // View Toggle: Dope Sheet | Graph Editor | Pose Controls
+                    let dope_active = self.ui.anim.mode == AnimViewMode::Clip
+                        && (!is_mobile || !self.ui.anim.pose_drawer_open);
+                    let graph_active = self.ui.anim.mode == AnimViewMode::Graph
+                        && (!is_mobile || !self.ui.anim.pose_drawer_open);
+                    let pose_active = self.ui.anim.pose_drawer_open;
+
+                    let view_pill = |ui: &mut egui::Ui, active: bool, text: &str| {
+                        let btn = egui::Button::new(
+                            RichText::new(text).color(if active { Color32::WHITE } else { theme::TEXT_DIM }),
+                        )
+                        .min_size(Vec2::new(0.0, btn_h))
+                        .fill(if active { ECLIPSE_ACCENT } else { ECLIPSE_TOOLBAR })
+                        .stroke(Stroke::new(1.0, if active { ECLIPSE_ACCENT } else { ECLIPSE_BORDER }));
+                        ui.add(btn)
+                    };
+
+                    if view_pill(ui, dope_active, "Dope Sheet").clicked() {
+                        self.ui.anim.mode = AnimViewMode::Clip;
+                        if is_mobile {
+                            self.ui.anim.pose_drawer_open = false;
+                        }
+                    }
+                    if view_pill(ui, graph_active, "Graph Editor").clicked() {
+                        self.ui.anim.mode = AnimViewMode::Graph;
+                        if is_mobile {
+                            self.ui.anim.pose_drawer_open = false;
+                        }
+                    }
+                    if view_pill(ui, pose_active, "Pose Controls").clicked() {
+                        self.ui.anim.pose_drawer_open = !self.ui.anim.pose_drawer_open;
+                    }
+
+                    ui.separator();
+
+                    // Quick 3D Gizmo Switcher: Rotate / Move & Local / World
+                    let is_rot = self.tool == crate::app::Tool::Rotate;
+                    let is_mov = self.tool == crate::app::Tool::Move;
+                    if view_pill(ui, is_rot, "Rotate")
+                        .on_hover_text("Switch 3D viewport gizmo to Rotate limb")
+                        .clicked()
+                    {
+                        self.tool = crate::app::Tool::Rotate;
+                    }
+                    if view_pill(ui, is_mov, "Move")
+                        .on_hover_text("Switch 3D viewport gizmo to Move limb")
+                        .clicked()
+                    {
+                        self.tool = crate::app::Tool::Move;
+                    }
+                    let space_label = if self.game.local_space { "Local" } else { "World" };
+                    if view_pill(ui, self.game.local_space, space_label)
+                        .on_hover_text("Toggle Local vs World gizmo space")
+                        .clicked()
+                    {
+                        self.game.local_space = !self.game.local_space;
+                    }
+                });
+            });
+
+        // Collapsible Import Bar (when toggled or actively fetching)
+        if self.ui.anim.import_bar_open
+            || self.ui.anim.import_rx.is_some()
+            || self.ui.anim.import_status.is_some()
+        {
+            ui.add_space(3.0);
+            egui::Frame::new()
+                .fill(ECLIPSE_TOOLBAR)
+                .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Import ID:").small().color(theme::TEXT_DIM));
+                        let importing = self.ui.anim.import_rx.is_some();
+                        let resp = ui.add_enabled(
+                            !importing,
+                            egui::TextEdit::singleline(&mut self.ui.anim.import_asset_input)
+                                .hint_text("rbxassetid://123456...")
+                                .desired_width(150.0),
+                        );
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui
+                            .add_enabled(!importing, egui::Button::new("Fetch"))
+                            .clicked()
+                            || (enter_pressed && !importing)
+                        {
+                            self.start_import_animation();
+                        }
+                        if importing {
+                            ui.spinner();
+                        }
+                        if let Some(status) = self.ui.anim.import_status.as_deref() {
+                            let col = if status.starts_with("Imported") {
+                                Color32::from_rgb(90, 225, 130)
+                            } else if status.starts_with("Fetching") {
+                                theme::TEXT_DIM
+                            } else {
+                                theme::WARN
+                            };
+                            ui.label(RichText::new(status).small().color(col));
+                        }
+                        if ui.small_button("×").clicked() {
+                            self.ui.anim.import_bar_open = false;
+                            if self.ui.anim.import_rx.is_none() {
+                                self.ui.anim.import_status = None;
+                            }
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(3.0);
 
         let Some(rig_r) = self.ui.anim.rig_ref else {
             ui.label(
@@ -2715,266 +3422,1436 @@ impl Editor {
         }
         let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
 
-        // Transport bar: separate Play & Pause (prevents stray/double tap from immediately
-        // toggling Play back off after 1 frame), Stop, Loop, Speed, Scrub slider, + Add / Delete Keyframe.
-        ui.horizontal_wrapped(|ui| {
-            let btn_h = if cfg!(target_os = "android") { 28.0 } else { 22.0 };
-            if ui
-                .add_enabled(!self.ui.anim.playing, egui::Button::new("Play").min_size(Vec2::new(52.0, btn_h)))
-                .clicked()
-            {
-                self.ui.anim.playing = true;
-                self.ui.anim.last_tick = Some(Instant::now());
-                if self.ui.anim.time >= duration {
-                    self.ui.anim.time = 0.0;
-                }
-                self.apply_live_pose(rig_r, clip_r);
-                ui.ctx().request_repaint();
-            }
-            if ui
-                .add_enabled(self.ui.anim.playing, egui::Button::new("Pause").min_size(Vec2::new(54.0, btn_h)))
-                .clicked()
-            {
-                self.ui.anim.playing = false;
-                self.ui.anim.last_tick = None;
-            }
-            if ui
-                .add(egui::Button::new("Stop").min_size(Vec2::new(48.0, btn_h)))
-                .clicked()
-            {
-                self.ui.anim.time = 0.0;
-                self.stop_anim_preview();
-            }
-            if ui.checkbox(&mut self.ui.anim.looping, "Loop").changed() {
-                self.game.doc.set_props(
-                    "Toggle Animation Loop",
-                    vec![(clip_r, ustr("Loop"), Variant::Bool(self.ui.anim.looping))],
-                    None,
-                );
-            }
-            egui::ComboBox::from_id_salt("anim_speed_combo")
-                .selected_text(format!("{}x", self.ui.anim.speed))
-                .width(58.0)
-                .show_ui(ui, |ui| {
-                    for s in SPEEDS {
+        // -------------------------------------------------------------------
+        // Top Toolbar Row 2: Transport, Playback Options, FPS, Speed, Readout
+        // -------------------------------------------------------------------
+        egui::Frame::new()
+            .fill(ECLIPSE_TOOLBAR)
+            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+                    // Transport: |<  <◆  Play/Pause  Stop  ◆>  >|
+                    if ui
+                        .add(egui::Button::new("|<").min_size(Vec2::new(28.0, btn_h)))
+                        .on_hover_text("Jump to start (0.00s)")
+                        .clicked()
+                    {
+                        self.ui.anim.time = 0.0;
+                        self.ui.anim.ping_pong_reverse = false;
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
+                        self.apply_live_pose(rig_r, clip_r);
+                    }
+                    if ui
+                        .add(egui::Button::new("<◆").min_size(Vec2::new(30.0, btn_h)))
+                        .on_hover_text("Previous keyframe")
+                        .clicked()
+                    {
+                        self.jump_prev_keyframe(rig_r, clip_r, &kfs);
+                    }
+                    if !self.ui.anim.playing {
                         if ui
-                            .selectable_label((self.ui.anim.speed - s).abs() < 0.01, format!("{s}x"))
+                            .add(
+                                egui::Button::new(RichText::new("▶ Play").strong().color(Color32::WHITE))
+                                    .fill(ECLIPSE_ACCENT)
+                                    .min_size(Vec2::new(58.0, btn_h)),
+                            )
                             .clicked()
                         {
-                            self.ui.anim.speed = s;
+                            self.ui.anim.playing = true;
+                            self.ui.anim.last_tick = Some(Instant::now());
+                            if self.ui.anim.time >= duration && !self.ui.anim.ping_pong {
+                                self.ui.anim.time = 0.0;
+                            }
+                            self.apply_live_pose(rig_r, clip_r);
+                            ui.ctx().request_repaint();
+                        }
+                    } else if ui
+                        .add(
+                            egui::Button::new(RichText::new("❚❚ Pause").strong().color(Color32::WHITE))
+                                .fill(Color32::from_rgb(185, 110, 55))
+                                .min_size(Vec2::new(62.0, btn_h)),
+                        )
+                        .clicked()
+                    {
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
+                    }
+                    if ui
+                        .add(egui::Button::new("■").min_size(Vec2::new(28.0, btn_h)))
+                        .on_hover_text("Stop & restore rest pose")
+                        .clicked()
+                    {
+                        self.ui.anim.time = 0.0;
+                        self.ui.anim.ping_pong_reverse = false;
+                        self.stop_anim_preview();
+                    }
+                    if ui
+                        .add(egui::Button::new("◆>").min_size(Vec2::new(30.0, btn_h)))
+                        .on_hover_text("Next keyframe")
+                        .clicked()
+                    {
+                        self.jump_next_keyframe(rig_r, clip_r, &kfs);
+                    }
+                    if ui
+                        .add(egui::Button::new(">|").min_size(Vec2::new(28.0, btn_h)))
+                        .on_hover_text("Jump to end")
+                        .clicked()
+                    {
+                        self.ui.anim.time = duration;
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
+                        self.apply_live_pose(rig_r, clip_r);
+                    }
+
+                    ui.separator();
+
+                    let toggle_pill = |ui: &mut egui::Ui, on: bool, label: &str, on_col: Color32| {
+                        ui.add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .small()
+                                    .color(if on { Color32::WHITE } else { theme::TEXT_DIM }),
+                            )
+                            .min_size(Vec2::new(0.0, btn_h))
+                            .fill(if on { on_col } else { ECLIPSE_BG })
+                            .stroke(Stroke::new(1.0, if on { on_col } else { ECLIPSE_BORDER })),
+                        )
+                    };
+
+                    if toggle_pill(ui, self.ui.anim.looping, "Loop", ECLIPSE_ACCENT).clicked() {
+                        self.ui.anim.looping = !self.ui.anim.looping;
+                        self.game.doc.set_props(
+                            "Toggle Animation Loop",
+                            vec![(clip_r, ustr("Loop"), Variant::Bool(self.ui.anim.looping))],
+                            None,
+                        );
+                    }
+                    if toggle_pill(ui, self.ui.anim.ping_pong, "⇄ Ping-Pong", ECLIPSE_ACCENT)
+                        .on_hover_text("Bounce playback forward and backward")
+                        .clicked()
+                    {
+                        self.ui.anim.ping_pong = !self.ui.anim.ping_pong;
+                        self.ui.anim.ping_pong_reverse = false;
+                    }
+                    if toggle_pill(ui, self.ui.anim.auto_key, "● Auto-Key", ECLIPSE_RECORD_COL)
+                        .on_hover_text("Automatically record pose edits into keyframes")
+                        .clicked()
+                    {
+                        self.ui.anim.auto_key = !self.ui.anim.auto_key;
+                    }
+                    if toggle_pill(ui, self.ui.anim.snap_frames, "Snap", Color32::from_rgb(72, 152, 220))
+                        .on_hover_text("Snap keyframes and retiming to FPS frame grid")
+                        .clicked()
+                    {
+                        self.ui.anim.snap_frames = !self.ui.anim.snap_frames;
+                    }
+
+                    ui.separator();
+
+                    // FPS Picker (24 / 30 / 60)
+                    egui::ComboBox::from_id_salt("anim_fps_combo")
+                        .selected_text(format!("{} FPS", self.ui.anim.fps))
+                        .width(64.0)
+                        .show_ui(ui, |ui| {
+                            for f in FPS_OPTIONS {
+                                if ui.selectable_label(self.ui.anim.fps == f, format!("{f} FPS")).clicked() {
+                                    self.ui.anim.fps = f;
+                                }
+                            }
+                        });
+
+                    // Speed Picker (0.25x .. 2x)
+                    egui::ComboBox::from_id_salt("anim_speed_combo")
+                        .selected_text(format!("{}x", self.ui.anim.speed))
+                        .width(54.0)
+                        .show_ui(ui, |ui| {
+                            for s in SPEEDS {
+                                if ui
+                                    .selectable_label((self.ui.anim.speed - s).abs() < 0.01, format!("{s}x"))
+                                    .clicked()
+                                {
+                                    self.ui.anim.speed = s;
+                                }
+                            }
+                        });
+
+                    // Clip Length
+                    ui.label(RichText::new("Len:").small().color(theme::TEXT_DIM));
+                    let len_dv = ui.add(
+                        egui::DragValue::new(&mut self.ui.anim.timeline_length)
+                            .range(0.1..=120.0)
+                            .speed(0.05)
+                            .suffix("s")
+                            .max_decimals(2),
+                    );
+                    if len_dv.changed() {
+                        self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.1, 120.0);
+                        if self.ui.anim.time > self.ui.anim.timeline_length {
+                            self.ui.anim.time = self.ui.anim.timeline_length;
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("+1s").min_size(Vec2::new(30.0, btn_h)))
+                        .on_hover_text("Extend clip length by 1 second")
+                        .clicked()
+                    {
+                        self.ui.anim.timeline_length = (self.ui.anim.timeline_length + 1.0).min(120.0);
+                    }
+
+                    // Live Frame / Total (0.00s / 2.00s) readout — click to toggle ruler units
+                    let cur_f = time_to_frame(self.ui.anim.time, self.ui.anim.fps);
+                    let tot_f = time_to_frame(duration, self.ui.anim.fps);
+                    let readout = format!(
+                        "{cur_f} / {tot_f} ({:.2}s / {:.2}s)",
+                        self.ui.anim.time, duration
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(readout)
+                                    .monospace()
+                                    .small()
+                                    .color(Color32::from_rgb(220, 205, 255)),
+                            )
+                            .fill(ECLIPSE_BG)
+                            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                            .min_size(Vec2::new(0.0, btn_h)),
+                        )
+                        .on_hover_text("Click to toggle timeline ruler between Frames and Seconds")
+                        .clicked()
+                    {
+                        self.ui.anim.ruler_in_frames = !self.ui.anim.ruler_in_frames;
+                    }
+                });
+            });
+
+        ui.add_space(3.0);
+
+        // -------------------------------------------------------------------
+        // Top Toolbar Row 3: Keyframe & Pose Pro Actions, Easing, Zoom
+        // -------------------------------------------------------------------
+        let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
+        let near_kf = kfs
+            .iter()
+            .filter(|k| k.kf_ref.is_some() && (k.time - self.ui.anim.time).abs() < 0.05)
+            .min_by(|a, b| {
+                (a.time - self.ui.anim.time)
+                    .abs()
+                    .partial_cmp(&(b.time - self.ui.anim.time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let near_kf_ref = near_kf.map(|k| k.kf_ref);
+        let near_kf_time = near_kf.map(|k| k.time);
+
+        let sel_joint_motor = self.ui.anim.selected_joint.as_deref().and_then(|sj| {
+            rig_joints(&self.game.doc, rig_r)
+                .into_iter()
+                .find(|j| j.part1_name == sj)
+                .map(|j| j.motor_name)
+        });
+        let cur_pose_for_easing = near_kf.and_then(|kf| {
+            self.ui
+                .anim
+                .selected_joint
+                .as_deref()
+                .and_then(|sj| lookup_joint_value(&kf.poses, sj, sel_joint_motor.as_deref()))
+                .or_else(|| kf.poses.values().next())
+        });
+        let cur_style = cur_pose_for_easing
+            .map(|p| p.easing_style)
+            .unwrap_or(PoseEasingStyle::Linear);
+        let cur_dir = cur_pose_for_easing
+            .map(|p| p.easing_dir)
+            .unwrap_or(PoseEasingDirection::In);
+
+        let mut picked_style: Option<PoseEasingStyle> = None;
+        let mut picked_dir: Option<PoseEasingDirection> = None;
+
+        egui::Frame::new()
+            .fill(ECLIPSE_TOOLBAR)
+            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+
+                    if ui
+                        .add(egui::Button::new("+Key").min_size(Vec2::new(40.0, btn_h)))
+                        .on_hover_text("Insert keyframe at playhead")
+                        .clicked()
+                    {
+                        let t = snap_time_to_fps(
+                            self.ui.anim.time,
+                            self.ui.anim.fps,
+                            self.ui.anim.snap_frames,
+                        );
+                        self.ensure_keyframe_at(clip_r, t);
+                        self.ui.anim.selected_kf_time = Some(t);
+                    }
+                    if ui
+                        .add_enabled(
+                            near_kf_ref.is_some(),
+                            egui::Button::new("Del Key").min_size(Vec2::new(48.0, btn_h)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(kr) = near_kf_ref {
+                            self.game.doc.remove(&[kr]);
+                            if kfs.len() <= 1 {
+                                self.stop_anim_preview();
+                            } else {
+                                self.apply_live_pose(rig_r, clip_r);
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            near_kf_ref.is_some(),
+                            egui::Button::new("Copy Key").min_size(Vec2::new(56.0, btn_h)),
+                        )
+                        .clicked()
+                    {
+                        self.copy_current_keyframe(&kfs);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ui.anim.kf_clipboard.is_some(),
+                            egui::Button::new("Paste Key").min_size(Vec2::new(58.0, btn_h)),
+                        )
+                        .clicked()
+                    {
+                        let t = self.ui.anim.time;
+                        self.paste_keyframe_at_time(rig_r, clip_r, t);
+                    }
+                    if ui
+                        .add_enabled(
+                            near_kf_ref.is_some(),
+                            egui::Button::new("Dup Key").min_size(Vec2::new(52.0, btn_h)),
+                        )
+                        .on_hover_text("Duplicate keyframe 3 frames forward")
+                        .clicked()
+                    {
+                        self.duplicate_current_keyframe(rig_r, clip_r, &kfs, duration);
+                    }
+                    if ui
+                        .add_enabled(
+                            kfs.len() >= 2,
+                            egui::Button::new("Reverse").min_size(Vec2::new(52.0, btn_h)),
+                        )
+                        .on_hover_text("Reverse all keyframe timestamps in this clip")
+                        .clicked()
+                    {
+                        if reverse_clip_in_doc(&mut self.game.doc, clip_r) {
+                            self.apply_live_pose(rig_r, clip_r);
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Pose Copy / Paste / Paste Mirrored (L<->R)
+                    if ui
+                        .add(egui::Button::new("Copy Pose").min_size(Vec2::new(62.0, btn_h)))
+                        .clicked()
+                    {
+                        self.copy_current_pose(&kfs);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ui.anim.pose_clipboard.is_some(),
+                            egui::Button::new("Paste").min_size(Vec2::new(42.0, btn_h)),
+                        )
+                        .clicked()
+                    {
+                        self.paste_pose_at_playhead(rig_r, clip_r, false);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ui.anim.pose_clipboard.is_some(),
+                            egui::Button::new("Mirror L↔R").min_size(Vec2::new(70.0, btn_h)),
+                        )
+                        .on_hover_text("Paste mirrored pose (swaps Left/Right limbs & mirrors X pos / Y,Z rot)")
+                        .clicked()
+                    {
+                        self.paste_pose_at_playhead(rig_r, clip_r, true);
+                    }
+
+                    ui.separator();
+
+                    // Per-keyframe Easing Style & Direction
+                    egui::ComboBox::from_id_salt("anim_bar_easing_style")
+                        .selected_text(RichText::new(cur_style.label()).color(cur_style.color()))
+                        .width(78.0)
+                        .show_ui(ui, |ui| {
+                            for s in PoseEasingStyle::ALL {
+                                if ui
+                                    .selectable_label(
+                                        cur_style == s,
+                                        RichText::new(s.label()).color(s.color()),
+                                    )
+                                    .clicked()
+                                {
+                                    picked_style = Some(s);
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("anim_bar_easing_dir")
+                        .selected_text(cur_dir.label())
+                        .width(56.0)
+                        .show_ui(ui, |ui| {
+                            for d in PoseEasingDirection::ALL {
+                                if ui.selectable_label(cur_dir == d, d.label()).clicked() {
+                                    picked_dir = Some(d);
+                                }
+                            }
+                        });
+
+                    ui.separator();
+
+                    // Timeline Zoom & Ruler unit toggle
+                    if ui
+                        .add(egui::Button::new("-").min_size(Vec2::new(22.0, btn_h)))
+                        .on_hover_text("Zoom out timeline")
+                        .clicked()
+                    {
+                        self.ui.anim.timeline_zoom = (self.ui.anim.timeline_zoom * 0.75).clamp(0.5, 16.0);
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.0}%", self.ui.anim.timeline_zoom * 100.0))
+                            .small()
+                            .monospace()
+                            .color(theme::TEXT_DIM),
+                    );
+                    if ui
+                        .add(egui::Button::new("+").min_size(Vec2::new(22.0, btn_h)))
+                        .on_hover_text("Zoom in timeline")
+                        .clicked()
+                    {
+                        self.ui.anim.timeline_zoom = (self.ui.anim.timeline_zoom * 1.35).clamp(0.5, 16.0);
+                    }
+                    if ui
+                        .add(egui::Button::new("Fit").min_size(Vec2::new(28.0, btn_h)))
+                        .on_hover_text("Fit entire clip in view")
+                        .clicked()
+                    {
+                        self.ui.anim.timeline_zoom = 1.0;
+                        self.ui.anim.timeline_pan = 0.0;
+                    }
+                    let unit_lbl = if self.ui.anim.ruler_in_frames { "Frames" } else { "Sec" };
+                    if ui
+                        .add(egui::Button::new(unit_lbl).min_size(Vec2::new(46.0, btn_h)))
+                        .on_hover_text("Toggle ruler between Frames and Seconds")
+                        .clicked()
+                    {
+                        self.ui.anim.ruler_in_frames = !self.ui.anim.ruler_in_frames;
+                    }
+                });
+            });
+
+        if picked_style.is_some() || picked_dir.is_some() {
+            let t = near_kf_time.unwrap_or_else(|| {
+                snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames)
+            });
+            self.set_keyframe_easing(clip_r, t, picked_style, picked_dir);
+            self.apply_live_pose(rig_r, clip_r);
+        }
+
+        ui.add_space(4.0);
+
+        // -------------------------------------------------------------------
+        // Main Content Area (Responsive Mobile & Desktop Layout)
+        // -------------------------------------------------------------------
+        let joints = rig_joints(&self.game.doc, rig_r);
+        let avail_w = ui.available_width().max(260.0);
+        let avail_h = ui.available_height().max(150.0);
+
+        if is_mobile && self.ui.anim.pose_drawer_open {
+            // Full-width Pose Inspector on narrow mobile screens
+            egui::ScrollArea::vertical()
+                .id_salt("ruanim_mobile_pose_scroll")
+                .max_height(avail_h)
+                .show(ui, |ui| {
+                    self.pose_inspector_ui(ui, rig_r, clip_r, &joints, &kfs);
+                });
+            return;
+        }
+
+        let show_side_pose = !is_mobile && self.ui.anim.pose_drawer_open && avail_w >= 640.0;
+        let pose_w = if show_side_pose { 255.0 } else { 0.0 };
+        let main_w = (avail_w - if show_side_pose { pose_w + 6.0 } else { 0.0 }).max(240.0);
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(main_w, avail_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| match self.ui.anim.mode {
+                    AnimViewMode::Clip => {
+                        self.eclipse_dope_sheet_ui(ui, rig_r, clip_r, &joints, &kfs, duration, is_mobile);
+                    }
+                    AnimViewMode::Graph => {
+                        self.graph_editor_right_ui(ui, rig_r, clip_r, &joints, &kfs, duration);
+                    }
+                },
+            );
+
+            if show_side_pose {
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(pose_w, avail_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(ECLIPSE_BG)
+                            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("ruanim_side_pose_scroll")
+                                    .max_height((avail_h - 14.0).max(100.0))
+                                    .show(ui, |ui| {
+                                        self.pose_inspector_ui(ui, rig_r, clip_r, &joints, &kfs);
+                                    });
+                            });
+                    },
+                );
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Eclipse-Style Synchronized Multi-Track Dope Sheet
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn eclipse_dope_sheet_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        rig_r: Ref,
+        clip_r: Ref,
+        joints: &[RigJointInfo],
+        kfs: &[KeyframeData],
+        duration: f32,
+        is_mobile: bool,
+    ) {
+        let total_w = ui.available_width().max(240.0);
+        let tree_w = if is_mobile {
+            (total_w * 0.34).clamp(118.0, 160.0)
+        } else {
+            (total_w * 0.28).clamp(165.0, 215.0)
+        };
+        let lane_view_w = (total_w - tree_w - 6.0).max(120.0);
+        let zoom = self.ui.anim.timeline_zoom.clamp(0.5, 16.0);
+        let pad_x = 12.0;
+        let full_track_w = ((lane_view_w - pad_x * 2.0).max(80.0)) * zoom.max(1.0);
+        let max_pan_px = (full_track_w - (lane_view_w - pad_x * 2.0)).max(0.0);
+        self.ui.anim.timeline_pan = self.ui.anim.timeline_pan.clamp(0.0, 1.0);
+        let pan_px = self.ui.anim.timeline_pan * max_pan_px;
+
+        let time_to_x = |origin_x: f32, t: f32| -> f32 {
+            origin_x + pad_x + (t / duration).clamp(0.0, 1.0) * full_track_w - pan_px
+        };
+        let x_to_time = |origin_x: f32, x: f32| -> f32 {
+            let rel = (x - (origin_x + pad_x) + pan_px) / full_track_w.max(1.0);
+            (rel.clamp(0.0, 1.0)) * duration
+        };
+
+        let row_h = if cfg!(target_os = "android") { 28.0 } else { 24.0 };
+        let hit_radius = if cfg!(target_os = "android") { 14.0 } else { 9.5 };
+        let dragging_kf_ref = self.ui.anim.dragging_kf.map(|(r, _, _)| r);
+
+        // Compute major grid tick positions for crisp visual alignment across all lanes
+        let grid_steps: usize = if zoom >= 4.0 {
+            20
+        } else if zoom >= 2.0 {
+            10
+        } else {
+            5
+        };
+
+        let mut scrub_to: Option<f32> = None;
+        let mut select_kf_time: Option<f32> = None;
+        let mut start_drag_kf: Option<(Ref, f32)> = None;
+        let mut quick_key_joint: Option<String> = None;
+        let mut select_joint_row: Option<(String, Ref)> = None;
+        let mut toggle_collapse: Option<String> = None;
+        let mut toggle_lock: Option<String> = None;
+        let mut toggle_mute: Option<String> = None;
+
+        egui::Frame::new()
+            .fill(ECLIPSE_BG)
+            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+
+                // --- 1. Pinned Ruler Header Row ---
+                ui.horizontal(|ui| {
+                    // Left header cell
+                    let (h_rect, _) = ui.allocate_exact_size(Vec2::new(tree_w, row_h), Sense::hover());
+                    let hp = ui.painter_at(h_rect);
+                    hp.rect_filled(h_rect, 0.0, ECLIPSE_HEADER);
+                    hp.line_segment(
+                        [Pos2::new(h_rect.min.x, h_rect.max.y), Pos2::new(h_rect.max.x, h_rect.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+                    hp.line_segment(
+                        [Pos2::new(h_rect.max.x, h_rect.min.y), Pos2::new(h_rect.max.x, h_rect.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+                    hp.text(
+                        Pos2::new(h_rect.min.x + 8.0, h_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("Rig Joints ({})", joints.len()),
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(215, 205, 240),
+                    );
+
+                    // Right ruler cell (click/drag to scrub)
+                    let (r_rect, r_resp) =
+                        ui.allocate_exact_size(Vec2::new(lane_view_w, row_h), Sense::click_and_drag());
+                    self.game.touch.zones.direct_drag.push(r_rect.expand(4.0));
+                    let rp = ui.painter_at(r_rect);
+                    rp.rect_filled(r_rect, 0.0, ECLIPSE_HEADER);
+                    rp.line_segment(
+                        [Pos2::new(r_rect.min.x, r_rect.max.y), Pos2::new(r_rect.max.x, r_rect.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+
+                    for i in 0..=grid_steps {
+                        let frac = i as f32 / grid_steps as f32;
+                        let t_tick = frac * duration;
+                        let x = time_to_x(r_rect.min.x, t_tick);
+                        if x >= r_rect.min.x - 16.0 && x <= r_rect.max.x + 16.0 {
+                            rp.line_segment(
+                                [Pos2::new(x, r_rect.max.y - 6.0), Pos2::new(x, r_rect.max.y)],
+                                Stroke::new(1.0, ECLIPSE_BORDER),
+                            );
+                            let lbl = if self.ui.anim.ruler_in_frames {
+                                format!("{}", time_to_frame(t_tick, self.ui.anim.fps))
+                            } else {
+                                format!("{t_tick:.2}s")
+                            };
+                            rp.text(
+                                Pos2::new(x, r_rect.min.y + 4.0),
+                                egui::Align2::CENTER_TOP,
+                                lbl,
+                                FontId::proportional(9.5),
+                                theme::TEXT_DIM,
+                            );
+                        }
+                    }
+
+                    // Playhead cap triangle on ruler
+                    let px = time_to_x(r_rect.min.x, self.ui.anim.time);
+                    if px >= r_rect.min.x && px <= r_rect.max.x {
+                        let cap = vec![
+                            Pos2::new(px - 5.5, r_rect.min.y + 2.0),
+                            Pos2::new(px + 5.5, r_rect.min.y + 2.0),
+                            Pos2::new(px, r_rect.max.y - 2.0),
+                        ];
+                        rp.add(egui::Shape::convex_polygon(
+                            cap,
+                            ECLIPSE_PLAYHEAD,
+                            Stroke::new(1.0, Color32::WHITE),
+                        ));
+                    }
+
+                    if r_resp.clicked() || r_resp.dragged() {
+                        if let Some(pos) = r_resp.interact_pointer_pos() {
+                            let raw_t = x_to_time(r_rect.min.x, pos.x);
+                            scrub_to = Some(snap_time_to_fps(
+                                raw_t,
+                                self.ui.anim.fps,
+                                self.ui.anim.snap_frames && r_resp.clicked(),
+                            ));
                         }
                     }
                 });
 
-            ui.label(RichText::new("Len:").small().color(theme::TEXT_DIM));
-            let len_dv = ui.add(
-                egui::DragValue::new(&mut self.ui.anim.timeline_length)
-                    .range(0.1..=120.0)
-                    .speed(0.05)
-                    .suffix("s")
-                    .max_decimals(2),
-            );
-            if len_dv.changed() {
-                self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.1, 120.0);
-                if self.ui.anim.time > self.ui.anim.timeline_length {
-                    self.ui.anim.time = self.ui.anim.timeline_length;
-                }
-            }
-            if ui.small_button("+1s").on_hover_text("Extend animation length by 1 second").clicked() {
-                self.ui.anim.timeline_length = (self.ui.anim.timeline_length + 1.0).min(120.0);
-            }
-            let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
-            let slider = ui.add(
-                egui::Slider::new(&mut self.ui.anim.time, 0.0..=duration)
-                    .suffix("s")
-                    .fixed_decimals(2),
-            );
-            self.game.touch.zones.direct_drag.push(slider.rect.expand(8.0));
-            if slider.drag_started() || slider.dragged() || (slider.changed() && slider.has_focus()) {
-                self.ui.anim.playing = false;
-                self.ui.anim.last_tick = None;
-                self.apply_live_pose(rig_r, clip_r);
-            }
-
-            if ui.button("+ Add Keyframe").clicked() {
-                let t = (self.ui.anim.time * 100.0).round() / 100.0;
-                self.ensure_keyframe_at(clip_r, t);
-                self.ui.anim.selected_kf_time = Some(t);
-            }
-
-            let near_kf = kfs
-                .iter()
-                .filter(|k| k.kf_ref.is_some() && (k.time - self.ui.anim.time).abs() < 0.05)
-                .min_by(|a, b| {
-                    (a.time - self.ui.anim.time)
-                        .abs()
-                        .partial_cmp(&(b.time - self.ui.anim.time).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|k| k.kf_ref);
-            if ui
-                .add_enabled(near_kf.is_some(), egui::Button::new("Delete Keyframe"))
-                .clicked()
-            {
-                if let Some(kr) = near_kf {
-                    self.game.doc.remove(&[kr]);
-                    if kfs.len() <= 1 {
-                        self.stop_anim_preview();
-                    } else {
-                        self.apply_live_pose(rig_r, clip_r);
-                    }
-                }
-            }
-        });
-
-        ui.separator();
-
-        // Main body: left joint list, right Clip timeline + pose sliders OR Graph Editor
-        let joints = rig_joints(&self.game.doc, rig_r);
-        let avail_h = ui.available_height().max(140.0);
-
-        ui.columns(2, |cols| {
-            // Left column (narrower feel via scroll area): Joint list
-            cols[0].set_max_width(210.0);
-            cols[0].label(RichText::new("Rig Joints").strong());
-            egui::ScrollArea::vertical()
-                .id_salt("anim_joints_scroll")
-                .max_height(avail_h - 22.0)
-                .show(&mut cols[0], |ui| {
-                    if joints.is_empty() {
-                        ui.label(RichText::new("No Motor6D or Bone joints found.").color(theme::TEXT_DIM));
-                    }
-                    for j in &joints {
-                        let sel = self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str());
-                        let label = if j.motor_name != j.part1_name {
-                            format!("{} ({})", j.part1_name, j.motor_name)
-                        } else {
-                            j.part1_name.clone()
-                        };
-                        if ui.selectable_label(sel, label).clicked() {
-                            self.ui.anim.selected_joint = Some(j.part1_name.clone());
-                            if self.game.doc.exists(j.part1) {
-                                self.game.doc.selection = vec![j.part1];
-                                if self.tool == crate::app::Tool::Select {
-                                    self.tool = crate::app::Tool::Rotate;
+                // --- 2. Pinned Events / Markers Row ---
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(tree_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let bg = ui.max_rect();
+                            ui.painter().rect_filled(bg, 0.0, Color32::from_rgb(24, 28, 42));
+                            ui.painter().line_segment(
+                                [Pos2::new(bg.min.x, bg.max.y), Pos2::new(bg.max.x, bg.max.y)],
+                                Stroke::new(1.0, ECLIPSE_BORDER),
+                            );
+                            ui.painter().line_segment(
+                                [Pos2::new(bg.max.x, bg.min.y), Pos2::new(bg.max.x, bg.max.y)],
+                                Stroke::new(1.0, ECLIPSE_BORDER),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("⚑ Events").small().strong().color(ECLIPSE_EVENT_COL));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(4.0);
+                                if ui
+                                    .small_button("+")
+                                    .on_hover_text("Add KeyframeMarker event at playhead")
+                                    .clicked()
+                                {
+                                    self.ui.anim.adding_marker_inline = !self.ui.anim.adding_marker_inline;
+                                    self.ui.anim.editing_marker = None;
                                 }
+                            });
+                        },
+                    );
+
+                    let (e_rect, e_resp) =
+                        ui.allocate_exact_size(Vec2::new(lane_view_w, row_h), Sense::click());
+                    let ep = ui.painter_at(e_rect);
+                    ep.rect_filled(e_rect, 0.0, Color32::from_rgb(22, 26, 38));
+                    ep.line_segment(
+                        [Pos2::new(e_rect.min.x, e_rect.max.y), Pos2::new(e_rect.max.x, e_rect.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+
+                    for kf in kfs {
+                        if kf.markers.is_empty() {
+                            continue;
+                        }
+                        let x = time_to_x(e_rect.min.x, kf.time);
+                        if x < e_rect.min.x - 10.0 || x > e_rect.max.x + 10.0 {
+                            continue;
+                        }
+                        let flag = vec![
+                            Pos2::new(x, e_rect.max.y - 4.0),
+                            Pos2::new(x - 5.0, e_rect.min.y + 4.0),
+                            Pos2::new(x + 5.0, e_rect.min.y + 4.0),
+                        ];
+                        ep.add(egui::Shape::convex_polygon(
+                            flag,
+                            ECLIPSE_EVENT_COL,
+                            Stroke::new(1.0, Color32::BLACK),
+                        ));
+                        if let Some(first) = kf.markers.first() {
+                            let tag = if kf.markers.len() > 1 {
+                                format!("{} (+{})", first.name, kf.markers.len() - 1)
+                            } else {
+                                first.name.clone()
+                            };
+                            ep.text(
+                                Pos2::new(x + 6.5, e_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                tag,
+                                FontId::proportional(9.5),
+                                ECLIPSE_EVENT_COL,
+                            );
+                        }
+                    }
+
+                    // Playhead line
+                    let px = time_to_x(e_rect.min.x, self.ui.anim.time);
+                    if px >= e_rect.min.x && px <= e_rect.max.x {
+                        ep.line_segment(
+                            [Pos2::new(px, e_rect.min.y), Pos2::new(px, e_rect.max.y)],
+                            Stroke::new(1.5, ECLIPSE_PLAYHEAD),
+                        );
+                    }
+
+                    if e_resp.clicked() {
+                        if let Some(pos) = e_resp.interact_pointer_pos() {
+                            // Hit-test markers first
+                            let mut hit_marker = None;
+                            for kf in kfs {
+                                if let Some(first) = kf.markers.first() {
+                                    let x = time_to_x(e_rect.min.x, kf.time);
+                                    if (pos.x - x).abs() <= hit_radius + 4.0 {
+                                        hit_marker = Some((
+                                            first.marker_ref,
+                                            first.name.clone(),
+                                            first.value.clone(),
+                                            kf.time,
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some((mr, mn, mv, mt)) = hit_marker {
+                                self.ui.anim.editing_marker = Some((mr, mn, mv));
+                                self.ui.anim.adding_marker_inline = false;
+                                scrub_to = Some(mt);
+                            } else {
+                                scrub_to = Some(x_to_time(e_rect.min.x, pos.x));
                             }
                         }
                     }
                 });
 
-            // Right column: Clip Editor or Graph Editor
-            match self.ui.anim.mode {
-                AnimViewMode::Clip => {
-                    self.clip_editor_right_ui(&mut cols[1], rig_r, clip_r, &kfs, duration);
-                }
-                AnimViewMode::Graph => {
-                    self.graph_editor_right_ui(&mut cols[1], rig_r, clip_r, &kfs, duration);
-                }
-            }
-        });
-    }
-
-    fn clip_editor_right_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        rig_r: Ref,
-        clip_r: Ref,
-        kfs: &[KeyframeData],
-        duration: f32,
-    ) {
-        // 1. Visual Timeline with diamond keyframe markers
-        let timeline_w = ui.available_width().max(200.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(timeline_w, 44.0), Sense::click_and_drag());
-        self.game.touch.zones.direct_drag.push(rect.expand(6.0));
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, theme::PANEL_DARK);
-        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::DIVIDER), egui::StrokeKind::Inside);
-
-        let pad_x = 12.0;
-        let track_w = (rect.width() - pad_x * 2.0).max(1.0);
-        let time_to_x = |t: f32| rect.min.x + pad_x + (t / duration).clamp(0.0, 1.0) * track_w;
-
-        // Tick marks
-        let steps = 5;
-        for i in 0..=steps {
-            let frac = i as f32 / steps as f32;
-            let x = rect.min.x + pad_x + frac * track_w;
-            painter.line_segment(
-                [Pos2::new(x, rect.min.y + 2.0), Pos2::new(x, rect.min.y + 12.0)],
-                Stroke::new(1.0, theme::DIVIDER),
-            );
-            painter.text(
-                Pos2::new(x, rect.min.y + 14.0),
-                egui::Align2::CENTER_TOP,
-                format!("{:.2}s", frac * duration),
-                FontId::proportional(9.5),
-                theme::TEXT_DIM,
-            );
-        }
-
-        // Diamond markers hit-testing, selection, horizontal retiming drag, and timeline scrubbing
-        let cy = rect.max.y - 12.0;
-        let hit_radius = if cfg!(target_os = "android") { 16.0 } else { 11.0 };
-        let find_hit_kf = |pos: Pos2| -> Option<(Ref, f32)> {
-            kfs.iter()
-                .filter_map(|kf| {
-                    let dx = (time_to_x(kf.time) - pos.x).abs();
-                    let dy = (cy - pos.y).abs();
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    (dist <= hit_radius).then_some((kf.kf_ref, kf.time, dist))
-                })
-                .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(kr, t, _)| (kr, t))
-        };
-
-        if resp.drag_started() {
-            let start_pos = ui
-                .input(|i| i.pointer.press_origin())
-                .or_else(|| resp.interact_pointer_pos());
-            if let Some(pos) = start_pos {
-                if let Some((kf_r, kf_t)) = find_hit_kf(pos) {
-                    if kf_r.is_some() {
-                        self.ui.anim.dragging_kf = Some((kf_r, kf_t, kf_t));
+                // Inline Add/Edit Marker Bar (when triggered from Events row)
+                if self.ui.anim.adding_marker_inline {
+                    let mut do_add = false;
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(26, 34, 48))
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("New Event:").small().color(ECLIPSE_EVENT_COL));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ui.anim.new_marker_name)
+                                        .hint_text("Name (e.g. Footstep)")
+                                        .desired_width(115.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ui.anim.new_marker_value)
+                                        .hint_text("Value (opt)")
+                                        .desired_width(95.0),
+                                );
+                                let ok = !self.ui.anim.new_marker_name.trim().is_empty();
+                                if ui.add_enabled(ok, egui::Button::new("Add")).clicked() {
+                                    do_add = true;
+                                }
+                                if ui.small_button("×").clicked() {
+                                    self.ui.anim.adding_marker_inline = false;
+                                }
+                            });
+                        });
+                    if do_add {
+                        let name = self.ui.anim.new_marker_name.trim().to_string();
+                        let val = self.ui.anim.new_marker_value.trim().to_string();
+                        if !name.is_empty() {
+                            let t = snap_time_to_fps(
+                                self.ui.anim.time,
+                                self.ui.anim.fps,
+                                self.ui.anim.snap_frames,
+                            );
+                            let kf_r = self.ensure_keyframe_at(clip_r, t);
+                            self.game.doc.insert(
+                                kf_r,
+                                InstanceBuilder::new("KeyframeMarker")
+                                    .with_name(name)
+                                    .with_property("Value", Variant::String(val)),
+                            );
+                            self.ui.anim.new_marker_name.clear();
+                            self.ui.anim.new_marker_value.clear();
+                            self.ui.anim.adding_marker_inline = false;
+                        }
                     }
-                    self.ui.anim.selected_kf_time = Some(kf_t);
-                    self.ui.anim.time = kf_t;
-                    self.ui.anim.playing = false;
-                    self.ui.anim.last_tick = None;
-                    self.ui.anim.pose_euler_cache = None;
-                    self.apply_live_pose(rig_r, clip_r);
+                } else if let Some((mr, mut mname, mut mval)) = self.ui.anim.editing_marker.clone() {
+                    let mut do_save = false;
+                    let mut do_del = false;
+                    let mut do_close = false;
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(26, 34, 48))
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Edit Event:").small().color(ECLIPSE_EVENT_COL));
+                                ui.add(egui::TextEdit::singleline(&mut mname).desired_width(110.0));
+                                ui.add(egui::TextEdit::singleline(&mut mval).desired_width(95.0));
+                                if ui.button("Save").clicked() {
+                                    do_save = true;
+                                }
+                                if ui.button("Delete").clicked() {
+                                    do_del = true;
+                                }
+                                if ui.small_button("×").clicked() {
+                                    do_close = true;
+                                }
+                            });
+                        });
+                    if do_del {
+                        if self.game.doc.exists(mr) {
+                            self.game.doc.remove(&[mr]);
+                        }
+                        self.ui.anim.editing_marker = None;
+                    } else if do_save {
+                        if self.game.doc.exists(mr) && !mname.trim().is_empty() {
+                            self.game.doc.set_props(
+                                "Edit KeyframeMarker",
+                                vec![
+                                    (mr, ustr("Name"), Variant::String(mname.trim().to_string())),
+                                    (mr, ustr("Value"), Variant::String(mval.trim().to_string())),
+                                ],
+                                None,
+                            );
+                        }
+                        self.ui.anim.editing_marker = None;
+                    } else if do_close {
+                        self.ui.anim.editing_marker = None;
+                    } else {
+                        self.ui.anim.editing_marker = Some((mr, mname, mval));
+                    }
+                }
+
+                // --- 3. Pinned Summary / Master Keyframe Row ---
+                ui.horizontal(|ui| {
+                    let (m_lbl, _) = ui.allocate_exact_size(Vec2::new(tree_w, row_h), Sense::hover());
+                    let mp = ui.painter_at(m_lbl);
+                    mp.rect_filled(m_lbl, 0.0, Color32::from_rgb(34, 29, 52));
+                    mp.line_segment(
+                        [Pos2::new(m_lbl.min.x, m_lbl.max.y), Pos2::new(m_lbl.max.x, m_lbl.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+                    mp.line_segment(
+                        [Pos2::new(m_lbl.max.x, m_lbl.min.y), Pos2::new(m_lbl.max.x, m_lbl.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+                    mp.text(
+                        Pos2::new(m_lbl.min.x + 8.0, m_lbl.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "◆ Summary (All Keys)",
+                        FontId::proportional(10.5),
+                        Color32::from_rgb(225, 208, 255),
+                    );
+
+                    let (m_rect, m_resp) =
+                        ui.allocate_exact_size(Vec2::new(lane_view_w, row_h), Sense::click_and_drag());
+                    self.game.touch.zones.direct_drag.push(m_rect.expand(4.0));
+                    let lp = ui.painter_at(m_rect);
+                    lp.rect_filled(m_rect, 0.0, Color32::from_rgb(31, 27, 46));
+                    lp.line_segment(
+                        [Pos2::new(m_rect.min.x, m_rect.max.y), Pos2::new(m_rect.max.x, m_rect.max.y)],
+                        Stroke::new(1.0, ECLIPSE_BORDER),
+                    );
+
+                    // Vertical grid lines
+                    for i in 0..=grid_steps {
+                        let x = time_to_x(m_rect.min.x, (i as f32 / grid_steps as f32) * duration);
+                        if x >= m_rect.min.x && x <= m_rect.max.x {
+                            lp.line_segment(
+                                [Pos2::new(x, m_rect.min.y), Pos2::new(x, m_rect.max.y)],
+                                Stroke::new(0.75, Color32::from_rgb(42, 38, 60)),
+                            );
+                        }
+                    }
+
+                    // Draw master diamonds
+                    let cy = m_rect.center().y;
+                    for kf in kfs {
+                        let kt = match self.ui.anim.dragging_kf {
+                            Some((dr, _, cur_t)) if dr == kf.kf_ref => cur_t,
+                            _ => kf.time,
+                        };
+                        let x = time_to_x(m_rect.min.x, kt);
+                        if x < m_rect.min.x - 8.0 || x > m_rect.max.x + 8.0 {
+                            continue;
+                        }
+                        let is_sel = dragging_kf_ref == Some(kf.kf_ref)
+                            || self
+                                .ui
+                                .anim
+                                .selected_kf_time
+                                .is_some_and(|st| (kt - st).abs() < 0.012);
+                        let r = if is_sel { 6.0 } else { 4.8 };
+                        let fill = if is_sel {
+                            Color32::WHITE
+                        } else {
+                            ECLIPSE_ACCENT
+                        };
+                        let stroke = Stroke::new(if is_sel { 1.5 } else { 1.0 }, Color32::BLACK);
+                        let pts = vec![
+                            Pos2::new(x, cy - r),
+                            Pos2::new(x + r, cy),
+                            Pos2::new(x, cy + r),
+                            Pos2::new(x - r, cy),
+                        ];
+                        lp.add(egui::Shape::convex_polygon(pts, fill, stroke));
+                    }
+
+                    let px = time_to_x(m_rect.min.x, self.ui.anim.time);
+                    if px >= m_rect.min.x && px <= m_rect.max.x {
+                        lp.line_segment(
+                            [Pos2::new(px, m_rect.min.y), Pos2::new(px, m_rect.max.y)],
+                            Stroke::new(1.5, ECLIPSE_PLAYHEAD),
+                        );
+                    }
+
+                    // Master row hit-test for drag-to-retime & click-to-select
+                    if m_resp.drag_started() {
+                        if let Some(pos) = ui
+                            .input(|i| i.pointer.press_origin())
+                            .or_else(|| m_resp.interact_pointer_pos())
+                        {
+                            let hit = kfs
+                                .iter()
+                                .filter_map(|kf| {
+                                    let dx = (time_to_x(m_rect.min.x, kf.time) - pos.x).abs();
+                                    (dx <= hit_radius).then_some((kf.kf_ref, kf.time, dx))
+                                })
+                                .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+                            if let Some((kr, kt, _)) = hit {
+                                if kr.is_some() {
+                                    start_drag_kf = Some((kr, kt));
+                                }
+                                select_kf_time = Some(kt);
+                                scrub_to = Some(kt);
+                            }
+                        }
+                    }
+                    if m_resp.dragged() {
+                        if let Some(pos) = m_resp.interact_pointer_pos() {
+                            let raw_t = x_to_time(m_rect.min.x, pos.x);
+                            if let Some((kr, orig_t, _)) = self.ui.anim.dragging_kf {
+                                let new_t = snap_time_to_fps(
+                                    raw_t,
+                                    self.ui.anim.fps,
+                                    self.ui.anim.snap_frames,
+                                );
+                                self.ui.anim.dragging_kf = Some((kr, orig_t, new_t));
+                                self.game
+                                    .doc
+                                    .set_prop_live(kr, ustr("Time"), Variant::Float32(new_t));
+                                scrub_to = Some(new_t);
+                                select_kf_time = Some(new_t);
+                            } else {
+                                scrub_to = Some(raw_t);
+                            }
+                        }
+                    }
+                    if m_resp.clicked() {
+                        if let Some(pos) = m_resp.interact_pointer_pos() {
+                            let hit = kfs
+                                .iter()
+                                .filter_map(|kf| {
+                                    let dx = (time_to_x(m_rect.min.x, kf.time) - pos.x).abs();
+                                    (dx <= hit_radius).then_some((kf.time, dx))
+                                })
+                                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                            if let Some((kt, _)) = hit {
+                                select_kf_time = Some(kt);
+                                scrub_to = Some(kt);
+                            } else {
+                                scrub_to = Some(x_to_time(m_rect.min.x, pos.x));
+                                self.ui.anim.selected_kf_time = None;
+                            }
+                        }
+                    }
+                });
+
+                // --- 4. Synchronized Vertical Scroll Area: Hierarchical Joint Tree + Per-Joint Keyframe Lanes ---
+                let tree_rows = build_joint_tree(joints, &self.ui.anim.collapsed_joints);
+                let pan_bar_h = if max_pan_px > 1.0 { 22.0 } else { 0.0 };
+                let scroll_h = (ui.available_height() - pan_bar_h).max(80.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("ruanim_dope_tracks_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+                        if tree_rows.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("No Motor6D / AnimationConstraint / Bone joints found on this rig.")
+                                    .color(theme::TEXT_DIM),
+                            );
+                        }
+
+                        for (visual_idx, row) in tree_rows.iter().enumerate() {
+                            let j = &joints[row.joint_idx];
+                            let is_sel_joint =
+                                self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str());
+                            let is_locked = self.ui.anim.locked_joints.contains(&j.part1_name);
+                            let is_muted = self.ui.anim.muted_joints.contains(&j.part1_name);
+                            let is_collapsed = self.ui.anim.collapsed_joints.contains(&j.part1_name);
+
+                            let row_bg = if is_sel_joint {
+                                ECLIPSE_ROW_SEL
+                            } else if visual_idx % 2 == 0 {
+                                ECLIPSE_ROW_EVEN
+                            } else {
+                                ECLIPSE_ROW_ODD
+                            };
+
+                            ui.horizontal(|ui| {
+                                // Left Joint Tree Cell
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(tree_w, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let cell_rect = ui.max_rect();
+                                        let cp = ui.painter();
+                                        cp.rect_filled(cell_rect, 0.0, row_bg);
+                                        cp.line_segment(
+                                            [
+                                                Pos2::new(cell_rect.min.x, cell_rect.max.y),
+                                                Pos2::new(cell_rect.max.x, cell_rect.max.y),
+                                            ],
+                                            Stroke::new(0.5, Color32::from_rgb(38, 34, 54)),
+                                        );
+                                        cp.line_segment(
+                                            [
+                                                Pos2::new(cell_rect.max.x, cell_rect.min.y),
+                                                Pos2::new(cell_rect.max.x, cell_rect.max.y),
+                                            ],
+                                            Stroke::new(1.0, ECLIPSE_BORDER),
+                                        );
+
+                                        let indent = (row.depth as f32 * 10.0).min(40.0);
+                                        ui.add_space(4.0 + indent);
+
+                                        if row.has_children {
+                                            let chev = if is_collapsed { "▸" } else { "▾" };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(RichText::new(chev).small())
+                                                        .frame(false)
+                                                        .min_size(Vec2::new(14.0, row_h - 4.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                toggle_collapse = Some(j.part1_name.clone());
+                                            }
+                                        } else {
+                                            ui.add_space(10.0);
+                                        }
+
+                                        // Joint name button
+                                        let name_col = if is_muted {
+                                            Color32::from_gray(115)
+                                        } else if is_locked {
+                                            ECLIPSE_LOCK_COL
+                                        } else if is_sel_joint {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(210, 205, 230)
+                                        };
+                                        let max_lbl_w = (tree_w - indent - 82.0).max(36.0);
+                                        let mut lbl_rt = RichText::new(&j.part1_name).small().color(name_col);
+                                        if is_muted {
+                                            lbl_rt = lbl_rt.strikethrough();
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(max_lbl_w, row_h - 4.0),
+                                                egui::Button::new(lbl_rt).frame(false).truncate(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{} ({} → {})",
+                                                j.motor_name, j.part0_name, j.part1_name
+                                            ))
+                                            .clicked()
+                                        {
+                                            select_joint_row = Some((j.part1_name.clone(), j.part1));
+                                        }
+
+                                        // Right-aligned Lock / Mute / +Key buttons
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.add_space(3.0);
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("◆")
+                                                            .small()
+                                                            .color(ECLIPSE_ACCENT),
+                                                    )
+                                                    .frame(false)
+                                                    .min_size(Vec2::new(16.0, row_h - 4.0)),
+                                                )
+                                                .on_hover_text("Add keyframe for this joint at playhead")
+                                                .clicked()
+                                            {
+                                                quick_key_joint = Some(j.part1_name.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("M")
+                                                            .small()
+                                                            .color(if is_muted {
+                                                                ECLIPSE_MUTE_COL
+                                                            } else {
+                                                                Color32::from_gray(115)
+                                                            }),
+                                                    )
+                                                    .frame(false)
+                                                    .min_size(Vec2::new(15.0, row_h - 4.0)),
+                                                )
+                                                .on_hover_text("Mute / hide joint animation")
+                                                .clicked()
+                                            {
+                                                toggle_mute = Some(j.part1_name.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("L")
+                                                            .small()
+                                                            .color(if is_locked {
+                                                                ECLIPSE_LOCK_COL
+                                                            } else {
+                                                                Color32::from_gray(115)
+                                                            }),
+                                                    )
+                                                    .frame(false)
+                                                    .min_size(Vec2::new(14.0, row_h - 4.0)),
+                                                )
+                                                .on_hover_text("Lock joint against edits")
+                                                .clicked()
+                                            {
+                                                toggle_lock = Some(j.part1_name.clone());
+                                            }
+                                        });
+                                    },
+                                );
+
+                                // Right Per-Joint Keyframe Lane
+                                let (lane_rect, lane_resp) = ui.allocate_exact_size(
+                                    Vec2::new(lane_view_w, row_h),
+                                    Sense::click_and_drag(),
+                                );
+                                self.game.touch.zones.direct_drag.push(lane_rect.expand(3.0));
+                                let lp = ui.painter_at(lane_rect);
+                                lp.rect_filled(lane_rect, 0.0, row_bg);
+                                lp.line_segment(
+                                    [
+                                        Pos2::new(lane_rect.min.x, lane_rect.max.y),
+                                        Pos2::new(lane_rect.max.x, lane_rect.max.y),
+                                    ],
+                                    Stroke::new(0.5, Color32::from_rgb(38, 34, 54)),
+                                );
+
+                                // Vertical grid lines
+                                for i in 0..=grid_steps {
+                                    let x = time_to_x(
+                                        lane_rect.min.x,
+                                        (i as f32 / grid_steps as f32) * duration,
+                                    );
+                                    if x >= lane_rect.min.x && x <= lane_rect.max.x {
+                                        lp.line_segment(
+                                            [Pos2::new(x, lane_rect.min.y), Pos2::new(x, lane_rect.max.y)],
+                                            Stroke::new(0.75, Color32::from_rgb(38, 34, 55)),
+                                        );
+                                    }
+                                }
+
+                                // Draw diamonds ONLY where THIS joint has an active pose (weight > 0)
+                                let cy = lane_rect.center().y;
+                                for kf in kfs {
+                                    let Some(pose) = lookup_joint_value(
+                                        &kf.poses,
+                                        &j.part1_name,
+                                        Some(j.motor_name.as_str()),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if pose.weight <= 0.0 {
+                                        continue;
+                                    }
+                                    let kt = match self.ui.anim.dragging_kf {
+                                        Some((dr, _, cur_t)) if dr == kf.kf_ref => cur_t,
+                                        _ => kf.time,
+                                    };
+                                    let x = time_to_x(lane_rect.min.x, kt);
+                                    if x < lane_rect.min.x - 8.0 || x > lane_rect.max.x + 8.0 {
+                                        continue;
+                                    }
+                                    let is_sel = dragging_kf_ref == Some(kf.kf_ref)
+                                        || (is_sel_joint
+                                            && self
+                                                .ui
+                                                .anim
+                                                .selected_kf_time
+                                                .is_some_and(|st| (kt - st).abs() < 0.012));
+                                    let fill = if is_muted {
+                                        Color32::from_gray(95)
+                                    } else {
+                                        pose.easing_style.color()
+                                    };
+                                    let r = if is_sel { 5.8 } else { 4.5 };
+                                    let stroke = if is_sel {
+                                        Stroke::new(1.5, Color32::WHITE)
+                                    } else {
+                                        Stroke::new(1.0, Color32::BLACK)
+                                    };
+                                    let pts = vec![
+                                        Pos2::new(x, cy - r),
+                                        Pos2::new(x + r, cy),
+                                        Pos2::new(x, cy + r),
+                                        Pos2::new(x - r, cy),
+                                    ];
+                                    lp.add(egui::Shape::convex_polygon(pts, fill, stroke));
+                                }
+
+                                // Vertical playhead line
+                                let px = time_to_x(lane_rect.min.x, self.ui.anim.time);
+                                if px >= lane_rect.min.x && px <= lane_rect.max.x {
+                                    lp.line_segment(
+                                        [Pos2::new(px, lane_rect.min.y), Pos2::new(px, lane_rect.max.y)],
+                                        Stroke::new(1.5, ECLIPSE_PLAYHEAD),
+                                    );
+                                }
+
+                                // Hit-test joint lane diamonds for direct drag-to-retime & click
+                                if lane_resp.drag_started() {
+                                    if let Some(pos) = ui
+                                        .input(|i| i.pointer.press_origin())
+                                        .or_else(|| lane_resp.interact_pointer_pos())
+                                    {
+                                        let hit = kfs
+                                            .iter()
+                                            .filter(|kf| {
+                                                lookup_joint_value(
+                                                    &kf.poses,
+                                                    &j.part1_name,
+                                                    Some(j.motor_name.as_str()),
+                                                )
+                                                .is_some_and(|p| p.weight > 0.0)
+                                            })
+                                            .filter_map(|kf| {
+                                                let dx = (time_to_x(lane_rect.min.x, kf.time) - pos.x).abs();
+                                                (dx <= hit_radius).then_some((kf.kf_ref, kf.time, dx))
+                                            })
+                                            .min_by(|a, b| {
+                                                a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)
+                                            });
+                                        select_joint_row = Some((j.part1_name.clone(), j.part1));
+                                        if let Some((kr, kt, _)) = hit {
+                                            if kr.is_some() && !is_locked {
+                                                start_drag_kf = Some((kr, kt));
+                                            }
+                                            select_kf_time = Some(kt);
+                                            scrub_to = Some(kt);
+                                        }
+                                    }
+                                }
+                                if lane_resp.dragged() {
+                                    if let Some(pos) = lane_resp.interact_pointer_pos() {
+                                        let raw_t = x_to_time(lane_rect.min.x, pos.x);
+                                        if let Some((kr, orig_t, _)) = self.ui.anim.dragging_kf {
+                                            let new_t = snap_time_to_fps(
+                                                raw_t,
+                                                self.ui.anim.fps,
+                                                self.ui.anim.snap_frames,
+                                            );
+                                            self.ui.anim.dragging_kf = Some((kr, orig_t, new_t));
+                                            self.game.doc.set_prop_live(
+                                                kr,
+                                                ustr("Time"),
+                                                Variant::Float32(new_t),
+                                            );
+                                            scrub_to = Some(new_t);
+                                            select_kf_time = Some(new_t);
+                                        } else {
+                                            scrub_to = Some(raw_t);
+                                        }
+                                    }
+                                }
+                                if lane_resp.clicked() {
+                                    if let Some(pos) = lane_resp.interact_pointer_pos() {
+                                        select_joint_row = Some((j.part1_name.clone(), j.part1));
+                                        let hit = kfs
+                                            .iter()
+                                            .filter(|kf| {
+                                                lookup_joint_value(
+                                                    &kf.poses,
+                                                    &j.part1_name,
+                                                    Some(j.motor_name.as_str()),
+                                                )
+                                                .is_some_and(|p| p.weight > 0.0)
+                                            })
+                                            .filter_map(|kf| {
+                                                let dx = (time_to_x(lane_rect.min.x, kf.time) - pos.x).abs();
+                                                (dx <= hit_radius).then_some((kf.time, dx))
+                                            })
+                                            .min_by(|a, b| {
+                                                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                                            });
+                                        if let Some((kt, _)) = hit {
+                                            select_kf_time = Some(kt);
+                                            scrub_to = Some(kt);
+                                        } else {
+                                            scrub_to = Some(x_to_time(lane_rect.min.x, pos.x));
+                                            self.ui.anim.selected_kf_time = None;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                // --- 5. Horizontal Pan Bar when zoomed in ---
+                if max_pan_px > 1.0 {
+                    ui.horizontal(|ui| {
+                        ui.add_space(tree_w + 4.0);
+                        ui.label(RichText::new("Pan:").small().color(theme::TEXT_DIM));
+                        let sl = ui.add(
+                            egui::Slider::new(&mut self.ui.anim.timeline_pan, 0.0..=1.0)
+                                .show_value(false),
+                        );
+                        self.game.touch.zones.direct_drag.push(sl.rect.expand(6.0));
+                    });
+                }
+            });
+
+        // Apply deferred state mutations cleanly
+        if let Some(name) = toggle_collapse {
+            if !self.ui.anim.collapsed_joints.remove(&name) {
+                self.ui.anim.collapsed_joints.insert(name);
+            }
+        }
+        if let Some(name) = toggle_lock {
+            if !self.ui.anim.locked_joints.remove(&name) {
+                self.ui.anim.locked_joints.insert(name);
+            }
+        }
+        if let Some(name) = toggle_mute {
+            if !self.ui.anim.muted_joints.remove(&name) {
+                self.ui.anim.muted_joints.insert(name);
+            }
+            self.apply_live_pose(rig_r, clip_r);
+        }
+        if let Some((jname, part1_r)) = select_joint_row {
+            self.ui.anim.selected_joint = Some(jname);
+            self.ui.anim.pose_euler_cache = None;
+            if self.game.doc.exists(part1_r) {
+                self.game.doc.selection = vec![part1_r];
+                if self.tool == crate::app::Tool::Select {
+                    self.tool = crate::app::Tool::Rotate;
                 }
             }
         }
-
-        if resp.dragged() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let frac = ((pos.x - (rect.min.x + pad_x)) / track_w).clamp(0.0, 1.0);
-                if let Some((kf_r, orig_t, _cur_t)) = self.ui.anim.dragging_kf {
-                    let new_t = ((frac * duration) * 100.0).round() / 100.0;
-                    self.ui.anim.dragging_kf = Some((kf_r, orig_t, new_t));
-                    self.game
-                        .doc
-                        .set_prop_live(kf_r, ustr("Time"), Variant::Float32(new_t));
-                    self.ui.anim.time = new_t;
-                    self.ui.anim.selected_kf_time = Some(new_t);
-                    self.ui.anim.playing = false;
-                    self.ui.anim.last_tick = None;
-                    self.ui.anim.pose_euler_cache = None;
-                    self.apply_live_pose(rig_r, clip_r);
-                } else {
-                    self.ui.anim.time = frac * duration;
-                    self.ui.anim.playing = false;
-                    self.ui.anim.last_tick = None;
-                    self.ui.anim.pose_euler_cache = None;
-                    self.apply_live_pose(rig_r, clip_r);
-                }
+        if let Some(jname) = quick_key_joint {
+            if !self.ui.anim.locked_joints.contains(&jname) {
+                let t = snap_time_to_fps(
+                    self.ui.anim.time,
+                    self.ui.anim.fps,
+                    self.ui.anim.snap_frames,
+                );
+                let evaluated = evaluate_clip(kfs, self.ui.anim.time);
+                let motor_alias = joints
+                    .iter()
+                    .find(|jj| jj.part1_name == jname)
+                    .map(|jj| jj.motor_name.as_str());
+                let xf = lookup_joint_value(&evaluated, &jname, motor_alias)
+                    .copied()
+                    .unwrap_or(Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    });
+                self.write_joint_pose_inner(clip_r, t, &jname, xf, false);
+                self.ui.anim.selected_joint = Some(jname);
+                self.ui.anim.selected_kf_time = Some(t);
+                self.apply_live_pose(rig_r, clip_r);
             }
         }
+        if let Some((kr, kt)) = start_drag_kf {
+            self.ui.anim.dragging_kf = Some((kr, kt, kt));
+        }
+        if let Some(st) = select_kf_time {
+            self.ui.anim.selected_kf_time = Some(st);
+        }
+        if let Some(nt) = scrub_to {
+            self.ui.anim.time = nt.clamp(0.0, duration);
+            self.ui.anim.playing = false;
+            self.ui.anim.last_tick = None;
+            self.ui.anim.pose_euler_cache = None;
+            self.apply_live_pose(rig_r, clip_r);
+        }
 
-        if resp.drag_stopped()
-            || (!ui.input(|i| i.pointer.primary_down()) && self.ui.anim.dragging_kf.is_some())
-        {
+        // Commit keyframe retime drag on pointer release
+        if !ui.input(|i| i.pointer.primary_down()) && self.ui.anim.dragging_kf.is_some() {
             if let Some((kf_r, orig_t, new_t)) = self.ui.anim.dragging_kf.take() {
                 if (new_t - orig_t).abs() > 1e-4 {
                     self.game.doc.record_props(
@@ -2990,119 +4867,44 @@ impl Editor {
                 self.apply_live_pose(rig_r, clip_r);
             }
         }
+    }
 
-        if resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                if let Some((_kf_r, kf_t)) = find_hit_kf(pos) {
-                    self.ui.anim.selected_kf_time = Some(kf_t);
-                    self.ui.anim.time = kf_t;
-                } else {
-                    let frac = ((pos.x - (rect.min.x + pad_x)) / track_w).clamp(0.0, 1.0);
-                    self.ui.anim.time = frac * duration;
-                    self.ui.anim.selected_kf_time = None;
-                }
-                self.ui.anim.playing = false;
-                self.ui.anim.last_tick = None;
-                self.ui.anim.pose_euler_cache = None;
-                self.apply_live_pose(rig_r, clip_r);
-            }
-        }
+    // -----------------------------------------------------------------------
+    // Precision Mobile Pose Inspector Drawer
+    // -----------------------------------------------------------------------
 
-        // Diamond markers for each keyframe + event flags for KeyframeMarkers
-        let event_col = Color32::from_rgb(80, 210, 240);
-        let dragging_kf_ref = self.ui.anim.dragging_kf.map(|(r, _, _)| r);
-        let sel_joint_motor = self.ui.anim.selected_joint.as_deref().and_then(|sj| {
-            rig_joints(&self.game.doc, rig_r)
-                .into_iter()
-                .find(|j| j.part1_name == sj)
-                .map(|j| j.motor_name)
-        });
-        for kf in kfs {
-            let kf_time = match self.ui.anim.dragging_kf {
-                Some((dr, _, cur_t)) if dr == kf.kf_ref => cur_t,
-                _ => kf.time,
-            };
-            let x = time_to_x(kf_time);
-            let is_dragged = dragging_kf_ref == Some(kf.kf_ref);
-            let is_selected = is_dragged
-                || self
-                    .ui
-                    .anim
-                    .selected_kf_time
-                    .is_some_and(|st| (kf_time - st).abs() < 0.01);
-            let is_near = (kf_time - self.ui.anim.time).abs() < 0.025;
-            let has_selected_joint_pose = self.ui.anim.selected_joint.as_deref().is_none_or(|sj| {
-                lookup_joint_value(&kf.poses, sj, sel_joint_motor.as_deref())
-                    .is_some_and(|p| p.weight > 0.0)
-            });
-            let fill = if is_selected || is_near {
-                theme::SELECT
-            } else if has_selected_joint_pose {
-                theme::WARN
-            } else {
-                Color32::from_rgb(135, 110, 65)
-            };
-            let r = if is_selected { 6.5 } else { 5.5 };
-            let stroke = if is_selected {
-                Stroke::new(1.5, Color32::WHITE)
-            } else {
-                Stroke::new(1.0, Color32::BLACK)
-            };
-            let pts = vec![
-                Pos2::new(x, cy - r),
-                Pos2::new(x + r, cy),
-                Pos2::new(x, cy + r),
-                Pos2::new(x - r, cy),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
-
-            if !kf.markers.is_empty() {
-                let flag = vec![
-                    Pos2::new(x, rect.min.y + 11.0),
-                    Pos2::new(x - 4.5, rect.min.y + 3.0),
-                    Pos2::new(x + 4.5, rect.min.y + 3.0),
-                ];
-                painter.add(egui::Shape::convex_polygon(
-                    flag,
-                    event_col,
-                    Stroke::new(1.0, Color32::BLACK),
-                ));
-                if let Some(first) = kf.markers.first() {
-                    let tag = if kf.markers.len() > 1 {
-                        format!("{} (+{})", first.name, kf.markers.len() - 1)
-                    } else {
-                        first.name.clone()
-                    };
-                    painter.text(
-                        Pos2::new(x + 6.0, rect.min.y + 2.0),
-                        egui::Align2::LEFT_TOP,
-                        tag,
-                        FontId::proportional(9.0),
-                        event_col,
-                    );
-                }
-            }
-        }
-
-        // Playhead line
-        let px = time_to_x(self.ui.anim.time);
-        painter.line_segment(
-            [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
-            Stroke::new(2.0, theme::ACCENT),
-        );
-
-        ui.add_space(6.0);
-
-        // 2. Touch-friendly Rotation (deg) & Position sliders for selected joint
+    fn pose_inspector_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        rig_r: Ref,
+        clip_r: Ref,
+        joints: &[RigJointInfo],
+        kfs: &[KeyframeData],
+    ) {
         let Some(joint_name) = self.ui.anim.selected_joint.clone() else {
-            ui.label(RichText::new("Select a joint on the left to edit its pose.").color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new("Tap a joint in the Dope Sheet or 3D viewport to edit its pose.")
+                    .color(theme::TEXT_DIM),
+            );
             return;
         };
 
-        let motor_alias = rig_joints(&self.game.doc, rig_r)
-            .into_iter()
+        let is_locked = self.ui.anim.locked_joints.contains(&joint_name);
+        let motor_alias = joints
+            .iter()
             .find(|j| j.part1_name == joint_name)
-            .map(|j| j.motor_name);
+            .map(|j| j.motor_name.clone());
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Pose: {joint_name}")).strong().color(Color32::WHITE));
+            if is_locked {
+                ui.label(RichText::new("[LOCKED]").small().color(ECLIPSE_LOCK_COL));
+                if ui.small_button("Unlock").clicked() {
+                    self.ui.anim.locked_joints.remove(&joint_name);
+                }
+            }
+        });
+
         let evaluated = evaluate_clip(kfs, self.ui.anim.time);
         let cur_xf = lookup_joint_value(&evaluated, &joint_name, motor_alias.as_deref())
             .copied()
@@ -3118,62 +4920,95 @@ impl Editor {
         let mut changed = false;
         let mut any_dragging = false;
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Pose: {joint_name}")).strong());
-            if ui.small_button("Reset Pose").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!is_locked, egui::Button::new("Reset Joint"))
+                .clicked()
+            {
                 rot = Vec3::ZERO;
                 pos = Vec3::ZERO;
                 changed = true;
                 self.ui.anim.pose_euler_cache = None;
             }
+            if ui.button("Reset All").clicked() {
+                self.reset_all_joints_at_playhead(rig_r, clip_r);
+            }
         });
 
+        ui.add_space(4.0);
         let mut slider_rects: Vec<Rect> = Vec::with_capacity(6);
-        egui::Grid::new("anim_pose_sliders")
-            .num_columns(2)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                let mut pose_slider = |ui: &mut egui::Ui, val: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, dec: usize| {
-                    let mut sl = egui::Slider::new(val, range)
-                        .clamping(egui::SliderClamping::Never)
-                        .fixed_decimals(dec);
-                    if !suffix.is_empty() {
-                        sl = sl.suffix(suffix);
-                    }
-                    let r = ui.add(sl);
-                    slider_rects.push(r.rect.expand(8.0));
-                    if r.dragged() {
-                        any_dragging = true;
-                    }
-                    if r.changed() {
-                        changed = true;
-                    }
-                };
 
-                ui.label(RichText::new("Rot X").color(Color32::from_rgb(240, 100, 100)));
-                pose_slider(ui, &mut rot.x, -180.0..=180.0, "°", 1);
-                ui.end_row();
-
-                ui.label(RichText::new("Rot Y").color(Color32::from_rgb(100, 220, 120)));
-                pose_slider(ui, &mut rot.y, -180.0..=180.0, "°", 1);
-                ui.end_row();
-
-                ui.label(RichText::new("Rot Z").color(Color32::from_rgb(100, 160, 250)));
-                pose_slider(ui, &mut rot.z, -180.0..=180.0, "°", 1);
-                ui.end_row();
-
-                ui.label("Pos X");
-                pose_slider(ui, &mut pos.x, -5.0..=5.0, "", 2);
-                ui.end_row();
-
-                ui.label("Pos Y");
-                pose_slider(ui, &mut pos.y, -5.0..=5.0, "", 2);
-                ui.end_row();
-
-                ui.label("Pos Z");
-                pose_slider(ui, &mut pos.z, -5.0..=5.0, "", 2);
-                ui.end_row();
+        let mut axis_row = |ui: &mut egui::Ui,
+                            label: &str,
+                            col: Color32,
+                            val: &mut f32,
+                            range: std::ops::RangeInclusive<f32>,
+                            step: f32,
+                            suffix: &str,
+                            dec: usize| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.label(RichText::new(label).strong().small().color(col));
+                if ui
+                    .add_enabled(
+                        !is_locked,
+                        egui::Button::new(format!("-{step}")).min_size(Vec2::new(30.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    *val -= step;
+                    changed = true;
+                }
+                let mut sl = egui::Slider::new(val, range)
+                    .clamping(egui::SliderClamping::Never)
+                    .fixed_decimals(dec);
+                if !suffix.is_empty() {
+                    sl = sl.suffix(suffix);
+                }
+                let r = ui.add_enabled(!is_locked, sl);
+                slider_rects.push(r.rect.expand(6.0));
+                if r.dragged() {
+                    any_dragging = true;
+                }
+                if r.changed() {
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(
+                        !is_locked,
+                        egui::Button::new(format!("+{step}")).min_size(Vec2::new(30.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    *val += step;
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(
+                        !is_locked,
+                        egui::Button::new(if suffix.is_empty() { "0" } else { "0°" })
+                            .min_size(Vec2::new(22.0, 22.0)),
+                    )
+                    .on_hover_text("Reset axis to 0")
+                    .clicked()
+                {
+                    *val = 0.0;
+                    changed = true;
+                }
             });
+        };
+
+        ui.label(RichText::new("Rotation (deg)").small().color(theme::TEXT_DIM));
+        axis_row(ui, "RX", Color32::from_rgb(240, 100, 100), &mut rot.x, -180.0..=180.0, 15.0, "°", 1);
+        axis_row(ui, "RY", Color32::from_rgb(100, 220, 120), &mut rot.y, -180.0..=180.0, 15.0, "°", 1);
+        axis_row(ui, "RZ", Color32::from_rgb(100, 160, 250), &mut rot.z, -180.0..=180.0, 15.0, "°", 1);
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Position (studs)").small().color(theme::TEXT_DIM));
+        axis_row(ui, "PX", Color32::from_rgb(245, 165, 80), &mut pos.x, -5.0..=5.0, 0.25, "", 2);
+        axis_row(ui, "PY", Color32::from_rgb(80, 215, 205), &mut pos.y, -5.0..=5.0, 0.25, "", 2);
+        axis_row(ui, "PZ", Color32::from_rgb(185, 130, 250), &mut pos.z, -5.0..=5.0, 0.25, "", 2);
+
         self.game.touch.zones.direct_drag.extend(slider_rects);
 
         if any_dragging {
@@ -3182,17 +5017,18 @@ impl Editor {
             self.ui.anim.pose_euler_cache = None;
         }
 
-        if changed {
+        if changed && !is_locked {
             let new_xf = Xform::from_orientation_deg(pos, rot);
-            let t = (self.ui.anim.time * 100.0).round() / 100.0;
+            let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
             self.write_joint_pose(clip_r, t, &joint_name, new_xf);
+            self.ui.anim.selected_kf_time = Some(t);
             self.apply_live_pose(rig_r, clip_r);
         }
 
         ui.add_space(6.0);
         ui.separator();
 
-        // 3. Per-keyframe EasingStyle & EasingDirection controls
+        // Current Keyframe Events quick list
         let current_kf = kfs
             .iter()
             .filter(|k| (k.time - self.ui.anim.time).abs() < 0.05)
@@ -3202,159 +5038,122 @@ impl Editor {
                     .partial_cmp(&(b.time - self.ui.anim.time).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-        let cur_pose = current_kf.and_then(|kf| {
-            lookup_joint_value(&kf.poses, &joint_name, motor_alias.as_deref())
-                .or_else(|| kf.poses.values().next())
-        });
-        let cur_style = cur_pose
-            .map(|p| p.easing_style)
-            .unwrap_or(PoseEasingStyle::Linear);
-        let cur_dir = cur_pose
-            .map(|p| p.easing_dir)
-            .unwrap_or(PoseEasingDirection::In);
-
-        let mut picked_style: Option<PoseEasingStyle> = None;
-        let mut picked_dir: Option<PoseEasingDirection> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Easing:").strong());
-            egui::ComboBox::from_id_salt("anim_easing_style")
-                .selected_text(cur_style.label())
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    for s in PoseEasingStyle::ALL {
-                        if ui.selectable_label(cur_style == s, s.label()).clicked() {
-                            picked_style = Some(s);
-                        }
-                    }
-                });
-            ui.label("Direction:");
-            egui::ComboBox::from_id_salt("anim_easing_dir")
-                .selected_text(cur_dir.label())
-                .width(72.0)
-                .show_ui(ui, |ui| {
-                    for d in PoseEasingDirection::ALL {
-                        if ui.selectable_label(cur_dir == d, d.label()).clicked() {
-                            picked_dir = Some(d);
-                        }
-                    }
-                });
-        });
-        if picked_style.is_some() || picked_dir.is_some() {
-            let t = current_kf
-                .map(|k| k.time)
-                .unwrap_or_else(|| (self.ui.anim.time * 100.0).round() / 100.0);
-            self.set_keyframe_easing(clip_r, t, picked_style, picked_dir);
-            self.apply_live_pose(rig_r, clip_r);
-        }
-
-        ui.add_space(4.0);
-        ui.separator();
-
-        // 4. Animation Events (KeyframeMarker) editing on the current Keyframe
-        ui.label(RichText::new("Animation Events (KeyframeMarker)").strong());
-        let mut delete_marker: Option<Ref> = None;
+        ui.label(RichText::new("Keyframe Events").small().strong().color(ECLIPSE_EVENT_COL));
+        let mut del_m: Option<Ref> = None;
         if let Some(kf) = current_kf {
             if kf.markers.is_empty() {
                 ui.label(
-                    RichText::new(format!("No events on keyframe at {:.2}s.", kf.time))
+                    RichText::new(format!("No events at {:.2}s", kf.time))
                         .small()
                         .color(theme::TEXT_DIM),
                 );
             } else {
                 for m in &kf.markers {
                     ui.horizontal(|ui| {
-                        let text = if m.value.is_empty() {
+                        let txt = if m.value.is_empty() {
                             m.name.clone()
                         } else {
                             format!("{} = \"{}\"", m.name, m.value)
                         };
-                        ui.label(RichText::new(text).color(event_col));
-                        if ui.small_button("Delete").clicked() {
-                            delete_marker = Some(m.marker_ref);
+                        ui.label(RichText::new(txt).small().color(ECLIPSE_EVENT_COL));
+                        if ui.small_button("×").clicked() {
+                            del_m = Some(m.marker_ref);
                         }
                     });
                 }
             }
-        } else {
-            ui.label(
-                RichText::new("No keyframe at playhead (adding an event creates one).")
-                    .small()
-                    .color(theme::TEXT_DIM),
-            );
         }
-        if let Some(mr) = delete_marker {
+        if let Some(mr) = del_m {
             self.game.doc.remove(&[mr]);
         }
-
-        let mut add_marker = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.ui.anim.new_marker_name)
-                    .hint_text("Event name")
-                    .desired_width(110.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.ui.anim.new_marker_value)
-                    .hint_text("Value (optional)")
-                    .desired_width(110.0),
-            );
-            let can_add = !self.ui.anim.new_marker_name.trim().is_empty();
-            if ui
-                .add_enabled(can_add, egui::Button::new("+ Add Event"))
-                .clicked()
-            {
-                add_marker = true;
-            }
-        });
-        if add_marker {
-            let name = self.ui.anim.new_marker_name.trim().to_string();
-            let value = self.ui.anim.new_marker_value.trim().to_string();
-            if !name.is_empty() {
-                let t = current_kf
-                    .map(|k| k.time)
-                    .unwrap_or_else(|| (self.ui.anim.time * 100.0).round() / 100.0);
-                let kf_r = self.ensure_keyframe_at(clip_r, t);
-                self.game.doc.insert(
-                    kf_r,
-                    InstanceBuilder::new("KeyframeMarker")
-                        .with_name(name)
-                        .with_property("Value", Variant::String(value)),
-                );
-                self.ui.anim.new_marker_name.clear();
-                self.ui.anim.new_marker_value.clear();
-            }
-        }
     }
+
+    // -----------------------------------------------------------------------
+    // Enhanced Interactive Graph Editor (Rot X/Y/Z + Pos X/Y/Z + Easing Curves + Draggable Points)
+    // -----------------------------------------------------------------------
 
     fn graph_editor_right_ui(
         &mut self,
         ui: &mut egui::Ui,
         rig_r: Ref,
         clip_r: Ref,
+        joints: &[RigJointInfo],
         kfs: &[KeyframeData],
         duration: f32,
     ) {
         let Some(joint_name) = self.ui.anim.selected_joint.clone() else {
-            ui.label(RichText::new("Select a joint on the left to view its rotation curves.").color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new("Select a joint to inspect and edit its animation curves.")
+                    .color(theme::TEXT_DIM),
+            );
             return;
         };
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Euler Rotation Curves: {joint_name}")).strong());
-            ui.label(RichText::new("X").color(Color32::from_rgb(240, 90, 90)));
-            ui.label(RichText::new("Y").color(Color32::from_rgb(90, 220, 110)));
-            ui.label(RichText::new("Z").color(Color32::from_rgb(90, 155, 250)));
+        let ch_meta: [(&str, Color32, bool); 6] = [
+            ("RX", Color32::from_rgb(240, 95, 95), true),
+            ("RY", Color32::from_rgb(95, 220, 115), true),
+            ("RZ", Color32::from_rgb(95, 160, 250), true),
+            ("PX", Color32::from_rgb(245, 165, 80), false),
+            ("PY", Color32::from_rgb(80, 215, 205), false),
+            ("PZ", Color32::from_rgb(185, 130, 250), false),
+        ];
+
+        // Header bar: Joint selector + channel toggles
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            egui::ComboBox::from_id_salt("graph_joint_picker")
+                .selected_text(format!("Joint: {joint_name}"))
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for j in joints {
+                        if ui
+                            .selectable_label(
+                                self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str()),
+                                &j.part1_name,
+                            )
+                            .clicked()
+                        {
+                            self.ui.anim.selected_joint = Some(j.part1_name.clone());
+                            self.ui.anim.pose_euler_cache = None;
+                        }
+                    }
+                });
+
+            for (idx, (lbl, col, _)) in ch_meta.iter().enumerate() {
+                let on = self.ui.anim.graph_channels[idx];
+                let btn = egui::Button::new(
+                    RichText::new(*lbl)
+                        .small()
+                        .strong()
+                        .color(if on { Color32::WHITE } else { *col }),
+                )
+                .fill(if on { *col } else { ECLIPSE_BG })
+                .stroke(Stroke::new(1.0, *col))
+                .min_size(Vec2::new(28.0, 20.0));
+                if ui.add(btn).clicked() {
+                    self.ui.anim.graph_channels[idx] = !self.ui.anim.graph_channels[idx];
+                }
+            }
         });
 
-        let avail = Vec2::new(ui.available_width().max(220.0), ui.available_height().max(160.0));
+        ui.add_space(3.0);
+
+        let avail = Vec2::new(ui.available_width().max(220.0), ui.available_height().max(150.0));
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, 4.0, theme::PANEL_DARK);
-        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::DIVIDER), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 5.0, ECLIPSE_BG);
+        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, ECLIPSE_BORDER), egui::StrokeKind::Inside);
 
-        let pad_l = 36.0;
-        let pad_r = 12.0;
+        let any_rot = self.ui.anim.graph_channels[0]
+            || self.ui.anim.graph_channels[1]
+            || self.ui.anim.graph_channels[2];
+        let any_pos = self.ui.anim.graph_channels[3]
+            || self.ui.anim.graph_channels[4]
+            || self.ui.anim.graph_channels[5];
+
+        let pad_l = 40.0;
+        let pad_r = if any_pos && any_rot { 34.0 } else { 14.0 };
         let pad_t = 12.0;
         let pad_b = 20.0;
         let plot = Rect::from_min_max(
@@ -3364,113 +5163,357 @@ impl Editor {
         self.game.touch.zones.direct_drag.push(plot.expand(6.0));
 
         let t_to_x = |t: f32| plot.min.x + (t / duration).clamp(0.0, 1.0) * plot.width().max(1.0);
+        let x_to_t = |x: f32| ((x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0) * duration;
         let deg_to_y = |deg: f32| {
             let norm = (deg.clamp(-180.0, 180.0) + 180.0) / 360.0;
             plot.max.y - norm * plot.height().max(1.0)
         };
+        let y_to_deg = |y: f32| {
+            let norm = ((plot.max.y - y) / plot.height().max(1.0)).clamp(0.0, 1.0);
+            norm * 360.0 - 180.0
+        };
+        let pos_to_y = |v: f32| {
+            let norm = (v.clamp(-5.0, 5.0) + 5.0) / 10.0;
+            plot.max.y - norm * plot.height().max(1.0)
+        };
+        let y_to_pos = |y: f32| {
+            let norm = ((plot.max.y - y) / plot.height().max(1.0)).clamp(0.0, 1.0);
+            norm * 10.0 - 5.0
+        };
 
-        // Horizontal degree grid lines (-180, -90, 0, +90, +180)
-        for deg in [-180.0, -90.0, 0.0, 90.0, 180.0] {
-            let y = deg_to_y(deg);
-            let col = if deg == 0.0 {
-                Color32::from_gray(90)
+        // Horizontal grid lines
+        for step in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+            let y = plot.max.y - ((step + 1.0) * 0.5) * plot.height();
+            let col = if step == 0.0 {
+                Color32::from_rgb(95, 86, 130)
             } else {
-                theme::DIVIDER
+                Color32::from_rgb(38, 35, 56)
             };
-            painter.line_segment([Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)], Stroke::new(1.0, col));
-            painter.text(
-                Pos2::new(plot.min.x - 4.0, y),
-                egui::Align2::RIGHT_CENTER,
-                format!("{deg:.0}°"),
-                FontId::proportional(9.5),
-                theme::TEXT_DIM,
+            painter.line_segment(
+                [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+                Stroke::new(1.0, col),
             );
+            if any_rot || !any_pos {
+                painter.text(
+                    Pos2::new(plot.min.x - 4.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:.0}°", step * 180.0),
+                    FontId::proportional(9.5),
+                    theme::TEXT_DIM,
+                );
+            } else {
+                painter.text(
+                    Pos2::new(plot.min.x - 4.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:.1}", step * 5.0),
+                    FontId::proportional(9.5),
+                    theme::TEXT_DIM,
+                );
+            }
+            if any_pos && any_rot {
+                painter.text(
+                    Pos2::new(plot.max.x + 4.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{:.1}", step * 5.0),
+                    FontId::proportional(9.5),
+                    Color32::from_rgb(165, 155, 200),
+                );
+            }
         }
 
         // Vertical time grid lines
         for i in 0..=4 {
             let frac = i as f32 / 4.0;
+            let t_tick = frac * duration;
             let x = plot.min.x + frac * plot.width();
             painter.line_segment(
                 [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
-                Stroke::new(1.0, theme::DIVIDER),
+                Stroke::new(1.0, Color32::from_rgb(38, 35, 56)),
             );
+            let lbl = if self.ui.anim.ruler_in_frames {
+                format!("F{}", time_to_frame(t_tick, self.ui.anim.fps))
+            } else {
+                format!("{t_tick:.2}s")
+            };
             painter.text(
                 Pos2::new(x, plot.max.y + 3.0),
                 egui::Align2::CENTER_TOP,
-                format!("{:.2}s", frac * duration),
+                lbl,
                 FontId::proportional(9.5),
                 theme::TEXT_DIM,
             );
         }
 
-        // Collect keyframe samples for this joint (matching Part1.Name or Motor6D.Name)
-        let motor_alias = rig_joints(&self.game.doc, rig_r)
-            .into_iter()
+        // Gather keyframe samples for this joint
+        let motor_alias = joints
+            .iter()
             .find(|j| j.part1_name == joint_name)
-            .map(|j| j.motor_name);
-        let mut pts_x = Vec::new();
-        let mut pts_y = Vec::new();
-        let mut pts_z = Vec::new();
-        let mut kf_times = Vec::new();
+            .map(|j| j.motor_name.clone());
+
+        struct GraphSample {
+            kf_ref: Ref,
+            time: f32,
+            xf: Xform,
+            vals: [f32; 6],
+            easing_style: PoseEasingStyle,
+            easing_dir: PoseEasingDirection,
+        }
+
+        let mut samples: Vec<GraphSample> = Vec::new();
         for kf in kfs {
             if let Some(p) = lookup_joint_value(&kf.poses, &joint_name, motor_alias.as_deref()) {
                 if p.weight > 0.0 {
                     let deg = p.xform.orientation_deg();
-                    let x = t_to_x(kf.time);
-                    pts_x.push(Pos2::new(x, deg_to_y(deg.x)));
-                    pts_y.push(Pos2::new(x, deg_to_y(deg.y)));
-                    pts_z.push(Pos2::new(x, deg_to_y(deg.z)));
-                    kf_times.push(kf.time);
+                    samples.push(GraphSample {
+                        kf_ref: kf.kf_ref,
+                        time: kf.time,
+                        xf: p.xform,
+                        vals: [deg.x, deg.y, deg.z, p.xform.pos.x, p.xform.pos.y, p.xform.pos.z],
+                        easing_style: p.easing_style,
+                        easing_dir: p.easing_dir,
+                    });
                 }
             }
         }
 
-        let col_x = Color32::from_rgb(240, 90, 90);
-        let col_y = Color32::from_rgb(90, 220, 110);
-        let col_z = Color32::from_rgb(90, 155, 250);
-
-        for (pts, col) in [(&pts_x, col_x), (&pts_y, col_y), (&pts_z, col_z)] {
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, col)));
+        // Render exact easing interpolation curves & keyframe points per visible channel
+        let mut hit_points: Vec<(Pos2, usize, Ref, f32, Xform, f32)> = Vec::new();
+        for ch in 0..6 {
+            if !self.ui.anim.graph_channels[ch] {
+                continue;
             }
-            for &p in pts {
-                painter.circle_filled(p, 4.0, col);
-                painter.circle_stroke(p, 4.0, Stroke::new(1.0, Color32::BLACK));
+            let (_, col, is_rot) = ch_meta[ch];
+            let val_to_y = |v: f32| if is_rot { deg_to_y(v) } else { pos_to_y(v) };
+
+            // Exact eased curve segments between consecutive samples
+            if samples.len() >= 2 {
+                let mut curve_pts: Vec<Pos2> = Vec::new();
+                for w in samples.windows(2) {
+                    let a = &w[0];
+                    let b = &w[1];
+                    let steps = 18usize;
+                    for s in 0..=steps {
+                        let u = s as f32 / steps as f32;
+                        let t = a.time + (b.time - a.time) * u;
+                        let eased = evaluate_easing(u, a.easing_style, a.easing_dir);
+                        let interp_xf = slerp_xform(a.xf, b.xf, eased);
+                        let v = if is_rot {
+                            let d = interp_xf.orientation_deg();
+                            [d.x, d.y, d.z][ch]
+                        } else {
+                            [interp_xf.pos.x, interp_xf.pos.y, interp_xf.pos.z][ch - 3]
+                        };
+                        curve_pts.push(Pos2::new(t_to_x(t), val_to_y(v)));
+                    }
+                }
+                if curve_pts.len() >= 2 {
+                    painter.add(egui::Shape::line(curve_pts, Stroke::new(2.0, col)));
+                }
+            }
+
+            // Keyframe dots
+            for s in &samples {
+                let pt = Pos2::new(t_to_x(s.time), val_to_y(s.vals[ch]));
+                let is_dragged = self
+                    .ui
+                    .anim
+                    .graph_drag
+                    .as_ref()
+                    .is_some_and(|d| d.kf_ref == s.kf_ref && d.channel == ch);
+                let r = if is_dragged { 6.0 } else { 4.5 };
+                painter.circle_filled(pt, r, col);
+                painter.circle_stroke(
+                    pt,
+                    r,
+                    Stroke::new(if is_dragged { 1.8 } else { 1.0 }, if is_dragged { Color32::WHITE } else { Color32::BLACK }),
+                );
+                hit_points.push((pt, ch, s.kf_ref, s.time, s.xf, s.vals[ch]));
             }
         }
 
-        // Playhead
+        // Playhead line
         let px = t_to_x(self.ui.anim.time);
         painter.line_segment(
             [Pos2::new(px, plot.min.y), Pos2::new(px, plot.max.y)],
-            Stroke::new(1.5, theme::ACCENT),
+            Stroke::new(1.8, ECLIPSE_PLAYHEAD),
         );
 
-        // Click/drag on graph: jump to clicked keyframe dot or scrub time
-        if resp.clicked() || resp.dragged() {
-            if let Some(pointer) = resp.interact_pointer_pos() {
-                let mut snapped = None;
-                if resp.clicked() {
-                    for (idx, &kt) in kf_times.iter().enumerate() {
-                        if pts_x[idx].distance(pointer) < 10.0
-                            || pts_y[idx].distance(pointer) < 10.0
-                            || pts_z[idx].distance(pointer) < 10.0
-                        {
-                            snapped = Some(kt);
-                            break;
-                        }
+        // Interactive point drag (value + time) & scrubbing
+        let hit_r = if cfg!(target_os = "android") { 15.0 } else { 10.0 };
+        let is_locked = self.ui.anim.locked_joints.contains(&joint_name);
+
+        if resp.drag_started() {
+            if let Some(pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+            {
+                let hit = hit_points
+                    .iter()
+                    .filter_map(|&(pt, ch, kr, kt, xf, val)| {
+                        let d = pt.distance(pos);
+                        (d <= hit_r && kr.is_some()).then_some((ch, kr, kt, xf, val, d))
+                    })
+                    .min_by(|a, b| a.5.partial_cmp(&b.5).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some((ch, kr, kt, xf, val, _)) = hit {
+                    if !is_locked {
+                        self.ui.anim.graph_drag = Some(GraphDragState {
+                            kf_ref: kr,
+                            joint_name: joint_name.clone(),
+                            channel: ch,
+                            orig_time: kt,
+                            cur_time: kt,
+                            orig_xf: xf,
+                            cur_val: val,
+                        });
                     }
+                    self.ui.anim.time = kt;
+                    self.ui.anim.selected_kf_time = Some(kt);
+                    self.ui.anim.playing = false;
+                    self.ui.anim.last_tick = None;
+                    self.apply_live_pose(rig_r, clip_r);
                 }
-                let new_t = snapped.unwrap_or_else(|| {
-                    let frac = ((pointer.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
-                    frac * duration
-                });
+            }
+        }
+
+        if resp.dragged() {
+            if let Some(pointer) = resp.interact_pointer_pos() {
+                if let Some(mut drag) = self.ui.anim.graph_drag.clone() {
+                    let is_rot = drag.channel < 3;
+                    let new_val = if is_rot {
+                        y_to_deg(pointer.y)
+                    } else {
+                        y_to_pos(pointer.y)
+                    };
+                    let new_t = snap_time_to_fps(
+                        x_to_t(pointer.x),
+                        self.ui.anim.fps,
+                        self.ui.anim.snap_frames,
+                    );
+                    drag.cur_val = new_val;
+                    drag.cur_time = new_t;
+                    self.game
+                        .doc
+                        .set_prop_live(drag.kf_ref, ustr("Time"), Variant::Float32(new_t));
+
+                    let mut deg = drag.orig_xf.orientation_deg();
+                    let mut p = drag.orig_xf.pos;
+                    match drag.channel {
+                        0 => deg.x = new_val,
+                        1 => deg.y = new_val,
+                        2 => deg.z = new_val,
+                        3 => p.x = new_val,
+                        4 => p.y = new_val,
+                        _ => p.z = new_val,
+                    }
+                    let new_xf = Xform::from_orientation_deg(p, deg);
+                    if let Some(pr) = self
+                        .game
+                        .doc
+                        .dom
+                        .descendants_of(drag.kf_ref)
+                        .find(|i| {
+                            i.class == "Pose"
+                                && (i.name == drag.joint_name
+                                    || motor_alias.as_deref() == Some(i.name.as_str()))
+                        })
+                        .map(|i| i.referent())
+                    {
+                        self.game.doc.set_prop_live(
+                            pr,
+                            ustr("CFrame"),
+                            Variant::CFrame(new_xf.to_cframe()),
+                        );
+                    }
+                    self.ui.anim.time = new_t;
+                    self.ui.anim.selected_kf_time = Some(new_t);
+                    self.ui.anim.graph_drag = Some(drag);
+                    self.apply_live_pose(rig_r, clip_r);
+                } else {
+                    self.ui.anim.time = x_to_t(pointer.x);
+                    self.ui.anim.playing = false;
+                    self.ui.anim.last_tick = None;
+                    self.apply_live_pose(rig_r, clip_r);
+                }
+            }
+        }
+
+        if (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()))
+            && self.ui.anim.graph_drag.is_some()
+        {
+            if let Some(drag) = self.ui.anim.graph_drag.take() {
+                let mut deg = drag.orig_xf.orientation_deg();
+                let mut p = drag.orig_xf.pos;
+                match drag.channel {
+                    0 => deg.x = drag.cur_val,
+                    1 => deg.y = drag.cur_val,
+                    2 => deg.z = drag.cur_val,
+                    3 => p.x = drag.cur_val,
+                    4 => p.y = drag.cur_val,
+                    _ => p.z = drag.cur_val,
+                }
+                let new_xf = Xform::from_orientation_deg(p, deg);
+                let mut records = Vec::new();
+                if (drag.cur_time - drag.orig_time).abs() > 1e-4 {
+                    records.push((
+                        drag.kf_ref,
+                        ustr("Time"),
+                        Some(Variant::Float32(drag.orig_time)),
+                        Variant::Float32(drag.cur_time),
+                    ));
+                }
+                if let Some(pr) = self
+                    .game
+                    .doc
+                    .dom
+                    .descendants_of(drag.kf_ref)
+                    .find(|i| {
+                        i.class == "Pose"
+                            && (i.name == drag.joint_name
+                                || motor_alias.as_deref() == Some(i.name.as_str()))
+                    })
+                    .map(|i| i.referent())
+                {
+                    records.push((
+                        pr,
+                        ustr("CFrame"),
+                        Some(Variant::CFrame(drag.orig_xf.to_cframe())),
+                        Variant::CFrame(new_xf.to_cframe()),
+                    ));
+                }
+                if !records.is_empty() {
+                    self.game.doc.record_props("Edit Graph Curve Key", records);
+                }
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        }
+
+        if resp.clicked() {
+            if let Some(pointer) = resp.interact_pointer_pos() {
+                let snapped = hit_points
+                    .iter()
+                    .find(|(pt, _, _, _, _, _)| pt.distance(pointer) <= hit_r)
+                    .map(|(_, _, _, kt, _, _)| *kt);
+                let new_t = snapped.unwrap_or_else(|| x_to_t(pointer.x));
                 self.ui.anim.time = new_t;
+                self.ui.anim.selected_kf_time = snapped;
                 self.ui.anim.playing = false;
                 self.ui.anim.last_tick = None;
                 self.apply_live_pose(rig_r, clip_r);
             }
+        }
+
+        // Live drag value badge
+        if let Some(drag) = &self.ui.anim.graph_drag {
+            let (lbl, col, is_rot) = ch_meta[drag.channel];
+            let unit = if is_rot { "°" } else { "" };
+            let txt = format!("{lbl}: {:.1}{unit} @ {:.2}s", drag.cur_val, drag.cur_time);
+            painter.text(
+                Pos2::new(plot.min.x + 6.0, plot.min.y + 4.0),
+                egui::Align2::LEFT_TOP,
+                txt,
+                FontId::proportional(11.0),
+                col,
+            );
         }
     }
 
@@ -4291,36 +6334,11 @@ impl Editor {
 
 
 impl Editor {
-    /// Renders the Animation Editor inside a dockable/floating `Tab::AnimEditor`
-    /// with vertical scrolling and the offline official-plugin notice banner.
+    /// Renders RuANIMATOR inside a dockable/floating `Tab::AnimEditor`
+    /// with pinned top toolbars and synchronized multi-track timeline scrolling.
     pub fn anim_editor_panel_ui(&mut self, ui: &mut egui::Ui) {
         self.ui.anim.anim_open = true;
-        if !rustudio_core::studio_content::builtin_plugins_installed() {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgb(44, 48, 62))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("Built-in Animation Editor (official Roblox plugin not downloaded — get online to download).")
-                                .small()
-                                .color(egui::Color32::from_rgb(245, 200, 95)),
-                        );
-                        if ui.small_button("Download Official").clicked() {
-                            self.ui.anim.plugin_popup_dismissed = false;
-                            rustudio_core::studio_content::retry_background_install();
-                        }
-                    });
-                });
-            ui.add_space(4.0);
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("anim_editor_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.anim_editor_body_ui(ui);
-            });
+        self.anim_editor_body_ui(ui);
     }
 }
 
@@ -4649,5 +6667,138 @@ mod tests {
         let mid = evaluate_clip(&frames, 0.25);
         assert!((mid["Torso"].pos.y - 0.5).abs() < 1e-3);
         assert!((mid["Right Arm"].orientation_deg().x - 22.5).abs() < 0.5);
+    }
+
+    #[test]
+    fn pose_mirror_joint_names_and_xform_math() {
+        // R6 naming
+        assert_eq!(mirror_joint_name("Left Arm").as_deref(), Some("Right Arm"));
+        assert_eq!(mirror_joint_name("Right Arm").as_deref(), Some("Left Arm"));
+        assert_eq!(mirror_joint_name("Left Leg").as_deref(), Some("Right Leg"));
+        assert_eq!(mirror_joint_name("Right Shoulder").as_deref(), Some("Left Shoulder"));
+        // R15 naming
+        assert_eq!(mirror_joint_name("LeftUpperArm").as_deref(), Some("RightUpperArm"));
+        assert_eq!(mirror_joint_name("RightHand").as_deref(), Some("LeftHand"));
+        assert_eq!(mirror_joint_name("LeftFoot").as_deref(), Some("RightFoot"));
+        // Mixamo / Blender naming
+        assert_eq!(mirror_joint_name("mixamorig:LeftForeArm").as_deref(), Some("mixamorig:RightForeArm"));
+        assert_eq!(mirror_joint_name("Hand.L").as_deref(), Some("Hand.R"));
+        assert_eq!(mirror_joint_name("Thigh_R").as_deref(), Some("Thigh_L"));
+        assert_eq!(mirror_joint_name("L_Shoulder").as_deref(), Some("R_Shoulder"));
+        // Center joints return None
+        assert_eq!(mirror_joint_name("Head"), None);
+        assert_eq!(mirror_joint_name("Torso"), None);
+        assert_eq!(mirror_joint_name("HumanoidRootPart"), None);
+
+        // Xform mirroring: X pos negated, Y/Z pos preserved; X rot preserved, Y/Z rot negated
+        let orig = Xform::from_orientation_deg(
+            Vec3::new(1.5, -0.5, 2.0),
+            Vec3::new(30.0, 20.0, -15.0),
+        );
+        let mir = mirror_xform_lr(orig);
+        assert!((mir.pos.x - (-1.5)).abs() < 1e-4);
+        assert!((mir.pos.y - (-0.5)).abs() < 1e-4);
+        assert!((mir.pos.z - 2.0).abs() < 1e-4);
+        // Check pure-axis rotations cleanly
+        let rx = mirror_xform_lr(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0)));
+        assert!((rx.orientation_deg().x - 40.0).abs() < 0.2);
+        let ry = mirror_xform_lr(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(0.0, 35.0, 0.0)));
+        assert!((ry.orientation_deg().y - (-35.0)).abs() < 0.2);
+        let rz = mirror_xform_lr(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(0.0, 0.0, -25.0)));
+        assert!((rz.orientation_deg().z - 25.0).abs() < 0.2);
+
+        // Full pose map swap (Left Arm <-> Right Arm + Head mirrored in place)
+        let mut poses = HashMap::new();
+        poses.insert("Left Arm".to_string(), Xform::from_orientation_deg(Vec3::new(1.0, 0.0, 0.0), Vec3::new(45.0, 10.0, 0.0)));
+        poses.insert("Head".to_string(), Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(0.0, 25.0, 0.0)));
+        let mirrored_map = mirror_pose_map(&poses);
+        assert!(mirrored_map.contains_key("Right Arm"));
+        assert!(!mirrored_map.contains_key("Left Arm"));
+        assert!((mirrored_map["Right Arm"].pos.x - (-1.0)).abs() < 1e-4);
+        assert!((mirrored_map["Head"].orientation_deg().y - (-25.0)).abs() < 0.2);
+    }
+
+    #[test]
+    fn keyframe_retiming_snap_and_reverse_clip() {
+        let (mut doc, ws) = test_doc();
+        let kfs = doc.dom.insert(ws, InstanceBuilder::new("KeyframeSequence").with_name("TestSeq"));
+        let kf0 = doc.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.0)),
+        );
+        doc.dom.insert(
+            kf0,
+            InstanceBuilder::new("Pose")
+                .with_name("Head")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)).to_cframe())),
+        );
+        let kf1 = doc.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.5)),
+        );
+        doc.dom.insert(
+            kf1,
+            InstanceBuilder::new("Pose")
+                .with_name("Head")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0)).to_cframe())),
+        );
+        let kf2 = doc.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(1.0)),
+        );
+        doc.dom.insert(
+            kf2,
+            InstanceBuilder::new("Pose")
+                .with_name("Head")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(80.0, 0.0, 0.0)).to_cframe())),
+        );
+
+        // Retime kf1 to 0.34s with 30 FPS snap -> frame 10 -> 10/30 = 0.3333s
+        let snapped = retime_keyframe_in_doc(&mut doc, kf1, 0.34, 30, true);
+        assert!((snapped - (10.0 / 30.0)).abs() < 1e-3);
+        let after_retime = read_keyframes(&doc, kfs);
+        assert!((after_retime[1].time - snapped).abs() < 1e-3);
+
+        // Reverse clip: 0.0 -> 1.0, 0.3333 -> 0.6667, 1.0 -> 0.0
+        assert!(reverse_clip_in_doc(&mut doc, kfs));
+        let rev = read_keyframes(&doc, kfs);
+        assert_eq!(rev.len(), 3);
+        assert!((rev[0].time - 0.0).abs() < 1e-3);
+        assert!((rev[0].poses["Head"].xform.orientation_deg().x - 80.0).abs() < 0.2);
+        assert!((rev[1].time - (1.0 - snapped)).abs() < 1e-3);
+        assert!((rev[1].poses["Head"].xform.orientation_deg().x - 40.0).abs() < 0.2);
+        assert!((rev[2].time - 1.0).abs() < 1e-3);
+        assert!((rev[2].poses["Head"].xform.orientation_deg().x - 10.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn ping_pong_playback_and_fps_frame_snapping() {
+        // FPS frame snapping
+        assert!((snap_time_to_fps(0.51, 30, true) - 0.5).abs() < 1e-3);
+        assert!((snap_time_to_fps(0.251, 60, true) - 0.25).abs() < 1e-3);
+        assert!((snap_time_to_fps(0.514, 30, false) - 0.51).abs() < 1e-4);
+        assert_eq!(time_to_frame(0.5, 30), 15);
+        assert_eq!(time_to_frame(1.0, 60), 60);
+        assert_eq!(time_to_frame(0.5, 24), 12);
+
+        // Normal forward loop wraps around
+        let (t, rev, playing) = advance_playback_time(0.9, 0.2, 1.0, 1.0, true, false, false);
+        assert!((t - 0.1).abs() < 1e-4 && !rev && playing);
+
+        // Normal non-loop stops at duration
+        let (t, rev, playing) = advance_playback_time(0.9, 0.2, 1.0, 1.0, false, false, false);
+        assert!((t - 1.0).abs() < 1e-4 && !rev && !playing);
+
+        // Ping-pong bounces at duration and reverses
+        let (t, rev, playing) = advance_playback_time(0.85, 0.25, 1.0, 1.0, true, true, false);
+        assert!((t - 0.9).abs() < 1e-4 && rev && playing);
+
+        // Ping-pong with loop bounces back at 0.0
+        let (t, rev, playing) = advance_playback_time(0.1, 0.25, 1.0, 1.0, true, true, true);
+        assert!((t - 0.15).abs() < 1e-4 && !rev && playing);
+
+        // Ping-pong without loop stops cleanly at 0.0
+        let (t, rev, playing) = advance_playback_time(0.1, 0.25, 1.0, 1.0, false, true, true);
+        assert!((t - 0.0).abs() < 1e-4 && !rev && !playing);
     }
 }

@@ -457,3 +457,219 @@ fn eclipse_animator_rbxmx_loads_if_present() {
     let g = ribbon(&h, &doc);
     assert!(!g.is_empty(), "Eclipse Animator should register a plugin toolbar");
 }
+
+#[test]
+fn hidden_shortcut_textbox_suppresses_soft_keyboard_while_visible_textbox_allows_it() {
+    let mut doc = Document::new_place();
+    let core_gui = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+    let sg = doc.dom.insert(
+        core_gui,
+        InstanceBuilder::new("ScreenGui")
+            .with_name("EclipseFocusSink")
+            .with_property("Enabled", true),
+    );
+    // 1) Eclipse Animator's 1x1 fully transparent shortcut-capture TextBox.
+    let sink = doc.dom.insert(
+        sg,
+        InstanceBuilder::new("TextBox")
+            .with_name("Sink")
+            .with_property("Visible", true)
+            .with_property("BackgroundTransparency", 1.0f32)
+            .with_property("TextTransparency", 1.0f32)
+            .with_property(
+                "Size",
+                rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 1),
+                    rbx_dom_weak::types::UDim::new(0.0, 1),
+                ),
+            ),
+    );
+    // 2) Explicitly hidden TextBox (Visible = false).
+    let hidden = doc.dom.insert(
+        sg,
+        InstanceBuilder::new("TextBox")
+            .with_name("HiddenInput")
+            .with_property("Visible", false)
+            .with_property("BackgroundTransparency", 0.0f32)
+            .with_property("TextTransparency", 0.0f32),
+    );
+    // 3) Off-screen TextBox.
+    let offscreen = doc.dom.insert(
+        sg,
+        InstanceBuilder::new("TextBox")
+            .with_name("OffscreenInput")
+            .with_property("Visible", true)
+            .with_property("BackgroundTransparency", 0.0f32)
+            .with_property("TextTransparency", 0.0f32),
+    );
+    // 4) Real visible, on-screen TextBox.
+    let visible = doc.dom.insert(
+        sg,
+        InstanceBuilder::new("TextBox")
+            .with_name("KeyframeInput")
+            .with_property("Visible", true)
+            .with_property("BackgroundTransparency", 0.0f32)
+            .with_property("TextTransparency", 0.0f32),
+    );
+
+    let view_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+    let mut gui = rustudio_engine::gui::Gui::default();
+    gui.layout.insert(sink, rustudio_engine::gui::GuiBox { pos: [0.0, 0.0], size: [1.0, 1.0], ..Default::default() });
+    gui.layout.insert(hidden, rustudio_engine::gui::GuiBox { pos: [10.0, 10.0], size: [120.0, 28.0], ..Default::default() });
+    gui.layout.insert(offscreen, rustudio_engine::gui::GuiBox { pos: [-500.0, -500.0], size: [120.0, 28.0], ..Default::default() });
+    gui.layout.insert(visible, rustudio_engine::gui::GuiBox { pos: [40.0, 40.0], size: [120.0, 28.0], ..Default::default() });
+
+    gui.focus = Some(sink);
+    assert!(!gui.focused_textbox_wants_soft_keyboard(&doc, Some(view_rect)), "1x1 transparent sink must not pop up soft keyboard");
+
+    gui.focus = Some(hidden);
+    assert!(!gui.focused_textbox_wants_soft_keyboard(&doc, Some(view_rect)), "Visible=false TextBox must not pop up soft keyboard");
+
+    gui.focus = Some(offscreen);
+    assert!(!gui.focused_textbox_wants_soft_keyboard(&doc, Some(view_rect)), "off-screen TextBox must not pop up soft keyboard");
+
+    gui.focus = Some(visible);
+    assert!(gui.focused_textbox_wants_soft_keyboard(&doc, Some(view_rect)), "visible on-screen TextBox must open soft keyboard");
+}
+
+#[test]
+fn plugin_motor6d_c0_and_transform_pose_part1_and_children_in_edit_mode() {
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dummy"));
+    let torso = doc.dom.insert(
+        rig,
+        InstanceBuilder::new("Part")
+            .with_name("Torso")
+            .with_property("Anchored", true)
+            .with_property(
+                "CFrame",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(0.0, 3.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            ),
+    );
+    let right_arm = doc.dom.insert(
+        rig,
+        InstanceBuilder::new("Part")
+            .with_name("Right Arm")
+            .with_property("Anchored", false)
+            .with_property(
+                "CFrame",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(1.5, 3.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            ),
+    );
+    let sword = doc.dom.insert(
+        rig,
+        InstanceBuilder::new("Part")
+            .with_name("Sword")
+            .with_property("Anchored", false)
+            .with_property(
+                "CFrame",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(1.5, 2.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            ),
+    );
+    let _shoulder = doc.dom.insert(
+        torso,
+        InstanceBuilder::new("Motor6D")
+            .with_name("Right Shoulder")
+            .with_property("Part0", torso)
+            .with_property("Part1", right_arm)
+            .with_property(
+                "C0",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(1.5, 0.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            )
+            .with_property("C1", rbx_dom_weak::types::CFrame::identity()),
+    );
+    let _weld = doc.dom.insert(
+        right_arm,
+        InstanceBuilder::new("Weld")
+            .with_name("SwordWeld")
+            .with_property("Part0", right_arm)
+            .with_property("Part1", sword)
+            .with_property(
+                "C0",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(0.0, -1.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            )
+            .with_property("C1", rbx_dom_weak::types::CFrame::identity()),
+    );
+
+    let mut h = PluginHost::default();
+    h.load(src(
+        "EclipseGizmoDrag",
+        r#"
+        local shoulder = workspace.Dummy.Torso["Right Shoulder"]
+        -- Step 1: Eclipse axisStatic:ProcessDrag writes Motor6D.C0 to move Right Arm up by +2.5 studs on Y.
+        shoulder.C0 = CFrame.new(1.5, 2.5, 0)
+        task.wait(0.05)
+        -- Step 2: Eclipse rigPose / animation writes Motor6D.Transform to lift +1.0 stud more on Y.
+        shoulder.Transform = CFrame.new(0, 1.0, 0)
+        "#,
+    ))
+    .unwrap();
+
+    // After tick 1: Motor6D.C0 = (1.5, 2.5, 0) -> Right Arm at (1.5, 5.5, 0), Sword at (1.5, 4.5, 0).
+    frames(&mut h, &mut doc, 1);
+    let arm_pos_1 = match doc.prop(right_arm, "CFrame") {
+        Some(rbx_dom_weak::types::Variant::CFrame(cf)) => rustudio_core::math::v3(cf.position),
+        other => panic!("unexpected Right Arm CFrame: {other:?}"),
+    };
+    let sword_pos_1 = match doc.prop(sword, "CFrame") {
+        Some(rbx_dom_weak::types::Variant::CFrame(cf)) => rustudio_core::math::v3(cf.position),
+        other => panic!("unexpected Sword CFrame: {other:?}"),
+    };
+    assert!((arm_pos_1 - glam::Vec3::new(1.5, 5.5, 0.0)).length() < 1e-3, "Right Arm did not follow Motor6D.C0: {arm_pos_1:?}");
+    assert!((sword_pos_1 - glam::Vec3::new(1.5, 4.5, 0.0)).length() < 1e-3, "Welded child Sword did not follow Right Arm: {sword_pos_1:?}");
+
+    // After 5 more ticks (> 0.05s): Motor6D.Transform = (0, 1.0, 0) -> Right Arm at (1.5, 6.5, 0), Sword at (1.5, 5.5, 0).
+    frames(&mut h, &mut doc, 5);
+    let arm_pos_2 = match doc.prop(right_arm, "CFrame") {
+        Some(rbx_dom_weak::types::Variant::CFrame(cf)) => rustudio_core::math::v3(cf.position),
+        other => panic!("unexpected Right Arm CFrame: {other:?}"),
+    };
+    let sword_pos_2 = match doc.prop(sword, "CFrame") {
+        Some(rbx_dom_weak::types::Variant::CFrame(cf)) => rustudio_core::math::v3(cf.position),
+        other => panic!("unexpected Sword CFrame: {other:?}"),
+    };
+    assert!((arm_pos_2 - glam::Vec3::new(1.5, 6.5, 0.0)).length() < 1e-3, "Right Arm did not follow Motor6D.Transform: {arm_pos_2:?}");
+    assert!((sword_pos_2 - glam::Vec3::new(1.5, 5.5, 0.0)).length() < 1e-3, "Welded child Sword did not follow Transform: {sword_pos_2:?}");
+}
+
+#[test]
+fn plugin_touch_hits_3d_target_detects_offset_cone_handle_adornment() {
+    let ctx = egui::Context::default();
+    let mut app = crate::app::RustudioApp::new_in(&ctx, None, Some(false), None, crate::app::Harness::interactive(), false);
+    let ed = &mut app.ed;
+    let ws = ed.game.doc.workspace().unwrap();
+    let anchor = ed.game.doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("Anchor")
+            .with_property("Locked", true)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(0.2, 0.2, 0.2))
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::identity()),
+    );
+    // Offset ConeHandleAdornment sitting 4 studs above the anchor (simulating an Eclipse Y arrow).
+    let _cone = ed.game.doc.dom.insert(
+        anchor,
+        InstanceBuilder::new("ConeHandleAdornment")
+            .with_name("YArrow")
+            .with_property("Adornee", anchor)
+            .with_property("Visible", true)
+            .with_property("Height", 1.5f32)
+            .with_property("Radius", 0.3f32)
+            .with_property(
+                "CFrame",
+                rustudio_core::math::Xform { pos: glam::Vec3::new(0.0, 4.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe(),
+            ),
+    );
+    ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+    ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+    ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+    ed.game.scene.sync(&mut ed.game.doc);
+
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+    let arrow_screen = ed.game.cam.project(rect, glam::Vec3::new(0.0, 4.0, 0.0)).expect("projected cone");
+    assert!(
+        ed.plugin_touch_hits_3d_target(rect, arrow_screen),
+        "tapping offset ConeHandleAdornment must hit 3D plugin target (not camera orbit)"
+    );
+}

@@ -3227,6 +3227,74 @@ impl Gui {
         Some(byte_pos + 1)
     }
 
+    /// True when the currently focused `TextBox` is visible, editable, reasonably
+    /// sized (> 4px), and inside `view_rect` (if known) — i.e., a real user input
+    /// field that should open Android's soft keyboard. Returns `false` for hidden,
+    /// transparent, tiny (<= 4px), or off-screen shortcut-capture sinks such as
+    /// Eclipse Animator's 1x1 `EclipseFocusSink`/`Sink` TextBox.
+    pub fn focused_textbox_wants_soft_keyboard(&self, doc: &Document, view_rect: Option<Rect>) -> bool {
+        let Some(r) = self.focus else { return false };
+        let Some(inst) = doc.dom.get_by_ref(r) else { return false };
+        if inst.class.as_str() != "TextBox" {
+            return false;
+        }
+        if matches!(doc.prop(r, "TextEditable"), Some(Variant::Bool(false))) {
+            return false;
+        }
+        // Any hidden GuiObject or disabled LayerCollector ancestor suppresses the soft keyboard.
+        let mut cur = r;
+        for _ in 0..64 {
+            let Some(node) = doc.dom.get_by_ref(cur) else { break };
+            let cls = node.class.as_str();
+            if matches!(cls, "ScreenGui" | "BillboardGui" | "SurfaceGui" | "DockWidgetPluginGui") {
+                if matches!(doc.prop(cur, "Enabled"), Some(Variant::Bool(false))) {
+                    return false;
+                }
+                break;
+            }
+            if matches!(doc.prop(cur, "Visible"), Some(Variant::Bool(false))) {
+                return false;
+            }
+            let par = node.parent();
+            if par.is_none() || par == cur {
+                break;
+            }
+            cur = par;
+        }
+        let prop_f32 = |name: &str| -> f32 {
+            match doc.prop(r, name) {
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => 0.0,
+            }
+        };
+        if prop_f32("TextTransparency") >= 0.99 && prop_f32("BackgroundTransparency") >= 0.99 {
+            return false;
+        }
+        if let Some(b) = self.layout.get(&r) {
+            if b.size[0] <= 4.0 || b.size[1] <= 4.0 {
+                return false;
+            }
+            if let Some(vr) = view_rect.filter(|v| v.width() > 0.0 && v.height() > 0.0) {
+                let tb_rect = Rect::from_min_size(
+                    Pos2::new(b.pos[0], b.pos[1]),
+                    egui::Vec2::new(b.size[0], b.size[1]),
+                );
+                let bounds = Rect::from_min_size(Pos2::ZERO, vr.size());
+                if !tb_rect.intersects(bounds) {
+                    return false;
+                }
+            }
+        } else if let Some(Variant::UDim2(sz)) = doc.prop(r, "Size") {
+            let tiny_x = sz.x.scale.abs() < 1e-4 && (sz.x.offset as f32) <= 4.0;
+            let tiny_y = sz.y.scale.abs() < 1e-4 && (sz.y.offset as f32) <= 4.0;
+            if tiny_x || tiny_y {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Editing the focused TextBox: full caret movement, selection, clipboard,
     /// word jumps/deletes, MultiLine, TextEditable, key repeat, and Enter/Escape.
     /// True while a TextBox has the keyboard.

@@ -6199,6 +6199,9 @@ impl RustudioApp {
         ed.sync_orientation(false);
         self.ed.ui.viewport_hidden = false;
         self.ed.mobile_window_rects.clear();
+        if let Some(vm_r) = self.ed.virtual_mouse.active_rect() {
+            self.ed.mobile_window_rects.push(vm_r);
+        }
         let modal_open = self.is_modal_open(ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
@@ -6232,6 +6235,9 @@ impl RustudioApp {
         #[cfg(not(target_os = "android"))]
         let vm_kb_open = false;
         self.ed.virtual_mouse.show(ctx, ctx.content_rect(), vm_kb_open, &mut self.ed.game.touch.zones);
+        if let Some(vm_r) = self.ed.virtual_mouse.active_rect() {
+            self.ed.mobile_window_rects.push(vm_r);
+        }
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
         // The soft keyboard over a game's TextBox (the chat), as in `frame`.
@@ -6255,14 +6261,18 @@ impl RustudioApp {
     /// open plugin dock widgets, Virtual Mouse, and a floating Exit pill active.
     fn plugin_mode_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         self.ed.ui.viewport_hidden = false;
-        // Seed mobile_window_rects with last frame's plugin dock widgets and
-        // Exit pill so viewport_ui blocks touch/pointer passthrough over them.
+        // Seed mobile_window_rects with last frame's plugin dock widgets,
+        // Exit pill, and Virtual Mouse pad/pill so viewport_ui and
+        // plugin_viewport block touch/pointer passthrough over them.
         self.ed.mobile_window_rects.clear();
         for (_, r) in self.ed.plugin_widget_rects() {
             self.ed.mobile_window_rects.push(r);
         }
         if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
             self.ed.mobile_window_rects.push(exit_r);
+        }
+        if let Some(vm_r) = self.ed.virtual_mouse.active_rect() {
+            self.ed.mobile_window_rects.push(vm_r);
         }
         self.ed.mobile_drag_rects.clear();
         self.ed.game.touch.zones.direct_drag.clear();
@@ -6332,6 +6342,12 @@ impl RustudioApp {
         #[cfg(not(target_os = "android"))]
         let (vm_kb_open, vm_safe_rect) = (false, ctx.content_rect());
         self.ed.virtual_mouse.show(ctx, vm_safe_rect, vm_kb_open, &mut self.ed.game.touch.zones);
+        if let Some(vm_r) = self.ed.virtual_mouse.active_rect() {
+            self.ed.mobile_window_rects.push(vm_r);
+            if !self.ed.game.touch.zones.ui.contains(&vm_r) {
+                self.ed.game.touch.zones.ui.push(vm_r);
+            }
+        }
 
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
