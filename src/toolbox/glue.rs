@@ -255,6 +255,66 @@ impl Editor {
                     self.select(refs.clone());
                     refs
                 } else {
+                    let is_anim_asset = kind == Kind::Animation
+                        || (!roots.is_empty()
+                            && roots.iter().any(|r| {
+                                dom.descendants_of(*r).any(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                })
+                            })
+                            && !roots.iter().any(|r| {
+                                dom.descendants_of(*r).any(|d| {
+                                    rustudio_core::doc::is_a(d.class.as_str(), "BasePart")
+                                })
+                            }));
+                    if is_anim_asset && explicit.is_none() && tool_parent.is_none() {
+                        // When a rig Model (or any part inside it) is selected, place the
+                        // animation into its AnimSaves folder (creating AnimSaves in one undo step).
+                        let selected_rig = sel_first.and_then(|start| {
+                            let mut cur = start;
+                            while cur.is_some() {
+                                if crate::studio_panels::anim_editor::is_rig_model_ref(&self.game.doc, cur) {
+                                    return Some(cur);
+                                }
+                                cur = self.game.doc.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or(Ref::none());
+                            }
+                            None
+                        });
+                        let (paste_roots, target_parent) = if let Some(rig_r) = selected_rig {
+                            let existing_saves = self.game.doc.dom.get_by_ref(rig_r).and_then(|i| {
+                                i.children().iter().copied().find(|&c| {
+                                    self.game.doc.dom.get_by_ref(c).is_some_and(|ci| ci.name == "AnimSaves")
+                                })
+                            });
+                            if let Some(saves_r) = existing_saves {
+                                (roots, saves_r)
+                            } else {
+                                let dom_root = dom.root_ref();
+                                let saves_in_dom = dom.insert(dom_root, InstanceBuilder::new("Folder").with_name("AnimSaves"));
+                                for r in &roots {
+                                    dom.transfer_within(*r, saves_in_dom);
+                                }
+                                (vec![saves_in_dom], rig_r)
+                            }
+                        } else {
+                            (roots, ws)
+                        };
+                        let refs = self.game.doc.paste_dom_groups(dom, vec![(paste_roots, target_parent)], &label);
+                        if !refs.is_empty() {
+                            self.select(refs.clone());
+                            // Auto-load into the Animation Editor if a KeyframeSequence/CurveAnimation was inserted.
+                            let clip_r = refs.iter().find_map(|&r| {
+                                self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                        .then_some(d.referent())
+                                })
+                            });
+                            if let Some(cr) = clip_r {
+                                self.select_imported_clip(cr);
+                            }
+                        }
+                        refs
+                    } else {
                     let lighting = self.game.doc.find_child(self.game.doc.dom.root_ref(), "Lighting");
                     let terrain = self.game.doc.workspace().and_then(|w| self.game.doc.find_child(w, "Terrain"));
                     let material = self.game.doc.find_child(self.game.doc.dom.root_ref(), "MaterialService");
@@ -345,8 +405,20 @@ impl Editor {
                     let refs = self.game.doc.paste_dom_groups(dom, groups, &label);
                     if !refs.is_empty() {
                         self.select(refs.clone());
+                        if is_anim_asset {
+                            let clip_r = refs.iter().find_map(|&r| {
+                                self.game.doc.dom.descendants_of(r).find_map(|d| {
+                                    matches!(d.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                                        .then_some(d.referent())
+                                })
+                            });
+                            if let Some(cr) = clip_r {
+                                self.select_imported_clip(cr);
+                            }
+                        }
                     }
                     refs
+                    }
                 }
             }
         };
