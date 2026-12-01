@@ -17,7 +17,7 @@ use rustudio_core::mech;
 use crate::properties::PropertiesState;
 use rustudio_render::render::MeshKind;
 use crate::selftest::SelfTest;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 use crate::viewport::GizmoDrag;
 
 pub use rustudio_core::log::{Level, LogLine, tee_log};
@@ -5509,21 +5509,34 @@ impl RustudioApp {
 
         {
             let _p = rustudio_core::bench::scope("editor_chrome");
-            egui::Panel::top("menu")
+            let menu_resp = egui::Panel::top("menu")
                 .frame(
                     egui::Frame::new()
                         .fill(theme::MENU_BAR)
-                        .inner_margin(egui::Margin::symmetric(6, 2)),
+                        .inner_margin(egui::Margin::symmetric(10, 4)),
                 )
                 .show(ui, |ui| {
                     let _p = rustudio_core::bench::scope("menu_bar");
-                    ed.studio_menu_bar(ui);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        crate::icons::logo(ui, 18.0);
+                        ui.label(
+                            RichText::new("rustudio")
+                                .size(14.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ed.studio_menu_bar(ui);
+                    });
                 });
+            let mr = menu_resp.response.rect;
+            ui.painter().hline(mr.x_range(), mr.max.y, egui::Stroke::new(1.0, theme::DIVIDER));
             egui::Panel::top("testbar")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::PANEL)
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                        .fill(theme::PANEL_DARK)
+                        .inner_margin(egui::Margin::symmetric(10, 5)),
                 )
                 .show(ui, |ui| {
                     let _p = rustudio_core::bench::scope("test_toolbar");
@@ -5533,13 +5546,15 @@ impl RustudioApp {
                 let toolbar_resp = egui::Panel::top("toolbar")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::PANEL)
-                            .inner_margin(egui::Margin::symmetric(6, 4)),
+                            .fill(theme::PANEL_DARK)
+                            .inner_margin(egui::Margin::symmetric(8, 4)),
                     )
                     .show(ui, |ui| {
                         let _p = rustudio_core::bench::scope("ribbon");
                         ed.studio_ribbon(ui);
                     });
+                let tr = toolbar_resp.response.rect;
+                ui.painter().hline(tr.x_range(), tr.max.y, egui::Stroke::new(1.0, theme::DIVIDER));
                 #[cfg(target_os = "android")]
                 {
                     let tb_rect = toolbar_resp.response.rect;
@@ -5561,13 +5576,15 @@ impl RustudioApp {
                 #[cfg(not(target_os = "android"))]
                 let _ = toolbar_resp;
             }
-            egui::Panel::bottom("status")
+            let status_resp = egui::Panel::bottom("status")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::PANEL_DARK)
-                        .inner_margin(egui::Margin::symmetric(8, 3)),
+                        .fill(theme::MENU_BAR)
+                        .inner_margin(egui::Margin::symmetric(10, 4)),
                 )
                 .show(ui, |ui| ed.status_bar(ui));
+            let sr = status_resp.response.rect;
+            ui.painter().hline(sr.x_range(), sr.min.y, egui::Stroke::new(1.0, theme::DIVIDER));
             // Keep any currently-open tab out of the recovery tray, and always surface
             // missing default panels so the bottom tray stays visible whenever the layout
             // is non-default (minimized or closed panels can be recovered in 1 tap).
@@ -5596,8 +5613,9 @@ impl RustudioApp {
                     egui::Panel::bottom("minimized_windows_bar_mini")
                         .frame(
                             egui::Frame::new()
-                                .fill(theme::PANEL_DARK)
-                                .inner_margin(egui::Margin::symmetric(8, 1)),
+                                .fill(theme::MENU_BAR)
+                                .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                .inner_margin(egui::Margin::symmetric(8, 2)),
                         )
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -5605,7 +5623,9 @@ impl RustudioApp {
                                     egui::Button::new(
                                         RichText::new(format!("▴ Panels ({total_min})")).small().color(theme::TEXT_DIM),
                                     )
-                                    .frame(false)
+                                    .fill(theme::PILL_BG)
+                                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                    .corner_radius(egui::CornerRadius::same(6))
                                     .sense(egui::Sense::click_and_drag()),
                                 );
                                 tray_handle_rect = Some(pill.rect.expand(6.0));
@@ -5615,18 +5635,29 @@ impl RustudioApp {
                             });
                         });
                 } else {
+                    let dock_pill = |label: String| {
+                        egui::Button::new(RichText::new(label).size(12.0).color(theme::TEXT))
+                            .fill(theme::PILL_BG)
+                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .min_size(egui::vec2(0.0, 24.0))
+                    };
                     egui::Panel::bottom("minimized_windows_bar")
                         .frame(
                             egui::Frame::new()
-                                .fill(theme::PANEL)
+                                .fill(theme::MENU_BAR)
                                 .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-                                .inner_margin(egui::Margin::symmetric(6, 2)),
+                                .inner_margin(egui::Margin::symmetric(8, 4)),
                         )
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 let handle = ui.add(
                                     egui::Button::new(RichText::new("▾").small().color(theme::TEXT_DIM))
-                                        .min_size(egui::vec2(26.0, 22.0))
+                                        .fill(theme::PILL_BG)
+                                        .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .min_size(egui::vec2(26.0, 24.0))
                                         .sense(egui::Sense::click_and_drag()),
                                 ).on_hover_text("Tap or drag down to shrink tray");
                                 tray_handle_rect = Some(handle.rect.expand(6.0));
@@ -5638,21 +5669,22 @@ impl RustudioApp {
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             for tab in &tray_tabs {
                                                 let label = match *tab {
                                                     Tab::Plugin(n) => self.ed.plugin_widget_title(n),
                                                     _ => tab.title().to_string(),
                                                 };
-                                                if ui.button(format!("▴ {label}")).clicked() {
+                                                if ui.add(dock_pill(format!("▴ {label}"))).clicked() {
                                                     self.ed.ui.restore_requests.push(*tab);
                                                 }
                                             }
                                             for (id, title, _tab) in &min_floating {
-                                                if ui.button(format!("▴ {title}")).clicked() {
+                                                if ui.add(dock_pill(format!("▴ {title}"))).clicked() {
                                                     self.mobile_windows.restore(id);
                                                 }
                                             }
-                                            if total_min >= 2 && ui.button("Restore All").clicked() {
+                                            if total_min >= 2 && ui.add(dock_pill("▴ Restore All".into())).clicked() {
                                                 self.ed.ui.restore_requests.extend(tray_tabs.iter().copied());
                                                 for (id, _, _) in &min_floating {
                                                     self.mobile_windows.restore(id);
@@ -6084,6 +6116,7 @@ impl RustudioApp {
     fn is_modal_open(&self, ctx: &egui::Context) -> bool {
         self.ed.is_modal_open(ctx)
             || self.crash_dialog.is_open()
+            || self.updater.is_visible()
             || self.discord_prompt_visible()
             || self.studio_content_offline_visible()
     }

@@ -63,6 +63,8 @@ pub struct StartPage {
     expanded: HashSet<String>,
     /// A sidebar click: scroll that section's header into view.
     jump: Option<String>,
+    /// Currently highlighted sidebar destination ("home", "recent", "files", "mine", "shared", "group:<id>").
+    active_nav: String,
     search: String,
     url: String,
     url_error: Option<String>,
@@ -127,6 +129,7 @@ impl Default for StartPage {
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             jump: None,
+            active_nav: "home".into(),
             search: String::new(),
             url: String::new(),
             url_error: None,
@@ -186,10 +189,29 @@ enum Do {
     Copy(String),
 }
 
-const CARD_W: f32 = 176.0;
-const THUMB_H: f32 = 112.0;
-const CARD_H: f32 = THUMB_H + 50.0;
-const GAP: f32 = 16.0;
+const MIN_CARD_W: f32 = 162.0;
+const MAX_CARD_W: f32 = 220.0;
+const THUMB_H: f32 = 118.0;
+const CARD_H: f32 = THUMB_H + 54.0;
+const GAP: f32 = 14.0;
+
+// Start Page palette (deep slate chrome + elevated cards + vibrant blue accent).
+const SP_CHROME: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
+const SP_BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x1A);
+const SP_BORDER: Color32 = Color32::from_rgb(0x23, 0x28, 0x36);
+const SP_CARD: Color32 = Color32::from_rgb(0x19, 0x1C, 0x24);
+const SP_CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x25, 0x32);
+const SP_CARD_BORDER: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x3D);
+const SP_THUMB_BG: Color32 = Color32::from_rgb(0x1C, 0x20, 0x2B);
+const SP_BTN: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2D);
+const SP_BTN_HOVER: Color32 = Color32::from_rgb(0x27, 0x2C, 0x3A);
+const SP_INPUT: Color32 = Color32::from_rgb(0x18, 0x1B, 0x24);
+const SP_ACCENT: Color32 = Color32::from_rgb(0x1D, 0x63, 0xFF);
+const SP_ACCENT_HOVER: Color32 = Color32::from_rgb(0x2F, 0x72, 0xFF);
+const SP_TEXT: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
+const SP_TEXT_NAV: Color32 = Color32::from_rgb(0xD1, 0xD5, 0xDB);
+const SP_TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x95, 0xA5);
+const SP_TEXT_SUBTLE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
 
 impl StartPage {
     fn api(ed_client: Option<rustudio_core::assets::SharedClient>, ep: rustudio_account::Endpoints) -> Option<CloudApi> {
@@ -295,7 +317,8 @@ impl StartPage {
     /// RUSTUDIO_START_PAGE=recent|mine|shared|files|group:<id>: start
     /// scrolled there.
     pub fn open_page(&mut self, name: &str) {
-        if matches!(name, "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
+        if matches!(name, "home" | "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
+            self.active_nav = name.to_string();
             self.jump = Some(name.to_string());
         }
     }
@@ -629,22 +652,41 @@ impl Editor {
             });
         }
 
+        let compact = ctx.content_rect().width() < 860.0;
+        let nav_width = if compact { 196.0 } else { 224.0 };
         egui::Panel::top("start_top")
-            .exact_size(48.0)
-            .frame(egui::Frame::new().fill(theme::MENU_BAR).inner_margin(egui::Margin::symmetric(16, 0)))
-            .show(ui, |ui| self.start_top(ui, &mut todo));
+            .exact_size(52.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(SP_CHROME).inner_margin(egui::Margin::symmetric(16, 0)))
+            .show(ui, |ui| {
+                self.start_top(ui, &mut todo);
+                let r = ui.max_rect();
+                ui.painter().line_segment(
+                    [Pos2::new(r.min.x - 16.0, r.max.y), Pos2::new(r.max.x + 16.0, r.max.y)],
+                    Stroke::new(1.0, SP_BORDER),
+                );
+            });
         egui::Panel::left("start_nav")
-            .exact_size(220.0)
+            .exact_size(nav_width)
             .resizable(false)
-            .frame(egui::Frame::new().fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(10, 14)))
-            .show(ui, |ui| self.start_nav(ui, &mut todo));
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(SP_CHROME).inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 12 }))
+            .show(ui, |ui| {
+                self.start_nav(ui, &mut todo);
+                let r = ui.max_rect();
+                ui.painter().line_segment(
+                    [Pos2::new(r.max.x + 12.0, r.min.y - 14.0), Pos2::new(r.max.x + 12.0, r.max.y + 12.0)],
+                    Stroke::new(1.0, SP_BORDER),
+                );
+            });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 20, top: 20, bottom: 12 }))
-            .show(ui, |ui| self.start_body(ui, &mut todo));
+            .frame(egui::Frame::new().fill(SP_BG).inner_margin(egui::Margin::same(0)))
+            .show(ui, |ui| self.start_body(ui, compact, &mut todo));
 
         for d in todo {
             match d {
                 Do::Jump(k) => {
+                    self.start.active_nav = k.clone();
                     self.start.collapsed.remove(&k);
                     self.start.jump = Some(k);
                 }
@@ -733,71 +775,87 @@ impl Editor {
     fn start_top(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
         ui.horizontal_centered(|ui| {
             crate::icons::logo(ui, 26.0);
-            ui.add_space(4.0);
-            ui.label(RichText::new("rustudio").size(16.0).strong().color(theme::TEXT));
+            ui.add_space(6.0);
+            ui.label(RichText::new("rustudio").size(17.0).strong().color(SP_TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.game.account.signed_in() {
-                    self.game.account.status_short().trim_start_matches("Roblox: ").to_string()
+                    self.game
+                        .account
+                        .profile()
+                        .map(|p| format!("@{}", p.name))
+                        .unwrap_or_else(|| {
+                            let raw = self.game.account.status_short();
+                            let s = raw.trim_start_matches("Roblox: ").trim();
+                            if s.starts_with('@') { s.to_string() } else { format!("@{s}") }
+                        })
                 } else {
                     "Sign in".to_string()
                 };
-                if ui
-                    .add(egui::Button::new(RichText::new(label).color(theme::TEXT)).fill(theme::PANEL_ALT))
+                if top_pill_button(ui, None, &label, true)
                     .on_hover_text("Roblox account")
                     .clicked()
                 {
                     todo.push(Do::Account);
                 }
-                ui.add_space(6.0);
-                if ui
-                    .add(egui::Button::new(RichText::new("⚙ Settings").color(theme::TEXT)).fill(theme::PANEL_ALT))
+                ui.add_space(8.0);
+                if top_pill_button(ui, Some("settings"), "Settings", true)
                     .on_hover_text("Studio Settings (Graphics API, Quality, UI Scale)")
                     .clicked()
                 {
                     todo.push(Do::Settings);
                 }
-                ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.start.search)
-                        .hint_text("🔍  Search")
-                        .desired_width(240.0),
+                ui.add_space(10.0);
+                let search_w = (ui.available_width() - 12.0).clamp(115.0, 260.0);
+                rounded_icon_input(
+                    ui,
+                    "start_search_input",
+                    &mut self.start.search,
+                    "search",
+                    "Search",
+                    search_w,
+                    32.0,
+                    true,
                 );
             });
         });
     }
 
     fn start_nav(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
         let w = ui.available_width();
-        let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
-            ui.add_sized(
-                [w, 34.0],
-                egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-                    .fill(fill)
-                    .corner_radius(CornerRadius::same(4)),
-            )
-        };
-        if big(ui, "+  New Experience", theme::ACCENT).on_hover_text(format!("A new Baseplate place ({})", crate::studio_ui::shortcut_label("Ctrl+N"))).clicked() {
+        if sidebar_action_button(ui, w, 38.0, "plus", "New Experience", true)
+            .on_hover_text(format!("A new Baseplate place ({})", crate::studio_ui::shortcut_label("Ctrl+N")))
+            .clicked()
+        {
             todo.push(Do::Template(self.start.default_template()));
         }
-        ui.add_space(6.0);
-        if big(ui, "Open from File…", theme::PANEL_ALT).on_hover_text(crate::studio_ui::shortcut_label("Ctrl+O")).clicked() {
+        ui.add_space(8.0);
+        if sidebar_action_button(ui, w, 36.0, "file-text", "Open from File...", false)
+            .on_hover_text(crate::studio_ui::shortcut_label("Ctrl+O"))
+            .clicked()
+        {
             todo.push(Do::OpenFile(None));
         }
-        if big(ui, "Open Folder…", theme::PANEL_ALT)
+        ui.add_space(6.0);
+        if sidebar_action_button(ui, w, 36.0, "folder", "Open Folder...", false)
             .on_hover_text("A *.project.json folder (files are the truth)")
             .clicked()
         {
             todo.push(Do::OpenFolder);
         }
-        ui.add_space(14.0);
-        ui.label(RichText::new("JUMP TO").small().color(theme::TEXT_DIM));
-        ui.add_space(4.0);
-        let mut entries: Vec<(String, String, bool)> = vec![
-            ("recent".into(), "Recent".into(), false),
-            ("files".into(), "Recent Files".into(), false),
-            ("mine".into(), "My Experiences".into(), false),
-            ("shared".into(), "Shared with Me".into(), false),
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("JUMP TO").size(10.5).strong().color(SP_TEXT_SUBTLE));
+        });
+        ui.add_space(6.0);
+
+        let mut entries: Vec<(String, String, Option<&'static str>, bool)> = vec![
+            ("home".into(), "Home".into(), Some("home"), false),
+            ("recent".into(), "Recent".into(), Some("clock"), false),
+            ("files".into(), "Recent Files".into(), Some("file-code"), false),
+            ("mine".into(), "My Experiences".into(), Some("stack-2"), false),
+            ("shared".into(), "Shared with Me".into(), Some("users"), false),
         ];
         if let Some(Ok(groups)) = &self.start.groups {
             for g in groups {
@@ -813,96 +871,184 @@ impl Editor {
                 // says false), and the Start Page search only returns
                 // experiences this account can open. Empty lists stay hidden.
                 if has {
-                    entries.push((format!("group:{}", g.id), g.name.clone(), true));
+                    entries.push((format!("group:{}", g.id), g.name.clone(), None, true));
                 }
             }
         }
-        egui::ScrollArea::vertical().id_salt("start_nav_scroll").max_height(ui.available_height() - 24.0).show(ui, |ui| {
-            let mut groups_said = false;
-            for (key, label, indent) in entries {
-                if indent && !groups_said {
-                    groups_said = true;
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("Groups").color(theme::TEXT));
-                    });
-                }
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::same(4), theme::HOVER_BG);
-                }
-                let mut x = r.min.x + if indent { 26.0 } else { 12.0 };
-                if let Some(id) = group_id(&key) {
-                    let side = 18.0;
-                    crate::group_icons::paint(ui, Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)), id);
-                    x += side + 8.0;
-                }
-                let font = egui::FontId::proportional(if indent { 13.0 } else { 14.0 });
-                let text = elide(ui.painter(), &label, &font, r.max.x - x - 6.0);
-                ui.painter().text(
-                    Pos2::new(x, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    text,
-                    font,
-                    if indent { theme::TEXT_DIM } else { theme::TEXT },
-                );
-                if resp.clicked() {
-                    todo.push(Do::Jump(key));
-                }
-            }
-        });
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.label(
-                RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
-                    .small()
-                    .color(theme::TEXT_DIM),
-            );
-        });
-    }
-
-    fn start_body(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        // The open-by-ID row sits at the bottom, as in File > Open from Roblox.
-        egui::Panel::bottom("start_url")
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 }))
-            .show_separator_line(true)
-            .show(ui, |ui| self.start_url_row(ui, todo));
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Home").size(22.0).strong().color(theme::TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.start.busy(), egui::Button::new("Refresh")).clicked() {
-                    todo.push(Do::Refresh);
-                }
-                if self.start.busy() || self.cloud.busy() {
-                    ui.spinner();
-                    if self.cloud.busy() {
-                        ui.label(RichText::new("Opening…").color(theme::TEXT_DIM));
+        let scroll_h = (ui.available_height() - 28.0).max(40.0);
+        egui::ScrollArea::vertical()
+            .id_salt("start_nav_scroll")
+            .max_height(scroll_h)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let mut groups_said = false;
+                for (key, label, icon_name, indent) in entries {
+                    if indent && !groups_said {
+                        groups_said = true;
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("GROUPS").size(10.5).strong().color(SP_TEXT_SUBTLE));
+                        });
+                        ui.add_space(4.0);
+                    }
+                    let active = self.start.active_nav == key;
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+                    let bg = if active {
+                        Some(SP_ACCENT)
+                    } else if resp.hovered() {
+                        Some(SP_BTN)
+                    } else {
+                        None
+                    };
+                    if let Some(fill) = bg {
+                        ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let mut x = r.min.x + 12.0;
+                    let icon_color = if active {
+                        Color32::WHITE
+                    } else if resp.hovered() {
+                        SP_TEXT
+                    } else {
+                        SP_TEXT_MUTED
+                    };
+                    if let Some(id) = group_id(&key) {
+                        let side = 18.0;
+                        crate::group_icons::paint(
+                            ui,
+                            Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)),
+                            id,
+                        );
+                        x += side + 10.0;
+                    } else if let Some(icon) = icon_name {
+                        let ir = Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0));
+                        rustudio_engine::ti::paint(ui.painter(), ir, icon, icon_color);
+                        x += 26.0;
+                    }
+                    let font = egui::FontId::proportional(if indent { 13.0 } else { 13.5 });
+                    let text_col = if active {
+                        Color32::WHITE
+                    } else if resp.hovered() {
+                        SP_TEXT
+                    } else {
+                        SP_TEXT_NAV
+                    };
+                    let text = elide(ui.painter(), &label, &font, (r.max.x - x - 10.0).max(16.0));
+                    ui.painter().text(
+                        Pos2::new(x, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        font,
+                        text_col,
+                    );
+                    if resp.clicked() {
+                        todo.push(Do::Jump(key));
                     }
                 }
             });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
+                        .size(11.5)
+                        .color(SP_TEXT_SUBTLE),
+                );
+            });
         });
-        if let Some(e) = self.cloud.open_error.clone().or(self.start.url_error.clone()) {
-            ui.label(RichText::new(e).color(theme::WARN));
-        }
-        ui.add_space(10.0);
-        egui::ScrollArea::vertical()
-            .id_salt("start_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.start_home(ui, todo));
     }
 
-    fn start_url_row(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+    fn start_body(&mut self, ui: &mut egui::Ui, compact: bool, todo: &mut Vec<Do>) {
+        // Sticky bottom bar: Open by place ID or URL.
+        egui::Panel::bottom("start_url")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SP_CHROME)
+                    .inner_margin(egui::Margin::symmetric(if compact { 16 } else { 24 }, 10)),
+            )
+            .show(ui, |ui| {
+                let r = ui.max_rect();
+                let pad_x = if compact { 16.0 } else { 24.0 };
+                ui.painter().line_segment(
+                    [Pos2::new(r.min.x - pad_x, r.min.y - 10.0), Pos2::new(r.max.x + pad_x, r.min.y - 10.0)],
+                    Stroke::new(1.0, SP_BORDER),
+                );
+                self.start_url_row(ui, compact, todo);
+            });
+
+        let pad_x = if compact { 16 } else { 24 };
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(SP_BG)
+                    .inner_margin(egui::Margin { left: pad_x, right: pad_x, top: 18, bottom: 0 }),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Home").size(24.0).strong().color(SP_TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if top_pill_button(ui, Some("refresh"), "Refresh", !self.start.busy()).clicked() {
+                            todo.push(Do::Refresh);
+                        }
+                        if self.start.busy() || self.cloud.busy() {
+                            ui.add_space(6.0);
+                            ui.spinner();
+                            if self.cloud.busy() {
+                                ui.label(RichText::new("Opening…").color(SP_TEXT_MUTED));
+                            }
+                        }
+                    });
+                });
+                if let Some(e) = self.cloud.open_error.clone().or(self.start.url_error.clone()) {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x2A, 0x22, 0x16))
+                        .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(e).size(12.5).color(theme::WARN));
+                        });
+                }
+                ui.add_space(12.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("start_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let (top_anchor, _) = ui.allocate_exact_size(Vec2::new(1.0, 0.0), Sense::hover());
+                        if self.start.jump.as_deref() == Some("home") {
+                            self.start.jump = None;
+                            ui.scroll_to_rect(top_anchor, Some(egui::Align::TOP));
+                        }
+                        self.start_home(ui, todo);
+                    });
+            });
+    }
+
+    fn start_url_row(&mut self, ui: &mut egui::Ui, compact: bool, todo: &mut Vec<Do>) {
         ui.horizontal(|ui| {
-            ui.label("Open by place ID or URL:");
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.start.url)
-                    .hint_text("roblox.com/games/… or a place ID")
-                    .desired_width(320.0),
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let prompt = if compact { "Place ID / URL:" } else { "Open by place ID or URL:" };
+            ui.label(RichText::new(prompt).size(13.5).color(SP_TEXT));
+            let input_w = (ui.available_width() - 88.0).clamp(130.0, 340.0);
+            let r = rounded_icon_input(
+                ui,
+                "start_url_input",
+                &mut self.start.url,
+                "link",
+                "roblox.com/games/... or a place ID",
+                input_w,
+                34.0,
+                false,
             );
-            let go = ui.add_enabled(!self.start.url.trim().is_empty(), egui::Button::new("Open")).clicked()
-                || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if go {
+            let enabled = !self.start.url.trim().is_empty();
+            let open_clicked = accent_pill_button(ui, "Open", enabled, 68.0, 34.0).clicked();
+            let enter = enabled && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if open_clicked || enter {
                 match parse_place_ref(&self.start.url) {
                     Ok(p) => todo.push(Do::Cloud(p.place_id, false)),
                     Err(e) => self.start.url_error = Some(e),
@@ -915,24 +1061,24 @@ impl Editor {
     fn fold_header(&mut self, ui: &mut egui::Ui, key: &str, title: &str, count: Option<String>, todo: &mut Vec<Do>) -> bool {
         let open = !self.start.collapsed.contains(key);
         let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
         if self.start.jump.as_deref() == Some(key) {
             self.start.jump = None;
             ui.scroll_to_rect(r, Some(egui::Align::TOP));
         }
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(r, CornerRadius::same(4), theme::HOVER_BG);
+            p.rect_filled(r, CornerRadius::same(8), SP_BTN);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        // The fold arrow.
-        let c = Pos2::new(r.min.x + 10.0, r.center().y);
-        let tri = if open {
-            vec![c + Vec2::new(-5.0, -3.0), c + Vec2::new(5.0, -3.0), c + Vec2::new(0.0, 4.0)]
-        } else {
-            vec![c + Vec2::new(-3.0, -5.0), c + Vec2::new(4.0, 0.0), c + Vec2::new(-3.0, 5.0)]
-        };
-        p.add(egui::Shape::convex_polygon(tri, theme::TEXT_DIM, Stroke::NONE));
-        let mut x = r.min.x + 24.0;
+        let caret = if open { "caret-down-filled" } else { "caret-right-filled" };
+        rustudio_engine::ti::paint(
+            p,
+            Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(12.0)),
+            caret,
+            SP_TEXT_MUTED,
+        );
+        let mut x = r.min.x + 26.0;
         if let Some(id) = group_id(key) {
             let side = 22.0;
             crate::group_icons::paint(ui, Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)), id);
@@ -940,25 +1086,28 @@ impl Editor {
         }
         let p = ui.painter();
         let font = egui::FontId::proportional(16.0);
-        let tr = p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, title, font, theme::TEXT);
+        let tr = p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, title, font, SP_TEXT);
+        let mut line_start = tr.max.x + 14.0;
         if let Some(n) = count {
-            p.text(
+            let cr = p.text(
                 Pos2::new(tr.max.x + 8.0, r.center().y + 1.0),
                 egui::Align2::LEFT_CENTER,
                 n,
                 egui::FontId::proportional(12.5),
-                theme::TEXT_DIM,
+                SP_TEXT_MUTED,
+            );
+            line_start = cr.max.x + 14.0;
+        }
+        if line_start < r.max.x - 8.0 {
+            p.line_segment(
+                [Pos2::new(line_start, r.center().y), Pos2::new(r.max.x - 4.0, r.center().y)],
+                Stroke::new(1.0, SP_BORDER),
             );
         }
-        // A thin rule to the right edge.
-        p.line_segment(
-            [Pos2::new(tr.max.x + 34.0, r.center().y), Pos2::new(r.max.x - 4.0, r.center().y)],
-            Stroke::new(1.0, theme::DIVIDER),
-        );
         if resp.clicked() {
             todo.push(Do::Toggle(key.to_string()));
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         open
     }
 
@@ -1003,11 +1152,11 @@ impl Editor {
                 }
                 let now = unix_now();
                 let shown = self.capped(ui, "recent", recent.len());
-                grid(ui, shown, |ui, i| {
+                grid(ui, shown, |ui, i, card_w| {
                     let o = &recent[i].origin;
                     let sub = format!("Opened {}", ago(now, recent[i].opened_at));
                     let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
-                    let r = card(ui, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
+                    let r = card(ui, card_w, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
                     let r = r.on_hover_text(format!(
                         "{} by {}\nplace {} · universe {}",
                         o.experience,
@@ -1124,11 +1273,11 @@ impl Editor {
 
         // Title; on the right, Reset once something was hidden or moved.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Open a Template").size(16.0).strong().color(theme::TEXT));
+            ui.label(RichText::new("Open a Template").size(16.5).strong().color(SP_TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if (hidden_n > 0 || !self.start.tpl.order.is_empty())
                     && ui
-                        .add(egui::Button::new(RichText::new("Reset").color(theme::TEXT_DIM)).frame(false))
+                        .add(egui::Button::new(RichText::new("Reset").color(SP_TEXT_MUTED)).frame(false))
                         .on_hover_text(format!("Bring back {} hidden template(s) and Roblox's order (your own templates stay)", hidden_n))
                         .clicked()
                 {
@@ -1136,37 +1285,39 @@ impl Editor {
                 }
             });
         });
-        ui.add_space(2.0);
+        ui.add_space(3.0);
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
             egui::Frame::new()
-                .fill(theme::SELECT_BG)
-                .stroke(Stroke::new(1.0, theme::SELECT))
-                .corner_radius(CornerRadius::same(6))
+                .fill(Color32::from_rgb(0x1A, 0x28, 0x48))
+                .stroke(Stroke::new(1.0, SP_ACCENT))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Drop a .rbxl or .rbxlx file to add it as a template").color(theme::TEXT));
+                    ui.label(RichText::new("Drop a .rbxl or .rbxlx file to add it as a template").color(SP_TEXT));
                 });
         } else {
             ui.label(
                 RichText::new("See what's possible on Roblox in popular genres with our ready-made experiences, or start from scratch.")
-                    .color(theme::TEXT_DIM),
+                    .size(13.0)
+                    .color(SP_TEXT_MUTED),
             );
         }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             for (k, label) in [(None, "All"), (Some(Kind::Generic), Kind::Generic.label()), (Some(Kind::Gameplay), Kind::Gameplay.label()), (Some(Kind::Theme), Kind::Theme.label())] {
-                if ui.selectable_label(!mine && tab == k, label).clicked() {
+                if filter_pill(ui, label, !mine && tab == k).clicked() {
                     todo.push(Do::TemplateTab(k));
                 }
             }
-            if has_custom && ui.selectable_label(mine, "My Templates").clicked() {
+            if has_custom && filter_pill(ui, "My Templates", mine).clicked() {
                 todo.push(Do::TemplateMine);
             }
             if let Some(name) = &self.start.opening {
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 ui.spinner();
-                ui.label(RichText::new(format!("Opening {name}…")).color(theme::TEXT_DIM));
+                ui.label(RichText::new(format!("Opening {name}…")).color(SP_TEXT_MUTED));
             }
         });
         if let Some((note, err)) = &self.start.tpl_note {
@@ -1184,14 +1335,14 @@ impl Editor {
             ui.add_space(14.0);
             return;
         }
-        grid(ui, shown + usize::from(add), |ui, i| {
+        grid(ui, shown + usize::from(add), |ui, i, card_w| {
             if i == shown {
-                if add_card(ui).on_hover_text("Add a place file (.rbxl / .rbxlx) as a template, or drop one on the page").clicked() {
+                if add_card(ui, card_w).on_hover_text("Add a place file (.rbxl / .rbxlx) as a template, or drop one on the page").clicked() {
                     todo.push(Do::TemplateAdd);
                 }
                 return;
             }
-            self.template_card(ui, &list[i], todo);
+            self.template_card(ui, card_w, &list[i], todo);
         });
         if !searching && tab.is_none() && !mine && list.len() > templates::HOME_MAX {
             let label = if all { "Show less".to_string() } else { "See All".to_string() };
@@ -1228,11 +1379,11 @@ impl Editor {
     /// One template card: click opens it, drag reorders; on hover the eye
     /// hides it (custom ones also get a ⋯ menu). The title is a text box
     /// while renaming.
-    fn template_card(&mut self, ui: &mut egui::Ui, e: &Entry, todo: &mut Vec<Do>) {
+    fn template_card(&mut self, ui: &mut egui::Ui, card_w: f32, e: &Entry, todo: &mut Vec<Do>) {
         let key = e.key();
         let allow_dnd = !cfg!(target_os = "android") || rustudio_engine::touch_input::kbm_active();
         let sense = if allow_dnd { Sense::click_and_drag() } else { Sense::click() };
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), sense);
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(card_w, CARD_H), sense);
         let thumb = match e {
             Entry::Roblox(t) => self.start.icons.get(&t.universe_id).map(|x| x.id()),
             Entry::Custom(c) => c.thumb.clone().or(c.preview.clone()).and_then(|p| self.template_thumb(ui.ctx(), &p)),
@@ -1252,11 +1403,11 @@ impl Editor {
             Entry::Custom(c) => custom_thumb(p, tr, thumb, c.thumb.is_none() && c.preview.is_some(), &c.name),
         });
         let p = ui.painter().with_clip_rect(r.expand(GAP));
-        let tr = Rect::from_min_size(r.min, Vec2::new(CARD_W, THUMB_H));
+        let tr = Rect::from_min_size(r.min, Vec2::new(card_w, THUMB_H));
         if dragging {
             // The card's slot while it's carried, and the card at the pointer.
-            p.rect_filled(r, CornerRadius::same(6), theme::BG);
-            dashed_rect(&p, r.shrink(1.0), theme::SELECT);
+            p.rect_filled(r, CornerRadius::same(10), SP_BG);
+            dashed_rect(&p, r.shrink(1.0), SP_ACCENT);
             if let Some(at) = ui.ctx().pointer_interact_pos() {
                 let gp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tpl_ghost")));
                 let g = Rect::from_min_size(at + Vec2::new(10.0, 10.0), Vec2::new(150.0, 34.0));
@@ -1309,7 +1460,7 @@ impl Editor {
         }
         // Renaming: the title is a text box.
         if renaming {
-            let tbox = Rect::from_min_size(Pos2::new(r.min.x + 6.0, tr.max.y + 5.0), Vec2::new(CARD_W - 12.0, 22.0));
+            let tbox = Rect::from_min_size(Pos2::new(r.min.x + 8.0, tr.max.y + 6.0), Vec2::new(card_w - 16.0, 22.0));
             let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let (k, text) = self.start.tpl_rename.as_mut().unwrap();
             let k = k.clone();
@@ -1406,44 +1557,54 @@ impl Editor {
         for p in files {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
             let exists = p.exists();
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(4), theme::HOVER_BG);
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
+            let fill = if resp.hovered() { SP_CARD_HOVER } else { SP_CARD };
+            let stroke_col = if resp.hovered() { SP_ACCENT } else { SP_CARD_BORDER };
+            ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+            ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+            if resp.hovered() && exists {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let kind = if p.is_dir() {
                 "Folder"
             } else {
                 p.extension().and_then(|e| e.to_str()).unwrap_or("")
             };
-            let badge = Rect::from_min_size(r.min + Vec2::new(8.0, 6.0), Vec2::new(28.0, 28.0));
-            ui.painter().rect_filled(badge, CornerRadius::same(4), theme::PANEL_ALT);
+            let badge = Rect::from_min_size(r.min + Vec2::new(10.0, 9.0), Vec2::new(32.0, 28.0));
+            ui.painter().rect_filled(badge, CornerRadius::same(6), SP_BTN);
             let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
             ui.painter().text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
                 tag,
-                egui::FontId::proportional(8.5),
-                theme::TEXT,
+                egui::FontId::proportional(9.0),
+                SP_TEXT,
             );
+            let max_text_w = (r.max.x - (badge.max.x + 12.0) - 12.0).max(40.0);
+            let name_font = egui::FontId::proportional(13.5);
+            let name_elided = elide(ui.painter(), &name, &name_font, max_text_w);
             ui.painter().text(
-                Pos2::new(badge.max.x + 12.0, r.min.y + 13.0),
+                Pos2::new(badge.max.x + 12.0, r.min.y + 15.0),
                 egui::Align2::LEFT_CENTER,
-                &name,
-                egui::FontId::proportional(14.0),
-                if exists { theme::TEXT } else { theme::TEXT_DIM },
+                name_elided,
+                name_font,
+                if exists { SP_TEXT } else { SP_TEXT_MUTED },
             );
             let sub = if exists {
                 format!("{}  ·  {}", kind, p.parent().map(|d| d.display().to_string()).unwrap_or_default())
             } else {
                 format!("missing  ·  {}", p.display())
             };
+            let sub_font = egui::FontId::proportional(11.5);
+            let sub_elided = elide(ui.painter(), &sub, &sub_font, max_text_w);
             ui.painter().text(
-                Pos2::new(badge.max.x + 12.0, r.min.y + 29.0),
+                Pos2::new(badge.max.x + 12.0, r.min.y + 32.0),
                 egui::Align2::LEFT_CENTER,
-                sub,
-                egui::FontId::proportional(11.5),
-                theme::TEXT_DIM,
+                sub_elided,
+                sub_font,
+                SP_TEXT_MUTED,
             );
+            ui.add_space(4.0);
             if resp.clicked() && exists {
                 if p.is_dir() {
                     self.open_folder(p.clone(), true);
@@ -1562,7 +1723,7 @@ impl Editor {
         if !missing.is_empty() {
             self.start_icons(missing);
         }
-        grid(ui, shown, |ui, i| {
+        grid(ui, shown, |ui, i, card_w| {
             let e = exps[i];
             let sub = if e.updated.is_empty() {
                 creator(e)
@@ -1570,7 +1731,7 @@ impl Editor {
                 format!("Updated {}", e.updated.get(..10).unwrap_or(&e.updated))
             };
             let icon = self.start.icons.get(&e.id).map(|t| t.id());
-            let r = card(ui, &e.name, &sub, |p, rect| {
+            let r = card(ui, card_w, &e.name, &sub, |p, rect| {
                 icon_thumb(p, rect, icon, &e.name);
                 if e.team_create == Some(true) {
                     let b = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(86.0, 18.0));
@@ -1633,10 +1794,184 @@ fn ago(now: u64, then: u64) -> String {
 
 /// Lays `n` cards out in rows that fill the width.
 /// Cards per row at the current width.
+fn top_pill_button(ui: &mut egui::Ui, icon: Option<&str>, label: &str, enabled: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), SP_TEXT).size().x;
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let w = (text_w + icon_w + 24.0).max(58.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), sense);
+    let hov = enabled && resp.hovered();
+    let fill = if hov { SP_BTN_HOVER } else { SP_BTN };
+    let border = if hov { Color32::from_rgb(0x3B, 0x42, 0x56) } else { SP_CARD_BORDER };
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(8), fill);
+    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let text_col = if enabled { SP_TEXT } else { SP_TEXT_SUBTLE };
+    let total_w = text_w + icon_w;
+    let mut x = r.center().x - total_w * 0.5;
+    if let Some(name) = icon {
+        let ir = Rect::from_center_size(Pos2::new(x + 7.5, r.center().y), Vec2::splat(15.0));
+        rustudio_engine::ti::paint(p, ir, name, if enabled { SP_TEXT_NAV } else { SP_TEXT_SUBTLE });
+        x += icon_w;
+    }
+    p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, text_col);
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn sidebar_action_button(
+    ui: &mut egui::Ui,
+    w: f32,
+    h: f32,
+    icon: &str,
+    label: &str,
+    primary: bool,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hov = resp.hovered();
+    let p = ui.painter();
+    if primary {
+        p.rect_filled(r, CornerRadius::same(8), if hov { SP_ACCENT_HOVER } else { SP_ACCENT });
+    } else {
+        p.rect_filled(r, CornerRadius::same(8), if hov { SP_BTN_HOVER } else { SP_BTN });
+        p.rect_stroke(
+            r,
+            CornerRadius::same(8),
+            Stroke::new(1.0, if hov { Color32::from_rgb(0x3B, 0x42, 0x56) } else { SP_CARD_BORDER }),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let font = egui::FontId::proportional(13.5);
+    let text_col = if primary { Color32::WHITE } else { SP_TEXT };
+    let icon_col = if primary { Color32::WHITE } else { SP_TEXT_NAV };
+    let text_w = p.layout_no_wrap(label.to_string(), font.clone(), text_col).size().x;
+    let total_w = 22.0 + text_w;
+    let start_x = (r.center().x - total_w * 0.5).max(r.min.x + 10.0);
+    let ir = Rect::from_center_size(Pos2::new(start_x + 7.5, r.center().y), Vec2::splat(15.0));
+    rustudio_engine::ti::paint(p, ir, icon, icon_col);
+    let elided = elide(p, label, &font, (r.max.x - (start_x + 22.0) - 8.0).max(20.0));
+    p.text(Pos2::new(start_x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, elided, font, text_col);
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn accent_pill_button(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32, h: f32) -> egui::Response {
+    let font = egui::FontId::proportional(13.5);
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
+    let w = (text_w + 28.0).max(min_w);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    let hov = enabled && resp.hovered();
+    let p = ui.painter();
+    let fill = if !enabled {
+        Color32::from_rgb(0x1B, 0x2B, 0x52)
+    } else if hov {
+        SP_ACCENT_HOVER
+    } else {
+        SP_ACCENT
+    };
+    p.rect_filled(r, CornerRadius::same(8), fill);
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        if enabled { Color32::WHITE } else { Color32::from_rgb(0x88, 0x99, 0xBB) },
+    );
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(text_w + 26.0, 30.0), Sense::click());
+    let p = ui.painter();
+    if active {
+        p.rect_filled(r, CornerRadius::same(8), SP_ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(r, CornerRadius::same(8), SP_BTN);
+    }
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        if active { Color32::WHITE } else if resp.hovered() { SP_TEXT } else { SP_TEXT_NAV },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn rounded_icon_input(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut String,
+    icon: &str,
+    hint: &str,
+    width: f32,
+    height: f32,
+    clearable: bool,
+) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let edit_id = ui.id().with(id_salt);
+    let focused = ui.memory(|m| m.has_focus(edit_id));
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(8), SP_INPUT);
+    p.rect_stroke(
+        r,
+        CornerRadius::same(8),
+        Stroke::new(1.0, if focused { SP_ACCENT } else { SP_CARD_BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    let ir = Rect::from_center_size(Pos2::new(r.min.x + 16.0, r.center().y), Vec2::splat(15.0));
+    rustudio_engine::ti::paint(p, ir, icon, if focused { SP_TEXT_NAV } else { SP_TEXT_MUTED });
+
+    let right_pad = if clearable && !value.is_empty() { 28.0 } else { 10.0 };
+    let text_rect = Rect::from_min_max(
+        Pos2::new(r.min.x + 30.0, r.min.y + 4.0),
+        Pos2::new((r.max.x - right_pad).max(r.min.x + 40.0), r.max.y - 4.0),
+    );
+    let resp = ui.put(
+        text_rect,
+        egui::TextEdit::singleline(value)
+            .id(edit_id)
+            .frame(egui::Frame::NONE)
+            .font(egui::FontId::proportional(13.0))
+            .text_color(SP_TEXT)
+            .hint_text(RichText::new(hint).color(SP_TEXT_SUBTLE))
+            .vertical_align(egui::Align::Center),
+    );
+    if clearable && !value.is_empty() {
+        let xr = Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(18.0));
+        let xresp = ui.interact(xr, edit_id.with("clear"), Sense::click());
+        rustudio_engine::ti::paint(
+            ui.painter(),
+            xr.shrink(3.0),
+            "x",
+            if xresp.hovered() { SP_TEXT } else { SP_TEXT_MUTED },
+        );
+        if xresp.clicked() {
+            value.clear();
+        }
+    }
+    resp
+}
+
 fn pill_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let b = egui::Button::new(RichText::new(label).color(theme::TEXT))
-        .fill(theme::PANEL_DARK)
-        .corner_radius(CornerRadius::same(4));
+    let b = egui::Button::new(RichText::new(label).size(13.0).color(SP_TEXT))
+        .fill(SP_BTN)
+        .stroke(Stroke::new(1.0, SP_CARD_BORDER))
+        .corner_radius(CornerRadius::same(8));
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
         ui.add_enabled(enabled, b).clicked()
@@ -1645,20 +1980,22 @@ fn pill_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
 }
 
 fn per_row(ui: &egui::Ui) -> usize {
-    (((ui.available_width() + GAP) / (CARD_W + GAP)).floor() as usize).max(1)
+    (((ui.available_width() + GAP) / (MIN_CARD_W + GAP)).floor() as usize).max(1)
 }
 
-fn grid(ui: &mut egui::Ui, n: usize, mut each: impl FnMut(&mut egui::Ui, usize)) {
-    let per_row = per_row(ui);
+fn grid(ui: &mut egui::Ui, n: usize, mut each: impl FnMut(&mut egui::Ui, usize, f32)) {
+    let cols = per_row(ui);
+    let avail = ui.available_width().max(MIN_CARD_W);
+    let card_w = (((avail + GAP) / cols as f32) - GAP).floor().clamp(MIN_CARD_W, MAX_CARD_W);
     let mut i = 0;
     while i < n {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
-            for _ in 0..per_row {
+            for _ in 0..cols {
                 if i >= n {
                     break;
                 }
-                each(ui, i);
+                each(ui, i, card_w);
                 i += 1;
             }
         });
@@ -1667,26 +2004,30 @@ fn grid(ui: &mut egui::Ui, n: usize, mut each: impl FnMut(&mut egui::Ui, usize))
 }
 
 /// A card: thumbnail (drawn by `thumb`), title and one dim line.
-fn card(ui: &mut egui::Ui, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+fn card(ui: &mut egui::Ui, card_w: f32, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(card_w, CARD_H), Sense::click());
     paint_card(ui, r, resp.hovered(), title, sub, thumb);
     resp
 }
 
 fn paint_card(ui: &egui::Ui, r: Rect, hov: bool, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) {
     let p = ui.painter().with_clip_rect(r);
-    p.rect_filled(r, CornerRadius::same(6), if hov { theme::ACTIVE_TAB } else { theme::PANEL_DARK });
-    let tr = Rect::from_min_size(r.min, Vec2::new(CARD_W, THUMB_H));
+    let card_w = r.width();
+    p.rect_filled(r, CornerRadius::same(10), if hov { SP_CARD_HOVER } else { SP_CARD });
+    let tr = Rect::from_min_size(r.min, Vec2::new(card_w, THUMB_H));
     thumb(&p.with_clip_rect(tr), tr);
-    if hov {
-        p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.5, theme::SELECT), egui::StrokeKind::Inside);
-    }
+    p.rect_stroke(
+        r,
+        CornerRadius::same(10),
+        Stroke::new(if hov { 1.5 } else { 1.0 }, if hov { SP_ACCENT } else { SP_CARD_BORDER }),
+        egui::StrokeKind::Inside,
+    );
     let font = egui::FontId::proportional(13.5);
-    let title = elide(&p, title, &font, CARD_W - 20.0);
-    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 16.0), egui::Align2::LEFT_CENTER, title, font, theme::TEXT);
+    let title = elide(&p, title, &font, (card_w - 22.0).max(20.0));
+    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 18.0), egui::Align2::LEFT_CENTER, title, font, SP_TEXT);
     let small = egui::FontId::proportional(11.5);
-    let sub = elide(&p, sub, &small, CARD_W - 20.0);
-    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 35.0), egui::Align2::LEFT_CENTER, sub, small, theme::TEXT_DIM);
+    let sub = elide(&p, sub, &small, (card_w - 22.0).max(20.0));
+    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 37.0), egui::Align2::LEFT_CENTER, sub, small, SP_TEXT_MUTED);
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1696,28 +2037,28 @@ fn paint_card(ui: &egui::Ui, r: Rect, hov: bool, title: &str, sub: &str, thumb: 
 struct TplDrag(String);
 
 /// The dashed "Add template" card at the end of the list in Edit mode.
-fn add_card(ui: &mut egui::Ui) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+fn add_card(ui: &mut egui::Ui, card_w: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(card_w, CARD_H), Sense::click());
     let p = ui.painter().with_clip_rect(r.expand(2.0));
     let hov = resp.hovered();
+    p.rect_filled(r, CornerRadius::same(10), if hov { SP_CARD_HOVER } else { SP_CARD.gamma_multiply(0.7) });
     if hov {
-        p.rect_filled(r, CornerRadius::same(6), theme::PANEL_DARK);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    dashed_rect(&p, r.shrink(1.0), if hov { theme::SELECT } else { theme::DIVIDER });
+    dashed_rect(&p, r.shrink(1.0), if hov { SP_ACCENT } else { SP_CARD_BORDER });
     let c = Pos2::new(r.center().x, r.min.y + THUMB_H / 2.0 + 4.0);
-    p.circle_filled(c, 22.0, if hov { theme::ACCENT } else { theme::PANEL_ALT });
-    let col = if hov { Color32::WHITE } else { theme::TEXT };
+    p.circle_filled(c, 22.0, if hov { SP_ACCENT } else { SP_BTN });
+    let col = if hov { Color32::WHITE } else { SP_TEXT };
     p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], Stroke::new(2.0, col));
     p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], Stroke::new(2.0, col));
-    let tr = Rect::from_min_size(r.min, Vec2::new(CARD_W, THUMB_H));
-    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 16.0), egui::Align2::LEFT_CENTER, "Add template", egui::FontId::proportional(13.5), theme::TEXT);
+    let tr = Rect::from_min_size(r.min, Vec2::new(card_w, THUMB_H));
+    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 18.0), egui::Align2::LEFT_CENTER, "Add template", egui::FontId::proportional(13.5), SP_TEXT);
     p.text(
-        Pos2::new(r.min.x + 10.0, tr.max.y + 35.0),
+        Pos2::new(r.min.x + 12.0, tr.max.y + 37.0),
         egui::Align2::LEFT_CENTER,
         "From a place file…",
         egui::FontId::proportional(11.5),
-        theme::TEXT_DIM,
+        SP_TEXT_MUTED,
     );
     resp
 }
@@ -1762,14 +2103,14 @@ fn paint_eye(p: &egui::Painter, c: Pos2, open: bool, col: Color32) {
 fn custom_thumb(p: &egui::Painter, r: Rect, tex: Option<egui::TextureId>, full: bool, name: &str) {
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     if let (Some(t), true) = (tex, full) {
-        p.add(egui::epaint::RectShape::filled(r, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, Color32::WHITE).with_texture(t, uv));
+        p.add(egui::epaint::RectShape::filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, Color32::WHITE).with_texture(t, uv));
         return;
     }
-    p.rect_filled(r, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, theme::PANEL_ALT);
-    let side = r.height() - 16.0;
+    p.rect_filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, SP_THUMB_BG);
+    let side = (r.height() - 18.0).min(r.width() - 20.0).max(40.0);
     let ir = Rect::from_center_size(r.center(), Vec2::splat(side));
     if let Some(t) = tex {
-        p.image(t, ir, uv, Color32::WHITE);
+        p.add(egui::epaint::RectShape::filled(ir, CornerRadius::same(8), Color32::WHITE).with_texture(t, uv));
         return;
     }
     let h = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
@@ -1808,19 +2149,20 @@ fn group_id(key: &str) -> Option<u64> {
 /// The experience's icon, centred on a blurred-looking fill; a letter tile
 /// until it loads.
 fn icon_thumb(p: &egui::Painter, r: Rect, icon: Option<egui::TextureId>, name: &str) {
-    p.rect_filled(r, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, theme::PANEL_ALT);
-    let side = r.height() - 16.0;
+    p.rect_filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, SP_THUMB_BG);
+    let side = (r.height() - 18.0).min(r.width() - 20.0).max(40.0);
     let ir = Rect::from_center_size(r.center(), Vec2::splat(side));
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     match icon {
         Some(t) => {
-            p.image(t, ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            p.add(egui::epaint::RectShape::filled(ir, CornerRadius::same(8), Color32::WHITE).with_texture(t, uv));
         }
         None => {
             let h = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
             let c = Color32::from_rgb(60 + (h % 90) as u8, 70 + ((h >> 8) % 80) as u8, 110 + ((h >> 16) % 100) as u8);
-            p.rect_filled(ir, CornerRadius::same(6), c);
+            p.rect_filled(ir, CornerRadius::same(8), c);
             let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            p.text(ir.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(36.0), Color32::WHITE);
+            p.text(ir.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(34.0), Color32::WHITE);
         }
     }
 }

@@ -6,7 +6,7 @@ use egui::{Color32, Rect, Sense, Vec2};
 
 use crate::app::{Editor, Tool};
 use crate::studio_ui::{run_type_key, tab_rect_key, RibbonTab, RunType};
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 /// The dragger settings drop-down's popup id (the `dragger_menu` action opens it).
 pub(crate) const DRAGGER_MENU_ID: &str = "dragger_menu";
@@ -29,10 +29,12 @@ pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, e
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), sense);
     let p = ui.painter();
     let icon_r = Rect::from_center_size(r.center() - Vec2::new(0.0, 8.0), Vec2::splat(24.0));
+    let pill_r = r.shrink(1.0);
     if active {
-        p.rect_filled(icon_r.expand(5.0), 4.0, theme::ACTIVE_TAB.gamma_multiply(1.5));
+        p.rect_filled(pill_r, 6.0, theme::ACTIVE_TAB);
+        p.rect_stroke(pill_r, 6.0, egui::Stroke::new(1.0, theme::DIVIDER), egui::StrokeKind::Inside);
     } else if enabled && resp.hovered() {
-        p.rect_filled(r, 4.0, theme::HOVER_BG);
+        p.rect_filled(pill_r, 6.0, theme::HOVER_BG);
     }
     let col = if !enabled {
         theme::TEXT_DIM.gamma_multiply(0.8)
@@ -70,7 +72,7 @@ fn top_icon(ui: &mut egui::Ui, icon: &str, color: Color32, enabled: bool) -> egu
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), sense);
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(r, 3.0, theme::HOVER_BG);
+        ui.painter().rect_filled(r, 6.0, theme::HOVER_BG);
     }
     let col = if enabled { color } else { color.gamma_multiply(0.35) };
     rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(6.0, 4.0)), icon, col);
@@ -128,7 +130,7 @@ impl Editor {
             }
             let resp = top_icon(ui, "player-pause-filled", theme::TEXT, false).on_hover_text("Pause: not in rustudio yet");
             self.ui_rects.insert("test.pause", resp.rect);
-            let resp = top_icon(ui, "player-stop-filled", Color32::from_rgb(200, 60, 60), mode.is_some())
+            let resp = top_icon(ui, "player-stop-filled", Color32::from_rgb(239, 68, 68), mode.is_some())
                 .on_hover_text("Stop (Shift+F5)");
             self.ui_rects.insert("test.stop", resp.rect);
             if mode.is_some() && resp.clicked() {
@@ -297,8 +299,11 @@ impl Editor {
                 } else {
                     Color32::TRANSPARENT
                 };
-                ui.painter().rect_filled(r, 4.0, bg);
-                let col = if active { theme::TEXT } else { theme::TEXT.gamma_multiply(0.75) };
+                ui.painter().rect_filled(r, 6.0, bg);
+                if active {
+                    ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(1.0, Color32::from_rgb(58, 67, 88)), egui::StrokeKind::Inside);
+                }
+                let col = if active { Color32::WHITE } else { theme::TEXT.gamma_multiply(0.8) };
                 let font = egui::FontId::proportional(13.0);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
                 self.ui_rects.insert(tab_rect_key(t), r);
@@ -345,7 +350,12 @@ impl Editor {
                         self.cloud.live_collaborators_open = true;
                     }
                 }
-                if ui.button("Collaborate").clicked() {self.cloud.live_collaborators_open=true;}
+                let collab_btn = egui::Button::new(egui::RichText::new("Collaborate").size(12.5).color(theme::TEXT))
+                    .fill(theme::PILL_BG)
+                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .min_size(Vec2::new(0.0, 24.0));
+                if ui.add(collab_btn).clicked() {self.cloud.live_collaborators_open=true;}
                 // (right to left: the MCP button sits left of Collaborate)
                 self.mcp_top_button(ui);
                 // (and File Sync left of MCP)
@@ -622,10 +632,12 @@ impl Editor {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let icon_r = Rect::from_center_size(r.center() - Vec2::new(0.0, 8.0), Vec2::splat(24.0));
+        let pill_r = r.shrink(1.0);
         if active {
-            p.rect_filled(icon_r.expand(5.0), 4.0, theme::ACTIVE_TAB.gamma_multiply(1.5));
+            p.rect_filled(pill_r, 6.0, theme::ACTIVE_TAB);
+            p.rect_stroke(pill_r, 6.0, egui::Stroke::new(1.0, theme::DIVIDER), egui::StrokeKind::Inside);
         } else if enabled && resp.hovered() {
-            p.rect_filled(r, 4.0, theme::HOVER_BG);
+            p.rect_filled(pill_r, 6.0, theme::HOVER_BG);
         }
         let col = if !enabled {
             theme::TEXT_DIM.gamma_multiply(0.8)

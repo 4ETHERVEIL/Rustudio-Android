@@ -9,6 +9,9 @@
 //! This file: the state and the menus' contents; studio_actions.rs: what
 //! each item does; studio_ribbon.rs: the top row and the ribbon.
 
+#[path = "theme.rs"]
+pub mod theme;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 

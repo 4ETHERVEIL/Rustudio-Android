@@ -10,6 +10,17 @@ use rustudio_account::{
 use super::{client_snapshot, divider, theme, Editor, SessionState};
 use rustudio_core::{assets::SharedClient, doc::DocKind};
 
+const DEST_CHROME: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
+const DEST_BORDER: Color32 = Color32::from_rgb(0x23, 0x28, 0x36);
+const DEST_CARD: Color32 = Color32::from_rgb(0x19, 0x1C, 0x24);
+const DEST_CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x25, 0x32);
+const DEST_CARD_BORDER: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x3D);
+const DEST_BTN: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2D);
+const DEST_ACCENT: Color32 = Color32::from_rgb(0x1D, 0x63, 0xFF);
+const DEST_SELECT_BG: Color32 = Color32::from_rgb(0x1A, 0x28, 0x48);
+const DEST_TEXT: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
+const DEST_TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x95, 0xA5);
+
 #[derive(Clone)]
 struct Target {
     universe: u64,
@@ -391,12 +402,12 @@ impl Editor {
         let body_height = (ctx.content_rect().height() - 220.0).clamp(100.0, max_body_height);
         let mut visible_icons = Vec::new();
         let modal = egui::Modal::new(egui::Id::new("roblox_destination"))
-            .backdrop_color(theme::BG.gamma_multiply_u8(100))
+            .backdrop_color(Color32::from_black_alpha(150))
             .frame(egui::Frame::new()
                 .inner_margin(egui::Margin::same(20))
-                .fill(theme::PANEL)
-                .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-                .corner_radius(10))
+                .fill(DEST_CHROME)
+                .stroke(egui::Stroke::new(1.0, DEST_BORDER))
+                .corner_radius(12))
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
@@ -909,13 +920,15 @@ impl Picker {
 }
 
 fn footer_button(label: &str, primary: bool) -> Button<'_> {
-    let text = RichText::new(label).size(14.0);
+    let text = RichText::new(label).size(13.5);
     let button = if primary {
-        Button::new(text.color(Color32::WHITE)).fill(theme::ACCENT)
+        Button::new(text.strong().color(Color32::WHITE)).fill(DEST_ACCENT)
     } else {
-        Button::new(text.color(theme::TEXT))
+        Button::new(text.color(DEST_TEXT))
+            .fill(DEST_BTN)
+            .stroke(egui::Stroke::new(1.0, DEST_CARD_BORDER))
     };
-    button.min_size(egui::vec2(118.0, 32.0)).corner_radius(5)
+    button.min_size(egui::vec2(118.0, 34.0)).corner_radius(8)
 }
 
 fn tile_grid<T>(
@@ -976,14 +989,14 @@ fn destination_tile(
         let painter = ui.painter_at(rect);
         let selected = tile.selected == Some(true);
         let (fill, outline) = if selected {
-            (theme::SELECT_BG, egui::Stroke::new(2.0, theme::SELECT))
+            (DEST_SELECT_BG, egui::Stroke::new(2.0, DEST_ACCENT))
         } else if response.hovered() {
-            (theme::HOVER_BG, egui::Stroke::new(1.0, theme::ACCENT))
+            (DEST_CARD_HOVER, egui::Stroke::new(1.5, DEST_ACCENT))
         } else {
-            (theme::PANEL_DARK, egui::Stroke::new(1.0, theme::DIVIDER))
+            (DEST_CARD, egui::Stroke::new(1.0, DEST_CARD_BORDER))
         };
-        painter.rect_filled(rect, 6.0, fill);
-        painter.rect_stroke(rect, 6.0, outline, egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 10.0, fill);
+        painter.rect_stroke(rect, 10.0, outline, egui::StrokeKind::Inside);
         if response.has_focus() {
             painter.rect_stroke(
                 rect.shrink(3.0),
@@ -1052,14 +1065,14 @@ fn paint_thumbnail(
     placeholder: &str,
 ) {
     if let Some(texture) = texture {
-        egui::Image::new(texture).paint_at(ui, bounds);
+        egui::Image::new(texture).corner_radius(6.0).paint_at(ui, bounds);
     } else {
-        painter.rect_filled(bounds, 3.0, theme::PANEL_ALT);
+        painter.rect_filled(bounds, 6.0, DEST_BTN);
         rustudio_engine::ti::paint(
             painter,
             bounds.shrink(bounds.width() * 0.28),
             placeholder,
-            theme::TEXT_DIM,
+            DEST_TEXT_MUTED,
         );
     }
 }

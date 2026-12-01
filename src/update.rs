@@ -1,14 +1,15 @@
-//! Update notice: on every start, rustudio asks GitHub for the latest
-//! release. When it is newer than this build, a small notice at the top
-//! right offers it. Update downloads this platform's file, checks it against
-//! the release's SHA256SUMS, puts it in place of the running copy and asks
-//! for a restart. A build from source (running out of a cargo `target`
-//! folder) gets `git pull` instructions instead. Dismissing the notice hides
-//! it for 12 hours. `RUSTUDIO_NO_UPDATE_CHECK=1` turns the check off;
-//! `RUSTUDIO_UPDATE_URL` points it at another release feed (for testing).
+//! Update screen: on every start, rustudio asks GitHub for the latest
+//! release. When it is newer than this build, a sleek full-panel Update
+//! Available screen offers it. Update downloads this platform's file, checks
+//! it against the release's SHA256SUMS, puts it in place of the running copy
+//! and asks for a restart (or invokes the Android APK installer). A build from
+//! source (running out of a cargo `target` folder) gets `git pull`
+//! instructions instead. Dismissing the notice hides it for 12 hours.
+//! `RUSTUDIO_NO_UPDATE_CHECK=1` turns the check off; `RUSTUDIO_UPDATE_URL`
+//! points it at another release feed (for testing).
 
-use rustudio_engine::theme;
-use egui::{Align2, RichText};
+use crate::studio_ui::theme;
+use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,10 @@ pub struct Release {
     pub page: String,
     /// This platform's download: (file name, URL).
     asset: Option<(String, String)>,
+    /// Asset file size in bytes (from GitHub release metadata), if known.
+    asset_size: Option<u64>,
+    /// Release notes markdown/plain text (from GitHub `body`), if present.
+    notes: Option<String>,
     sums: Option<String>,
 }
 
@@ -41,6 +46,7 @@ enum Stage {
 pub struct Updater {
     stage: Arc<Mutex<Stage>>,
     hidden: bool,
+    show_notes: bool,
     progress: Arc<Progress>,
 }
 
@@ -65,6 +71,21 @@ fn progress_text(p: &Progress) -> String {
     match (p.done.load(Relaxed), p.total.load(Relaxed)) {
         (d, 0) => format!("{:.1} MB", mb(d)),
         (d, t) => format!("{:.1} of {:.1} MB", mb(d), mb(t)),
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        let mb = bytes as f64 / 1_048_576.0;
+        if mb >= 10.0 {
+            format!("{:.0} MB", mb)
+        } else {
+            format!("{:.1} MB", mb)
+        }
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -100,12 +121,72 @@ pub enum Action {
     Restart,
 }
 
+/// Full-width primary accent button with a centered Tabler icon and bold label.
+fn hero_primary_button(ui: &mut egui::Ui, width: f32, icon: &str, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.is_pointer_button_down_on() {
+        theme::SELECT_BG
+    } else if resp.hovered() {
+        theme::ACCENT_HOVER
+    } else {
+        theme::ACCENT
+    };
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+
+    let font = egui::FontId::proportional(14.0);
+    let galley = p.layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let icon_sz = 16.0;
+    let gap = 8.0;
+    let total_w = icon_sz + gap + galley.size().x;
+    let start_x = rect.center().x - total_w * 0.5;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(start_x + icon_sz * 0.5, rect.center().y),
+        Vec2::splat(icon_sz),
+    );
+    rustudio_engine::ti::paint(p, icon_rect, icon, Color32::WHITE);
+    p.galley(
+        egui::pos2(start_x + icon_sz + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::WHITE,
+    );
+    resp
+}
+
+/// Full-width dark secondary button matching the Update Available hero card.
+fn hero_secondary_button(ui: &mut egui::Ui, width: f32, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.is_pointer_button_down_on() {
+        theme::ACTIVE_TAB
+    } else if resp.hovered() {
+        theme::PILL_HOVER
+    } else {
+        Color32::from_rgb(34, 38, 49)
+    };
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, Color32::from_rgb(47, 53, 69)),
+        egui::StrokeKind::Inside,
+    );
+    let font = egui::FontId::proportional(13.5);
+    let galley = p.layout_no_wrap(label.to_string(), font, theme::TEXT);
+    p.galley(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme::TEXT,
+    );
+    resp
+}
+
 impl Updater {
     pub fn start() -> Self {
         let stage = Arc::new(Mutex::new(Stage::Checking));
-        // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
-        // An Android APK is installed by the system: nothing here could put
-        // a release in place, so the phone never asks.
         let off = !rustudio_core::rustudio_settings::update_check();
         if off {
             *stage.lock().unwrap() = Stage::Current;
@@ -127,10 +208,25 @@ impl Updater {
                 })
                 .ok();
         }
-        Updater { stage, hidden: snoozed(), progress: Arc::default() }
+        Updater {
+            stage,
+            hidden: snoozed(),
+            show_notes: false,
+            progress: Arc::default(),
+        }
     }
 
-    /// The notice, if there is something to show. Call once per frame.
+    /// True while the full-panel Update Available modal is currently visible.
+    pub fn is_visible(&self) -> bool {
+        let stage = self.stage.lock().unwrap();
+        match &*stage {
+            Stage::Checking | Stage::Current => false,
+            Stage::Available(_) => !self.hidden,
+            Stage::Downloading(_) | Stage::Installed(_) | Stage::Failed(..) => true,
+        }
+    }
+
+    /// The Update Available screen, if there is something to show. Call once per frame.
     pub fn show(&mut self, ctx: &egui::Context) -> Action {
         let stage = self.stage.lock().unwrap().clone();
         match &stage {
@@ -142,128 +238,352 @@ impl Updater {
         let mut action = Action::None;
         let mut close = false;
         let ours = env!("CARGO_PKG_VERSION");
-        let width = 320.0;
+        let screen = ctx.content_rect();
+
         egui::Area::new(egui::Id::new("update notice"))
-            .anchor(Align2::RIGHT_TOP, [-12.0, 66.0])
+            .fixed_pos(screen.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let stripe = match &stage {
-                    Stage::Failed(..) => theme::ERROR,
-                    _ => theme::ACCENT,
-                };
-                let frame = egui::Frame::new()
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-                    .corner_radius(6)
-                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: egui::Color32::from_black_alpha(110) })
-                    .inner_margin(egui::Margin { left: 16, right: 12, top: 12, bottom: 12 })
-                    .show(ui, |ui| {
-                        ui.set_width(width - 28.0);
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                        // Header: logo, title and subtitle, close.
-                        let (title, subtitle) = match &stage {
-                            Stage::Available(r) => ("Update available".to_string(), format!("{ours}  →  {}", r.version)),
-                            Stage::Downloading(r) => (format!("Downloading {}", r.version), progress_text(&self.progress)),
-                            Stage::Installed(r) => ("Update downloaded".to_string(), if cfg!(target_os = "android") { format!("v{} downloaded — follow the Android installer prompt.", r.version) } else { format!("{} starts when rustudio restarts.", r.version) }),
-                            Stage::Failed(..) => ("Update failed".to_string(), "Nothing was changed.".to_string()),
-                            _ => unreachable!(),
-                        };
-                        ui.horizontal(|ui| {
-                            crate::icons::logo(ui, 30.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                let color = if matches!(stage, Stage::Failed(..)) { theme::ERROR } else { theme::TEXT };
-                                ui.label(RichText::new(title).size(14.0).strong().color(color));
-                                ui.label(RichText::new(subtitle).size(12.0).color(theme::TEXT_DIM));
-                            });
-                            if !matches!(stage, Stage::Downloading(_)) {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                    let x = ui.add(egui::Button::new(rustudio_engine::ti::text("x", 12.0).color(theme::TEXT_DIM)).frame(false));
-                                    let tip = if matches!(stage, Stage::Available(_)) { "Hide for 12 hours" } else { "Close" };
-                                    if x.on_hover_text(tip).clicked() {
-                                        close = true;
-                                    }
-                                });
-                            }
-                        });
-                        // Body.
-                        match &stage {
-                            Stage::Downloading(_) => {
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+
+                // Full-panel deep #0F1117 backdrop (consumes pointer events beneath).
+                let bg_resp = ui.allocate_rect(screen, Sense::click_and_drag());
+                ui.painter().rect_filled(bg_resp.rect, 0.0, theme::BG);
+
+                // Top-left Rustudio brand lockup (own bundled app icon + bold "rustudio").
+                let brand_pos = screen.min + Vec2::new(18.0, 14.0);
+                let brand_rect = egui::Rect::from_min_size(brand_pos, Vec2::new(180.0, 28.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(brand_rect), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        crate::icons::logo(ui, 22.0);
+                        ui.label(
+                            RichText::new("rustudio")
+                                .size(15.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                    });
+                });
+
+                // Centered hero column with vertical scroll fallback for compact screens.
+                let card_w = (screen.width() - 40.0).clamp(290.0, 440.0);
+                let content_top = screen.min.y + 46.0;
+                let content_rect = egui::Rect::from_min_max(
+                    egui::pos2(screen.min.x, content_top),
+                    screen.max,
+                );
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("update_screen_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let est_h = if self.show_notes { 440.0 } else { 320.0 };
+                            let top_pad = ((content_rect.height() - est_h) * 0.44).max(16.0);
+                            ui.add_space(top_pad);
+
+                            ui.vertical_centered(|ui| {
+                                ui.set_width(card_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                                // Centered Rustudio app icon.
+                                crate::icons::logo(ui, 52.0);
+                                ui.add_space(14.0);
+
+                                // Hero heading & subtitle.
+                                let (heading, subtitle, heading_col) = match &stage {
+                                    Stage::Available(_) => (
+                                        "Update Available",
+                                        "A new version of Rustudio is ready to install.",
+                                        Color32::WHITE,
+                                    ),
+                                    Stage::Downloading(_) => (
+                                        "Downloading Update",
+                                        "Downloading the latest version of Rustudio…",
+                                        Color32::WHITE,
+                                    ),
+                                    Stage::Installed(_) => (
+                                        "Update Ready",
+                                        if cfg!(target_os = "android") {
+                                            "Download complete — follow the Android installer prompt."
+                                        } else {
+                                            "Restart Rustudio to finish installing the update."
+                                        },
+                                        Color32::WHITE,
+                                    ),
+                                    Stage::Failed(..) => (
+                                        "Update Failed",
+                                        "Something went wrong. Nothing was changed.",
+                                        theme::ERROR,
+                                    ),
+                                    _ => unreachable!(),
+                                };
+                                ui.label(
+                                    RichText::new(heading)
+                                        .size(28.0)
+                                        .strong()
+                                        .color(heading_col),
+                                );
                                 ui.add_space(6.0);
-                                let f = self.progress.fraction();
-                                let bar = egui::ProgressBar::new(f.unwrap_or(0.0)).desired_height(4.0).fill(theme::ACCENT).corner_radius(2);
-                                ui.add(if f.is_none() { bar.animate(true) } else { bar });
-                            }
-                            Stage::Failed(_, e) => {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(e).size(12.0).color(theme::TEXT));
-                            }
-                            Stage::Available(_) if source_build() => {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("This copy was built from source. Update it with:").size(12.0).color(theme::TEXT_DIM));
-                                egui::Frame::new().fill(theme::BG).corner_radius(3).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(RichText::new("git pull && cargo build --release").monospace().size(12.0).color(theme::TEXT));
-                                });
-                            }
-                            Stage::Available(r) if r.asset.is_none() => {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("There's no download for this platform yet.").size(12.0).color(theme::TEXT_DIM));
-                            }
-                            _ => {}
-                        }
-                        // Buttons, right-aligned.
-                        if !matches!(stage, Stage::Downloading(_)) {
-                            ui.add_space(8.0);
-                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let primary = |text: &str| egui::Button::new(RichText::new(text).color(egui::Color32::WHITE)).fill(theme::ACCENT).min_size(egui::vec2(84.0, 26.0));
-                                let secondary = |text: &str| egui::Button::new(RichText::new(text).color(theme::TEXT)).fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(0.0, 26.0));
+                                ui.label(
+                                    RichText::new(subtitle)
+                                        .size(13.5)
+                                        .color(theme::TEXT_DIM),
+                                );
+                                ui.add_space(22.0);
+
+                                // Rounded version info card (#191C24, 1px #2A2F3D border, 10px radius).
+                                let rel = match &stage {
+                                    Stage::Available(r)
+                                    | Stage::Downloading(r)
+                                    | Stage::Installed(r)
+                                    | Stage::Failed(r, _) => r,
+                                    _ => unreachable!(),
+                                };
+
+                                egui::Frame::new()
+                                    .fill(theme::CARD_BG)
+                                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(18, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 36.0);
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 3.0;
+                                                ui.label(
+                                                    RichText::new(format!("Rustudio {}", rel.version))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                                let meta = match rel.asset_size.filter(|&b| b > 0) {
+                                                    Some(sz) => format!(
+                                                        "{}  •  Current: {ours}",
+                                                        format_bytes(sz)
+                                                    ),
+                                                    None => format!("Current: {ours}"),
+                                                };
+                                                ui.label(
+                                                    RichText::new(meta)
+                                                        .size(12.5)
+                                                        .color(theme::TEXT_DIM),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let notes_btn = egui::Button::new(
+                                                        RichText::new("Release Notes")
+                                                            .size(12.5)
+                                                            .color(theme::TEXT),
+                                                    )
+                                                    .fill(if self.show_notes {
+                                                        theme::ACTIVE_TAB
+                                                    } else {
+                                                        Color32::from_rgb(34, 38, 49)
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgb(52, 58, 74),
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(Vec2::new(0.0, 30.0));
+                                                    if ui.add(notes_btn).clicked() {
+                                                        if rel.notes.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+                                                            self.show_notes = !self.show_notes;
+                                                        } else {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(&rel.page));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        // Collapsible Release Notes drawer inside the card.
+                                        if self.show_notes {
+                                            if let Some(notes) = rel.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+                                                ui.add_space(10.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("update_release_notes_scroll")
+                                                    .max_height(130.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        ui.with_layout(
+                                                            egui::Layout::top_down(egui::Align::LEFT),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(notes.trim())
+                                                                        .size(12.0)
+                                                                        .color(theme::TEXT),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                ui.add_space(6.0);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Open on GitHub")
+                                                                        .size(11.5)
+                                                                        .color(theme::ACCENT),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(&rel.page));
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        }
+
+                                        // Stage-specific body inside the card.
+                                        match &stage {
+                                            Stage::Downloading(_) => {
+                                                ui.add_space(12.0);
+                                                let f = self.progress.fraction();
+                                                let bar = egui::ProgressBar::new(f.unwrap_or(0.0))
+                                                    .desired_height(6.0)
+                                                    .fill(theme::ACCENT)
+                                                    .corner_radius(3);
+                                                ui.add(if f.is_none() { bar.animate(true) } else { bar });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(progress_text(&self.progress))
+                                                        .size(12.0)
+                                                        .color(theme::TEXT_DIM),
+                                                );
+                                            }
+                                            Stage::Failed(_, e) => {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(e)
+                                                        .size(12.0)
+                                                        .color(theme::ERROR),
+                                                );
+                                            }
+                                            Stage::Available(_) if source_build() => {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("This copy was built from source. Update it with:")
+                                                        .size(12.0)
+                                                        .color(theme::TEXT_DIM),
+                                                );
+                                                ui.add_space(6.0);
+                                                egui::Frame::new()
+                                                    .fill(theme::BG)
+                                                    .stroke(Stroke::new(1.0, theme::DIVIDER))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.label(
+                                                            RichText::new("git pull && cargo build --release")
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(theme::TEXT),
+                                                        );
+                                                    });
+                                            }
+                                            Stage::Available(r) if r.asset.is_none() => {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("There's no download for this platform yet.")
+                                                        .size(12.0)
+                                                        .color(theme::TEXT_DIM),
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    });
+
+                                ui.add_space(14.0);
+
+                                // Full-width action buttons below the card.
                                 match &stage {
                                     Stage::Available(r) => {
-                                        if !source_build() && r.asset.is_some() && ui.add(primary("Update")).clicked() {
-                                            self.install(r.clone());
+                                        if !source_build() && r.asset.is_some() {
+                                            if hero_primary_button(ui, card_w, "download", "Update Now").clicked() {
+                                                self.install(r.clone());
+                                            }
+                                            ui.add_space(10.0);
+                                        } else {
+                                            if hero_primary_button(ui, card_w, "external-link", "Open Release Page").clicked() {
+                                                ctx.open_url(egui::OpenUrl::new_tab(&r.page));
+                                            }
+                                            ui.add_space(10.0);
                                         }
-                                        if ui.add(secondary("What's new")).clicked() {
-                                            ctx.open_url(egui::OpenUrl::new_tab(&r.page));
+                                        if hero_secondary_button(ui, card_w, "Not Now")
+                                            .on_hover_text("Hide for 12 hours")
+                                            .clicked()
+                                        {
+                                            close = true;
                                         }
                                     }
-                                    Stage::Installed(r) => {
+                                    Stage::Downloading(_) => {
+                                        // Keep download uninterrupted; show subtle status pill.
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Please keep Rustudio open while downloading…")
+                                                .size(12.0)
+                                                .color(theme::TEXT_DIM),
+                                        );
+                                    }
+                                    Stage::Installed(_) => {
                                         if cfg!(target_os = "android") {
-                                            if ui.add(primary("Install again")).clicked() {
+                                            if hero_primary_button(ui, card_w, "download", "Install Again").clicked() {
                                                 #[cfg(target_os = "android")]
                                                 if let Some(apk) = INSTALLED_EXE.lock().unwrap().clone() {
                                                     let _ = crate::android::jni::install_apk(&apk);
                                                 }
                                             }
-                                            if ui.add(secondary("Close")).clicked() {
+                                            ui.add_space(10.0);
+                                            if hero_secondary_button(ui, card_w, "Not Now").clicked() {
                                                 close = true;
                                             }
                                         } else {
-                                            if ui.add(primary("Restart now")).clicked() {
+                                            if hero_primary_button(ui, card_w, "refresh", "Restart Now").clicked() {
                                                 action = Action::Restart;
                                             }
-                                            if ui.add(secondary("Later")).clicked() {
+                                            ui.add_space(10.0);
+                                            if hero_secondary_button(ui, card_w, "Later").clicked() {
                                                 close = true;
                                             }
                                         }
                                     }
                                     Stage::Failed(r, _) => {
-                                        if ui.add(primary("Download page")).clicked() {
+                                        if !source_build() && r.asset.is_some() {
+                                            if hero_primary_button(ui, card_w, "refresh", "Retry Update").clicked() {
+                                                self.install(r.clone());
+                                            }
+                                        } else if hero_primary_button(ui, card_w, "download", "Download Page").clicked() {
                                             ctx.open_url(egui::OpenUrl::new_tab(&r.page));
+                                        }
+                                        ui.add_space(10.0);
+                                        if hero_secondary_button(ui, card_w, "Not Now").clicked() {
+                                            close = true;
                                         }
                                     }
                                     _ => {}
                                 }
+
+                                ui.add_space(24.0);
                             });
-                        }
-                    });
-                // Accent stripe down the left edge.
-                let r = frame.response.rect;
-                let stripe_rect = egui::Rect::from_min_max(r.min + egui::vec2(1.0, 1.0), egui::pos2(r.min.x + 4.0, r.max.y - 1.0));
-                ui.painter().rect_filled(stripe_rect, egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, stripe);
+                        });
+                });
             });
+
         if close {
+            self.show_notes = false;
             match stage {
                 Stage::Available(_) => {
                     self.hidden = true;
@@ -452,27 +772,43 @@ fn check() -> Result<Option<Release>, String> {
     if latest <= ours || (stable && feed["prerelease"].as_bool() == Some(true)) {
         return Ok(None);
     }
-    let assets: Vec<(String, String)> = feed["assets"]
+    let assets: Vec<(String, String, Option<u64>)> = feed["assets"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
+                .filter_map(|x| {
+                    Some((
+                        x["name"].as_str()?.to_string(),
+                        x["browser_download_url"].as_str()?.to_string(),
+                        x["size"].as_u64(),
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let asset = if cfg!(target_os = "android") {
+    let matched = if cfg!(target_os = "android") {
         assets
             .iter()
-            .find(|(n, _)| n.to_ascii_lowercase().ends_with(".apk"))
+            .find(|(n, _, _)| n.to_ascii_lowercase().ends_with(".apk"))
             .cloned()
     } else {
-        asset_suffix().and_then(|suf| assets.iter().find(|(n, _)| n.ends_with(suf)).cloned())
+        asset_suffix().and_then(|suf| assets.iter().find(|(n, _, _)| n.ends_with(suf)).cloned())
     };
-    let sums = assets.iter().find(|(n, _)| n == "SHA256SUMS").map(|(_, u)| u.clone());
+    let (asset, asset_size) = match matched {
+        Some((n, u, sz)) => (Some((n, u)), sz),
+        None => (None, None),
+    };
+    let notes = feed["body"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sums = assets.iter().find(|(n, _, _)| n == "SHA256SUMS").map(|(_, u, _)| u.clone());
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
         page: feed["html_url"].as_str().unwrap_or("https://github.com/GoyDevv/Rustudio-Android/releases").to_string(),
         asset,
+        asset_size,
+        notes,
         sums,
     }))
 }
@@ -673,9 +1009,9 @@ mod tests {
         // Someone on the alpha is offered the stable release (the feed's
         // releases/latest never lists pre-releases); a stable user is not
         // offered an older alpha.
-        assert!(v("v0.3.3") > v("0.3.3-alpha.1"));
-        assert!(v("v0.4.0") > v("0.3.3-alpha.1"));
-        assert!(v("v0.3.2") <= v("0.3.2"));
+        assert!(v("v0.3.3") > v("v0.3.3-alpha.1"));
+        assert!(v("v0.4.0") > v("v0.3.3-alpha.1"));
+        assert!(v("v0.3.2") <= v("v0.3.2"));
         // This build's own version parses, whatever its suffix.
         assert!(version_of(env!("CARGO_PKG_VERSION")).is_some());
     }

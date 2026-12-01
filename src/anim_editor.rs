@@ -17,7 +17,7 @@ use rbx_dom_weak::{ustr, InstanceBuilder};
 use rustudio_core::doc::Document;
 use rustudio_core::math::{v3, Xform};
 use rustudio_engine::rig::{write_pose, Rig};
-use rustudio_engine::theme;
+use rustudio_engine::{theme, ti};
 
 use crate::app::Editor;
 
@@ -95,11 +95,16 @@ struct KeyframeClipboard {
 #[derive(Clone)]
 struct GraphDragState {
     kf_ref: Ref,
+    pose_ref: Ref,
     joint_name: String,
     channel: usize, // 0..3 = RX,RY,RZ (deg), 3..6 = PX,PY,PZ (studs)
     orig_time: f32,
     cur_time: f32,
     orig_xf: Xform,
+    orig_deg: Vec3,
+    start_val: f32,
+    start_pointer_x: f32,
+    start_pointer_y: f32,
     cur_val: f32,
 }
 
@@ -684,7 +689,6 @@ fn evaluate_easing(alpha: f32, style: PoseEasingStyle, dir: PoseEasingDirection)
 
 #[derive(Clone, Copy)]
 struct PoseData {
-    #[allow(dead_code)]
     pose_ref: Ref,
     xform: Xform,
     weight: f32,
@@ -1717,6 +1721,359 @@ fn reverse_clip_in_doc(doc: &mut Document, clip_r: Ref) -> bool {
 // Editor Integration Methods
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Real Vector Icon Helpers (Tabler Icons via rustudio_engine::ti::paint)
+// ---------------------------------------------------------------------------
+
+fn icon_btn(
+    ui: &mut egui::Ui,
+    icon: &str,
+    tooltip: &str,
+    active: bool,
+    accent: Color32,
+    enabled: bool,
+    size: Vec2,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let fill = if !enabled {
+            Color32::from_rgb(20, 19, 30)
+        } else if active {
+            accent
+        } else if hovered {
+            Color32::from_rgb(44, 38, 66)
+        } else {
+            ECLIPSE_BG
+        };
+        let stroke_col = if !enabled {
+            Color32::from_rgb(38, 34, 54)
+        } else if active {
+            accent
+        } else if hovered {
+            ECLIPSE_ACCENT
+        } else {
+            ECLIPSE_BORDER
+        };
+        let fg = if !enabled {
+            Color32::from_gray(90)
+        } else if active {
+            Color32::WHITE
+        } else if hovered {
+            Color32::from_rgb(235, 226, 255)
+        } else {
+            Color32::from_rgb(192, 186, 214)
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, 4.0, fill);
+        p.rect_stroke(rect, 4.0, Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+        let icon_side = (size.x.min(size.y) * 0.68).clamp(12.0, 18.0);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_side));
+        ti::paint(p, icon_rect, icon, fg);
+    }
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip)
+    } else {
+        resp
+    }
+}
+
+fn icon_label_btn(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    enabled: bool,
+    btn_h: f32,
+) -> egui::Response {
+    let font = FontId::proportional(11.5);
+    let fg = if !enabled {
+        Color32::from_gray(90)
+    } else if active {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(200, 194, 222)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let icon_side = (btn_h * 0.60).clamp(12.0, 16.0);
+    let pad_x = 6.0;
+    let gap = 4.0;
+    let total_w = pad_x + icon_side + gap + galley.size().x + pad_x;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, btn_h), sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let fill = if !enabled {
+            Color32::from_rgb(20, 19, 30)
+        } else if active {
+            accent
+        } else if hovered {
+            Color32::from_rgb(44, 38, 66)
+        } else {
+            ECLIPSE_BG
+        };
+        let stroke_col = if !enabled {
+            Color32::from_rgb(38, 34, 54)
+        } else if active {
+            accent
+        } else if hovered {
+            ECLIPSE_ACCENT
+        } else {
+            ECLIPSE_BORDER
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, 4.0, fill);
+        p.rect_stroke(rect, 4.0, Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+        let icon_center = Pos2::new(rect.min.x + pad_x + icon_side * 0.5, rect.center().y);
+        ti::paint(p, Rect::from_center_size(icon_center, Vec2::splat(icon_side)), icon, fg);
+        let text_pos = Pos2::new(
+            rect.min.x + pad_x + icon_side + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, fg);
+    }
+    resp
+}
+
+fn inline_icon_btn(
+    ui: &mut egui::Ui,
+    icon: &str,
+    tooltip: &str,
+    color: Color32,
+    size: Vec2,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(156, 112, 255, 38));
+        }
+        let icon_side = (size.x.min(size.y) * 0.78).clamp(11.0, 16.0);
+        ti::paint(p, Rect::from_center_size(rect.center(), Vec2::splat(icon_side)), icon, color);
+    }
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip)
+    } else {
+        resp
+    }
+}
+
+/// Computes the new channel value during a vertical Graph Editor drag relative to the
+/// grab start point (`start_val`, `start_pointer_y`), preventing initial snap jumps and
+/// 180-degree Euler-unwrap spikes.
+fn graph_drag_value(
+    start_val: f32,
+    start_pointer_y: f32,
+    cur_pointer_y: f32,
+    plot_height: f32,
+    is_rot: bool,
+) -> f32 {
+    let span = if is_rot { 360.0 } else { 10.0 };
+    let dy = start_pointer_y - cur_pointer_y;
+    let delta = dy * (span / plot_height.max(1.0));
+    if is_rot {
+        (start_val + delta).clamp(-180.0, 180.0)
+    } else {
+        (start_val + delta).clamp(-5.0, 5.0)
+    }
+}
+
+/// Applies a single dragged channel value (`0..3` = RX/RY/RZ deg, `3..6` = PX/PY/PZ studs)
+/// onto the frozen start position & Euler degrees captured when the drag began.
+fn apply_graph_channel_value(
+    orig_pos: Vec3,
+    orig_deg: Vec3,
+    channel: usize,
+    new_val: f32,
+) -> Xform {
+    let mut deg = orig_deg;
+    let mut p = orig_pos;
+    match channel {
+        0 => deg.x = new_val,
+        1 => deg.y = new_val,
+        2 => deg.z = new_val,
+        3 => p.x = new_val,
+        4 => p.y = new_val,
+        _ => p.z = new_val,
+    }
+    Xform::from_orientation_deg(p, deg)
+}
+
+fn sanitize_xform(xf: Xform) -> Xform {
+    Xform {
+        pos: if xf.pos.is_finite() { xf.pos } else { Vec3::ZERO },
+        rot: Mat3::from_quat(safe_quat_from_mat3(&xf.rot)),
+    }
+}
+
+/// Evaluates `evaluated` joint transforms onto `rig_r`, writing `Motor6D.Transform` and
+/// propagating `Part1.CFrame = Part0.CFrame * C0 * Transform * C1^-1` top-down through
+/// both the primary `Rig::read` hierarchy and any disconnected/non-standard `Motor6D`
+/// or `AnimationConstraint` chains, plus skinned `Bone.Transform` nodes.
+fn apply_pose_to_rig(
+    doc: &mut Document,
+    rig_r: Ref,
+    evaluated: &HashMap<String, Xform>,
+    muted_joints: &HashSet<String>,
+    rest_root: Option<Xform>,
+) -> usize {
+    let rig = Rig::read(doc, rig_r);
+    let mut transforms: HashMap<Ref, Xform> = HashMap::new();
+    let mut handled_motors: HashSet<Ref> = HashSet::new();
+
+    for j in &rig.joints {
+        if !doc
+            .class_of(j.motor)
+            .is_some_and(|c| is_animatable_joint_class(&c))
+        {
+            continue;
+        }
+        let p1_name = doc
+            .dom
+            .get_by_ref(j.part1)
+            .map(|i| i.name.as_str())
+            .unwrap_or("");
+        let raw_xf = if muted_joints.contains(p1_name) {
+            Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            }
+        } else {
+            lookup_joint_value(evaluated, p1_name, Some(j.name.as_str()))
+                .copied()
+                .unwrap_or(Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                })
+        };
+        let xf = sanitize_xform(raw_xf);
+        transforms.insert(j.motor, xf);
+        handled_motors.insert(j.motor);
+        doc.set_prop_live(j.motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+    }
+
+    let mut posed_count = 0usize;
+    let mut world_parts: HashMap<Ref, Xform> = HashMap::new();
+    if rig.root.is_some() && !rig.joints.is_empty() {
+        let root_xf = rest_root.unwrap_or_else(|| part_cframe(doc, rig.root));
+        let solved = rig.solve(root_xf, &transforms);
+        for &(r, xf) in &solved {
+            world_parts.insert(r, xf);
+        }
+        posed_count += solved.len();
+        write_pose(doc, &solved, None);
+    }
+
+    // Fallback FK propagation for any Motor6D / AnimationConstraint under `rig_r`
+    // that `Rig::read` could not chain from `rig.root` (e.g. non-standard root or
+    // PrimaryPart set to a limb).
+    let mut extra_joints: Vec<(Ref, String, Ref, Ref, Xform, Xform)> = Vec::new();
+    for inst in doc.dom.descendants_of(rig_r) {
+        let mr = inst.referent();
+        if handled_motors.contains(&mr) || !is_animatable_joint_class(inst.class.as_str()) {
+            continue;
+        }
+        if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(doc, mr) {
+            extra_joints.push((mr, inst.name.clone(), p0, p1, c0, c1));
+        }
+    }
+    if !extra_joints.is_empty() {
+        let mut extra_solved: Vec<(Ref, Xform)> = Vec::new();
+        let mut remaining = extra_joints;
+        let mut guard = 0usize;
+        while !remaining.is_empty() && guard < 32 {
+            guard += 1;
+            let before = remaining.len();
+            let mut next_remaining = Vec::new();
+            for (mr, mname, p0, p1, c0, c1) in remaining {
+                let p0_xf = world_parts.get(&p0).copied().or_else(|| {
+                    let is_pending_child = next_remaining.iter().any(|(_, _, _, op1, _, _)| *op1 == p0);
+                    if !is_pending_child {
+                        Some(part_cframe(doc, p0))
+                    } else {
+                        None
+                    }
+                });
+                let Some(p0_xf) = p0_xf else {
+                    next_remaining.push((mr, mname, p0, p1, c0, c1));
+                    continue;
+                };
+                let p1_name = doc
+                    .dom
+                    .get_by_ref(p1)
+                    .map(|i| i.name.as_str())
+                    .unwrap_or("");
+                let raw_xf = if muted_joints.contains(p1_name) {
+                    Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    }
+                } else {
+                    lookup_joint_value(evaluated, p1_name, Some(mname.as_str()))
+                        .copied()
+                        .unwrap_or(Xform {
+                            pos: Vec3::ZERO,
+                            rot: Mat3::IDENTITY,
+                        })
+                };
+                let xf = sanitize_xform(raw_xf);
+                doc.set_prop_live(mr, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+                let p1_xf = rustudio_engine::ltypes::cf_mul(
+                    &rustudio_engine::ltypes::cf_mul(
+                        &rustudio_engine::ltypes::cf_mul(&p0_xf, &c0),
+                        &xf,
+                    ),
+                    &rustudio_engine::ltypes::cf_inv(&c1),
+                );
+                world_parts.insert(p0, p0_xf);
+                world_parts.insert(p1, p1_xf);
+                extra_solved.push((p1, p1_xf));
+            }
+            if next_remaining.len() == before {
+                break;
+            }
+            remaining = next_remaining;
+        }
+        if !extra_solved.is_empty() {
+            posed_count += extra_solved.len();
+            write_pose(doc, &extra_solved, None);
+        }
+    }
+
+    // Apply Bone.Transform for skinned Bone rigs (e.g. Granny GLB, Blender/Mixamo skinned meshes).
+    let bone_joints: Vec<(Ref, String)> = rig_joints(doc, rig_r)
+        .into_iter()
+        .filter(|j| j.is_bone)
+        .map(|j| (j.motor, j.part1_name))
+        .collect();
+    for (bone_r, bone_name) in bone_joints {
+        let xf = if muted_joints.contains(&bone_name) {
+            Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            }
+        } else {
+            lookup_joint_value(evaluated, &bone_name, None)
+                .copied()
+                .unwrap_or(Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                })
+        };
+        let safe_xf = sanitize_xform(xf);
+        doc.set_prop_live(
+            bone_r,
+            ustr("Transform"),
+            Variant::CFrame(safe_xf.to_cframe()),
+        );
+        posed_count += 1;
+    }
+
+    posed_count
+}
+
 impl Editor {
     /// Toggle or switch the native Animation Editor (Clip or Graph mode).
     pub fn toggle_native_anim_editor(&mut self, mode: AnimViewMode) {
@@ -1983,6 +2340,7 @@ impl Editor {
                 .unwrap_or_else(|| part_cframe(&self.game.doc, rig.root));
             let solved = rig.solve(root_xf, &transforms);
             write_pose(&mut self.game.doc, &solved, None);
+            self.game.scene.sync(&mut self.game.doc);
         }
     }
 
@@ -2083,82 +2441,14 @@ impl Editor {
         self.ensure_pose_snapshot(rig_r);
         let kfs = read_keyframes(&self.game.doc, clip_r);
         let evaluated = evaluate_clip(&kfs, self.ui.anim.time);
-        let rig = Rig::read(&self.game.doc, rig_r);
-
-        let mut transforms: HashMap<Ref, Xform> = HashMap::new();
-        for j in &rig.joints {
-            if !self
-                .game
-                .doc
-                .class_of(j.motor)
-                .is_some_and(|c| is_animatable_joint_class(&c))
-            {
-                continue;
-            }
-            let p1_name = self
-                .game
-                .doc
-                .dom
-                .get_by_ref(j.part1)
-                .map(|i| i.name.as_str())
-                .unwrap_or("");
-            let xf = if self.ui.anim.muted_joints.contains(p1_name) {
-                Xform {
-                    pos: Vec3::ZERO,
-                    rot: Mat3::IDENTITY,
-                }
-            } else {
-                lookup_joint_value(&evaluated, p1_name, Some(j.name.as_str()))
-                    .copied()
-                    .unwrap_or(Xform {
-                        pos: Vec3::ZERO,
-                        rot: Mat3::IDENTITY,
-                    })
-            };
-            transforms.insert(j.motor, xf);
-            self.game
-                .doc
-                .set_prop_live(j.motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
-        }
-
-        if rig.root.is_some() && !rig.joints.is_empty() {
-            let root_xf = self
-                .ui
-                .anim
-                .rest_root
-                .unwrap_or_else(|| part_cframe(&self.game.doc, rig.root));
-            let solved = rig.solve(root_xf, &transforms);
-            write_pose(&mut self.game.doc, &solved, None);
-        }
-
-        // Apply Bone.Transform for skinned Bone rigs (e.g. Granny GLB, Blender/Mixamo skinned meshes).
-        let bone_joints: Vec<(Ref, String)> = rig_joints(&self.game.doc, rig_r)
-            .into_iter()
-            .filter(|j| j.is_bone)
-            .map(|j| (j.motor, j.part1_name))
-            .collect();
-        for (bone_r, bone_name) in bone_joints {
-            let xf = if self.ui.anim.muted_joints.contains(&bone_name) {
-                Xform {
-                    pos: Vec3::ZERO,
-                    rot: Mat3::IDENTITY,
-                }
-            } else {
-                lookup_joint_value(&evaluated, &bone_name, None)
-                    .copied()
-                    .unwrap_or(Xform {
-                        pos: Vec3::ZERO,
-                        rot: Mat3::IDENTITY,
-                    })
-            };
-            let safe_xf = Xform {
-                pos: if xf.pos.is_finite() { xf.pos } else { Vec3::ZERO },
-                rot: Mat3::from_quat(safe_quat_from_mat3(&xf.rot)),
-            };
-            self.game
-                .doc
-                .set_prop_live(bone_r, ustr("Transform"), Variant::CFrame(safe_xf.to_cframe()));
-        }
+        apply_pose_to_rig(
+            &mut self.game.doc,
+            rig_r,
+            &evaluated,
+            &self.ui.anim.muted_joints,
+            self.ui.anim.rest_root,
+        );
+        self.game.scene.sync(&mut self.game.doc);
     }
 
     /// Snapshots the active rig's rest pose before a 3D gizmo or part drag mutates any limb `CFrame`.
@@ -2266,6 +2556,7 @@ impl Editor {
         }
         self.ui.anim.rest_root = None;
         self.ui.anim.saved_part_cframes.clear();
+        self.game.scene.sync(&mut self.game.doc);
     }
 
     /// Builds a complete `Keyframe` + nested `Pose` hierarchy in memory so it inserts in one atomic undo step.
@@ -3129,6 +3420,7 @@ impl Editor {
         self.apply_live_pose(rig_r, clip_r);
     }
 
+    #[allow(dead_code)]
     fn duplicate_current_keyframe(&mut self, rig_r: Ref, clip_r: Ref, kfs: &[KeyframeData], duration: f32) {
         self.copy_current_keyframe(kfs);
         if self.ui.anim.kf_clipboard.is_none() {
@@ -3182,37 +3474,41 @@ impl Editor {
 
     fn anim_editor_body_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
+        if self.ui.anim.playing {
+            ui.ctx().request_repaint();
+        }
 
         let is_mobile = cfg!(target_os = "android") || ui.available_width() < 640.0;
-        let btn_h = if cfg!(target_os = "android") { 28.0 } else { 22.0 };
+        let btn_h = if cfg!(target_os = "android") { 26.0 } else { 22.0 };
+        let sq = Vec2::new(btn_h, btn_h);
         let rigs = find_all_rigs(&self.game.doc);
         let rig_r = self.ui.anim.rig_ref;
         let clips = find_clips(&self.game.doc, rig_r);
         let clip_r = self.ui.anim.clip_ref;
 
         // -------------------------------------------------------------------
-        // Top Toolbar Row 1: RuANIMATOR Branding, Rig/Clip, View Toggle, 3D Gizmo
+        // Compact Toolbar Row 1: Brand | Rig & Clip | Clip Actions | View | 3D Tools
         // -------------------------------------------------------------------
         egui::Frame::new()
             .fill(ECLIPSE_HEADER)
             .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
             .corner_radius(5.0)
-            .inner_margin(egui::Margin::symmetric(6, 4))
+            .inner_margin(egui::Margin::symmetric(5, 3))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
 
                     // Crisp RuANIMATOR brand badge
                     egui::Frame::new()
                         .fill(ECLIPSE_ACCENT_DARK)
                         .stroke(Stroke::new(1.0, ECLIPSE_ACCENT))
                         .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new("RuANIMATOR")
                                     .strong()
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(Color32::from_rgb(235, 224, 255)),
                             );
                         });
@@ -3223,8 +3519,8 @@ impl Editor {
                         .map(|i| i.name.clone())
                         .unwrap_or_else(|| "(No Rig)".into());
                     egui::ComboBox::from_id_salt("anim_rig_combo")
-                        .selected_text(format!("Rig: {rig_label}"))
-                        .width(if is_mobile { 96.0 } else { 116.0 })
+                        .selected_text(rig_label)
+                        .width(if is_mobile { 82.0 } else { 104.0 })
                         .show_ui(ui, |ui| {
                             for (r, name) in &rigs {
                                 if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
@@ -3243,7 +3539,7 @@ impl Editor {
                         .unwrap_or_else(|| "(None)".into());
                     egui::ComboBox::from_id_salt("anim_clip_combo")
                         .selected_text(clip_label)
-                        .width(if is_mobile { 104.0 } else { 130.0 })
+                        .width(if is_mobile { 94.0 } else { 124.0 })
                         .show_ui(ui, |ui| {
                             for (c, name) in &clips {
                                 if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
@@ -3261,46 +3557,37 @@ impl Editor {
                             }
                         });
 
-                    // Clip file operations: New / Duplicate / Import / Save / Publish
+                    // Clip file operations: New / Dup / Import / Save / Publish
                     if let Some(rr) = rig_r {
-                        if ui.add(egui::Button::new("+ New").min_size(Vec2::new(46.0, btn_h))).clicked() {
+                        if icon_btn(ui, "plus", "New animation clip", false, ECLIPSE_ACCENT, true, sq).clicked() {
                             self.create_new_clip(rr);
                         }
                     }
                     if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
-                        if ui
-                            .add(egui::Button::new("Dup").min_size(Vec2::new(36.0, btn_h)))
-                            .on_hover_text("Duplicate active animation clip")
-                            .clicked()
-                        {
+                        if icon_btn(ui, "copy", "Duplicate active clip", false, ECLIPSE_ACCENT, true, sq).clicked() {
                             self.duplicate_active_clip(rr, cr);
                         }
                     }
-                    let import_btn = egui::Button::new("Import")
-                        .min_size(Vec2::new(48.0, btn_h))
-                        .fill(if self.ui.anim.import_bar_open {
-                            ECLIPSE_ACCENT_DARK
-                        } else {
-                            ui.visuals().widgets.inactive.weak_bg_fill
-                        });
-                    if ui
-                        .add(import_btn)
-                        .on_hover_text("Import Roblox animation via rbxassetid://")
-                        .clicked()
+                    if icon_btn(
+                        ui,
+                        "download",
+                        "Import Roblox animation via rbxassetid://",
+                        self.ui.anim.import_bar_open,
+                        ECLIPSE_ACCENT,
+                        true,
+                        sq,
+                    )
+                    .clicked()
                     {
                         self.ui.anim.import_bar_open = !self.ui.anim.import_bar_open;
                     }
                     if let Some(cr) = clip_r {
-                        if ui
-                            .add(egui::Button::new("Save").min_size(Vec2::new(42.0, btn_h)))
-                            .on_hover_text("Save / Export clip as .rbxm")
+                        if icon_btn(ui, "device-floppy", "Save / Export clip as .rbxm", false, ECLIPSE_ACCENT, true, sq)
                             .clicked()
                         {
                             self.export_active_clip(cr);
                         }
-                        if ui
-                            .add(egui::Button::new("Publish").min_size(Vec2::new(54.0, btn_h)))
-                            .on_hover_text("Publish Animation to Roblox Cloud")
+                        if icon_btn(ui, "cloud-upload", "Publish Animation to Roblox Cloud", false, ECLIPSE_ACCENT, true, sq)
                             .clicked()
                         {
                             let cname = self
@@ -3316,61 +3603,55 @@ impl Editor {
 
                     ui.separator();
 
-                    // View Toggle: Dope Sheet | Graph Editor | Pose Controls
+                    // View Mode Segmented Pills: Dope / Graph / Pose
                     let dope_active = self.ui.anim.mode == AnimViewMode::Clip
                         && (!is_mobile || !self.ui.anim.pose_drawer_open);
                     let graph_active = self.ui.anim.mode == AnimViewMode::Graph
                         && (!is_mobile || !self.ui.anim.pose_drawer_open);
                     let pose_active = self.ui.anim.pose_drawer_open;
 
-                    let view_pill = |ui: &mut egui::Ui, active: bool, text: &str| {
-                        let btn = egui::Button::new(
-                            RichText::new(text).color(if active { Color32::WHITE } else { theme::TEXT_DIM }),
-                        )
-                        .min_size(Vec2::new(0.0, btn_h))
-                        .fill(if active { ECLIPSE_ACCENT } else { ECLIPSE_TOOLBAR })
-                        .stroke(Stroke::new(1.0, if active { ECLIPSE_ACCENT } else { ECLIPSE_BORDER }));
-                        ui.add(btn)
-                    };
-
-                    if view_pill(ui, dope_active, "Dope Sheet").clicked() {
+                    if icon_label_btn(ui, "timeline", "Dope", dope_active, ECLIPSE_ACCENT, true, btn_h)
+                        .on_hover_text("Dope Sheet timeline")
+                        .clicked()
+                    {
                         self.ui.anim.mode = AnimViewMode::Clip;
                         if is_mobile {
                             self.ui.anim.pose_drawer_open = false;
                         }
                     }
-                    if view_pill(ui, graph_active, "Graph Editor").clicked() {
+                    if icon_label_btn(ui, "chart-line", "Graph", graph_active, ECLIPSE_ACCENT, true, btn_h)
+                        .on_hover_text("Curve Graph Editor")
+                        .clicked()
+                    {
                         self.ui.anim.mode = AnimViewMode::Graph;
                         if is_mobile {
                             self.ui.anim.pose_drawer_open = false;
                         }
                     }
-                    if view_pill(ui, pose_active, "Pose Controls").clicked() {
+                    if icon_label_btn(ui, "adjustments", "Pose", pose_active, ECLIPSE_ACCENT, true, btn_h)
+                        .on_hover_text("Precision Pose Inspector")
+                        .clicked()
+                    {
                         self.ui.anim.pose_drawer_open = !self.ui.anim.pose_drawer_open;
                     }
 
                     ui.separator();
 
-                    // Quick 3D Gizmo Switcher: Rotate / Move & Local / World
+                    // 3D Gizmo Tool Icons: Rotate / Move + Local / World
                     let is_rot = self.tool == crate::app::Tool::Rotate;
                     let is_mov = self.tool == crate::app::Tool::Move;
-                    if view_pill(ui, is_rot, "Rotate")
-                        .on_hover_text("Switch 3D viewport gizmo to Rotate limb")
-                        .clicked()
-                    {
+                    if icon_btn(ui, "rotate-360", "Rotate limb gizmo", is_rot, ECLIPSE_ACCENT, true, sq).clicked() {
                         self.tool = crate::app::Tool::Rotate;
                     }
-                    if view_pill(ui, is_mov, "Move")
-                        .on_hover_text("Switch 3D viewport gizmo to Move limb")
-                        .clicked()
-                    {
+                    if icon_btn(ui, "arrows-move", "Move limb gizmo", is_mov, ECLIPSE_ACCENT, true, sq).clicked() {
                         self.tool = crate::app::Tool::Move;
                     }
-                    let space_label = if self.game.local_space { "Local" } else { "World" };
-                    if view_pill(ui, self.game.local_space, space_label)
-                        .on_hover_text("Toggle Local vs World gizmo space")
-                        .clicked()
-                    {
+                    let (space_icon, space_tip) = if self.game.local_space {
+                        ("axis-x", "Local gizmo space (click for World)")
+                    } else {
+                        ("world", "World gizmo space (click for Local)")
+                    };
+                    if icon_btn(ui, space_icon, space_tip, self.game.local_space, ECLIPSE_ACCENT, true, sq).clicked() {
                         self.game.local_space = !self.game.local_space;
                     }
                 });
@@ -3381,12 +3662,12 @@ impl Editor {
             || self.ui.anim.import_rx.is_some()
             || self.ui.anim.import_status.is_some()
         {
-            ui.add_space(3.0);
+            ui.add_space(2.0);
             egui::Frame::new()
                 .fill(ECLIPSE_TOOLBAR)
                 .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
                 .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(6, 4))
+                .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Import ID:").small().color(theme::TEXT_DIM));
@@ -3419,7 +3700,7 @@ impl Editor {
                             };
                             ui.label(RichText::new(status).small().color(col));
                         }
-                        if ui.small_button("×").clicked() {
+                        if inline_icon_btn(ui, "x", "Close import bar", theme::TEXT_DIM, Vec2::splat(18.0)).clicked() {
                             self.ui.anim.import_bar_open = false;
                             if self.ui.anim.import_rx.is_none() {
                                 self.ui.anim.import_status = None;
@@ -3429,7 +3710,7 @@ impl Editor {
                 });
         }
 
-        ui.add_space(3.0);
+        ui.add_space(2.0);
 
         let Some(rig_r) = self.ui.anim.rig_ref else {
             ui.label(
@@ -3442,7 +3723,7 @@ impl Editor {
         let Some(clip_r) = self.ui.anim.clip_ref else {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("No KeyframeSequence selected.").color(theme::TEXT_DIM));
-                if ui.button("+ New Clip").clicked() {
+                if icon_label_btn(ui, "plus", "New Clip", true, ECLIPSE_ACCENT, true, btn_h).clicked() {
                     self.create_new_clip(rig_r);
                 }
             });
@@ -3456,220 +3737,6 @@ impl Editor {
         }
         let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
 
-        // -------------------------------------------------------------------
-        // Top Toolbar Row 2: Transport, Playback Options, FPS, Speed, Readout
-        // -------------------------------------------------------------------
-        egui::Frame::new()
-            .fill(ECLIPSE_TOOLBAR)
-            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
-            .corner_radius(5.0)
-            .inner_margin(egui::Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-
-                    // Transport: |<  <◆  Play/Pause  Stop  ◆>  >|
-                    if ui
-                        .add(egui::Button::new("|<").min_size(Vec2::new(28.0, btn_h)))
-                        .on_hover_text("Jump to start (0.00s)")
-                        .clicked()
-                    {
-                        self.ui.anim.time = 0.0;
-                        self.ui.anim.ping_pong_reverse = false;
-                        self.ui.anim.playing = false;
-                        self.ui.anim.last_tick = None;
-                        self.apply_live_pose(rig_r, clip_r);
-                    }
-                    if ui
-                        .add(egui::Button::new("<◆").min_size(Vec2::new(30.0, btn_h)))
-                        .on_hover_text("Previous keyframe")
-                        .clicked()
-                    {
-                        self.jump_prev_keyframe(rig_r, clip_r, &kfs);
-                    }
-                    if !self.ui.anim.playing {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("▶ Play").strong().color(Color32::WHITE))
-                                    .fill(ECLIPSE_ACCENT)
-                                    .min_size(Vec2::new(58.0, btn_h)),
-                            )
-                            .clicked()
-                        {
-                            self.ui.anim.playing = true;
-                            self.ui.anim.last_tick = Some(Instant::now());
-                            if self.ui.anim.time >= duration && !self.ui.anim.ping_pong {
-                                self.ui.anim.time = 0.0;
-                            }
-                            self.apply_live_pose(rig_r, clip_r);
-                            ui.ctx().request_repaint();
-                        }
-                    } else if ui
-                        .add(
-                            egui::Button::new(RichText::new("❚❚ Pause").strong().color(Color32::WHITE))
-                                .fill(Color32::from_rgb(185, 110, 55))
-                                .min_size(Vec2::new(62.0, btn_h)),
-                        )
-                        .clicked()
-                    {
-                        self.ui.anim.playing = false;
-                        self.ui.anim.last_tick = None;
-                    }
-                    if ui
-                        .add(egui::Button::new("■").min_size(Vec2::new(28.0, btn_h)))
-                        .on_hover_text("Stop & restore rest pose")
-                        .clicked()
-                    {
-                        self.ui.anim.time = 0.0;
-                        self.ui.anim.ping_pong_reverse = false;
-                        self.stop_anim_preview();
-                    }
-                    if ui
-                        .add(egui::Button::new("◆>").min_size(Vec2::new(30.0, btn_h)))
-                        .on_hover_text("Next keyframe")
-                        .clicked()
-                    {
-                        self.jump_next_keyframe(rig_r, clip_r, &kfs);
-                    }
-                    if ui
-                        .add(egui::Button::new(">|").min_size(Vec2::new(28.0, btn_h)))
-                        .on_hover_text("Jump to end")
-                        .clicked()
-                    {
-                        self.ui.anim.time = duration;
-                        self.ui.anim.playing = false;
-                        self.ui.anim.last_tick = None;
-                        self.apply_live_pose(rig_r, clip_r);
-                    }
-
-                    ui.separator();
-
-                    let toggle_pill = |ui: &mut egui::Ui, on: bool, label: &str, on_col: Color32| {
-                        ui.add(
-                            egui::Button::new(
-                                RichText::new(label)
-                                    .small()
-                                    .color(if on { Color32::WHITE } else { theme::TEXT_DIM }),
-                            )
-                            .min_size(Vec2::new(0.0, btn_h))
-                            .fill(if on { on_col } else { ECLIPSE_BG })
-                            .stroke(Stroke::new(1.0, if on { on_col } else { ECLIPSE_BORDER })),
-                        )
-                    };
-
-                    if toggle_pill(ui, self.ui.anim.looping, "Loop", ECLIPSE_ACCENT).clicked() {
-                        self.ui.anim.looping = !self.ui.anim.looping;
-                        self.game.doc.set_props(
-                            "Toggle Animation Loop",
-                            vec![(clip_r, ustr("Loop"), Variant::Bool(self.ui.anim.looping))],
-                            None,
-                        );
-                    }
-                    if toggle_pill(ui, self.ui.anim.ping_pong, "⇄ Ping-Pong", ECLIPSE_ACCENT)
-                        .on_hover_text("Bounce playback forward and backward")
-                        .clicked()
-                    {
-                        self.ui.anim.ping_pong = !self.ui.anim.ping_pong;
-                        self.ui.anim.ping_pong_reverse = false;
-                    }
-                    if toggle_pill(ui, self.ui.anim.auto_key, "● Auto-Key", ECLIPSE_RECORD_COL)
-                        .on_hover_text("Automatically record pose edits into keyframes")
-                        .clicked()
-                    {
-                        self.ui.anim.auto_key = !self.ui.anim.auto_key;
-                    }
-                    if toggle_pill(ui, self.ui.anim.snap_frames, "Snap", Color32::from_rgb(72, 152, 220))
-                        .on_hover_text("Snap keyframes and retiming to FPS frame grid")
-                        .clicked()
-                    {
-                        self.ui.anim.snap_frames = !self.ui.anim.snap_frames;
-                    }
-
-                    ui.separator();
-
-                    // FPS Picker (24 / 30 / 60)
-                    egui::ComboBox::from_id_salt("anim_fps_combo")
-                        .selected_text(format!("{} FPS", self.ui.anim.fps))
-                        .width(64.0)
-                        .show_ui(ui, |ui| {
-                            for f in FPS_OPTIONS {
-                                if ui.selectable_label(self.ui.anim.fps == f, format!("{f} FPS")).clicked() {
-                                    self.ui.anim.fps = f;
-                                }
-                            }
-                        });
-
-                    // Speed Picker (0.25x .. 2x)
-                    egui::ComboBox::from_id_salt("anim_speed_combo")
-                        .selected_text(format!("{}x", self.ui.anim.speed))
-                        .width(54.0)
-                        .show_ui(ui, |ui| {
-                            for s in SPEEDS {
-                                if ui
-                                    .selectable_label((self.ui.anim.speed - s).abs() < 0.01, format!("{s}x"))
-                                    .clicked()
-                                {
-                                    self.ui.anim.speed = s;
-                                }
-                            }
-                        });
-
-                    // Clip Length
-                    ui.label(RichText::new("Len:").small().color(theme::TEXT_DIM));
-                    let len_dv = ui.add(
-                        egui::DragValue::new(&mut self.ui.anim.timeline_length)
-                            .range(0.1..=120.0)
-                            .speed(0.05)
-                            .suffix("s")
-                            .max_decimals(2),
-                    );
-                    if len_dv.changed() {
-                        self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.1, 120.0);
-                        if self.ui.anim.time > self.ui.anim.timeline_length {
-                            self.ui.anim.time = self.ui.anim.timeline_length;
-                        }
-                    }
-                    if ui
-                        .add(egui::Button::new("+1s").min_size(Vec2::new(30.0, btn_h)))
-                        .on_hover_text("Extend clip length by 1 second")
-                        .clicked()
-                    {
-                        self.ui.anim.timeline_length = (self.ui.anim.timeline_length + 1.0).min(120.0);
-                    }
-
-                    // Live Frame / Total (0.00s / 2.00s) readout — click to toggle ruler units
-                    let cur_f = time_to_frame(self.ui.anim.time, self.ui.anim.fps);
-                    let tot_f = time_to_frame(duration, self.ui.anim.fps);
-                    let readout = format!(
-                        "{cur_f} / {tot_f} ({:.2}s / {:.2}s)",
-                        self.ui.anim.time, duration
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(readout)
-                                    .monospace()
-                                    .small()
-                                    .color(Color32::from_rgb(220, 205, 255)),
-                            )
-                            .fill(ECLIPSE_BG)
-                            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
-                            .min_size(Vec2::new(0.0, btn_h)),
-                        )
-                        .on_hover_text("Click to toggle timeline ruler between Frames and Seconds")
-                        .clicked()
-                    {
-                        self.ui.anim.ruler_in_frames = !self.ui.anim.ruler_in_frames;
-                    }
-                });
-            });
-
-        ui.add_space(3.0);
-
-        // -------------------------------------------------------------------
-        // Top Toolbar Row 3: Keyframe & Pose Pro Actions, Easing, Zoom
-        // -------------------------------------------------------------------
-        let duration = self.ui.anim.timeline_length.clamp(0.1, 120.0);
         let near_kf = kfs
             .iter()
             .filter(|k| k.kf_ref.is_some() && (k.time - self.ui.anim.time).abs() < 0.05)
@@ -3706,18 +3773,203 @@ impl Editor {
         let mut picked_style: Option<PoseEasingStyle> = None;
         let mut picked_dir: Option<PoseEasingDirection> = None;
 
+        // -------------------------------------------------------------------
+        // Compact Toolbar Row 2: Transport | Toggles | FPS/Speed/Readout | Key Actions | Easing | Zoom
+        // -------------------------------------------------------------------
         egui::Frame::new()
             .fill(ECLIPSE_TOOLBAR)
             .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
             .corner_radius(5.0)
-            .inner_margin(egui::Margin::symmetric(6, 3))
+            .inner_margin(egui::Margin::symmetric(5, 3))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
 
+                    // Compact Icon Transport
+                    if icon_btn(ui, "player-skip-back-filled", "Jump to start (0.00s)", false, ECLIPSE_ACCENT, true, sq)
+                        .clicked()
+                    {
+                        self.ui.anim.time = 0.0;
+                        self.ui.anim.ping_pong_reverse = false;
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
+                        self.apply_live_pose(rig_r, clip_r);
+                    }
+                    if icon_btn(ui, "player-track-prev-filled", "Previous keyframe", false, ECLIPSE_ACCENT, true, sq)
+                        .clicked()
+                    {
+                        self.jump_prev_keyframe(rig_r, clip_r, &kfs);
+                    }
+                    if !self.ui.anim.playing {
+                        if icon_btn(ui, "player-play-filled", "Play animation", true, ECLIPSE_ACCENT, true, sq)
+                            .clicked()
+                        {
+                            self.ui.anim.playing = true;
+                            self.ui.anim.last_tick = Some(Instant::now());
+                            if self.ui.anim.time >= duration && !self.ui.anim.ping_pong {
+                                self.ui.anim.time = 0.0;
+                            }
+                            self.apply_live_pose(rig_r, clip_r);
+                            ui.ctx().request_repaint();
+                        }
+                    } else if icon_btn(
+                        ui,
+                        "player-pause-filled",
+                        "Pause animation",
+                        true,
+                        Color32::from_rgb(185, 110, 55),
+                        true,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
+                    }
+                    if icon_btn(ui, "player-stop-filled", "Stop & restore rest pose", false, ECLIPSE_ACCENT, true, sq)
+                        .clicked()
+                    {
+                        self.ui.anim.time = 0.0;
+                        self.ui.anim.ping_pong_reverse = false;
+                        self.stop_anim_preview();
+                    }
+                    if icon_btn(ui, "player-track-next-filled", "Next keyframe", false, ECLIPSE_ACCENT, true, sq)
+                        .clicked()
+                    {
+                        self.jump_next_keyframe(rig_r, clip_r, &kfs);
+                    }
+                    if icon_btn(ui, "player-skip-forward-filled", "Jump to end", false, ECLIPSE_ACCENT, true, sq)
+                        .clicked()
+                    {
+                        self.ui.anim.time = duration;
+                        self.ui.anim.playing = false;
+                        self.ui.anim.last_tick = None;
+                        self.apply_live_pose(rig_r, clip_r);
+                    }
+
+                    ui.separator();
+
+                    // Playback & Recording Toggles
+                    if icon_btn(ui, "repeat", "Loop playback", self.ui.anim.looping, ECLIPSE_ACCENT, true, sq).clicked() {
+                        self.ui.anim.looping = !self.ui.anim.looping;
+                        self.game.doc.set_props(
+                            "Toggle Animation Loop",
+                            vec![(clip_r, ustr("Loop"), Variant::Bool(self.ui.anim.looping))],
+                            None,
+                        );
+                    }
+                    if icon_btn(
+                        ui,
+                        "arrows-exchange",
+                        "Ping-Pong (bounce forward & backward)",
+                        self.ui.anim.ping_pong,
+                        ECLIPSE_ACCENT,
+                        true,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        self.ui.anim.ping_pong = !self.ui.anim.ping_pong;
+                        self.ui.anim.ping_pong_reverse = false;
+                    }
+                    if icon_btn(
+                        ui,
+                        "player-record-filled",
+                        "Auto-Key (record pose edits into keyframes)",
+                        self.ui.anim.auto_key,
+                        ECLIPSE_RECORD_COL,
+                        true,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        self.ui.anim.auto_key = !self.ui.anim.auto_key;
+                    }
+                    if icon_btn(
+                        ui,
+                        "magnet",
+                        "Snap keyframes to FPS frame grid",
+                        self.ui.anim.snap_frames,
+                        Color32::from_rgb(72, 152, 220),
+                        true,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        self.ui.anim.snap_frames = !self.ui.anim.snap_frames;
+                    }
+
+                    ui.separator();
+
+                    // Compact FPS, Speed, Length & Live Frame (Time) Badge
+                    egui::ComboBox::from_id_salt("anim_fps_combo")
+                        .selected_text(format!("{}f", self.ui.anim.fps))
+                        .width(46.0)
+                        .show_ui(ui, |ui| {
+                            for f in FPS_OPTIONS {
+                                if ui.selectable_label(self.ui.anim.fps == f, format!("{f} FPS")).clicked() {
+                                    self.ui.anim.fps = f;
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("anim_speed_combo")
+                        .selected_text(format!("{}x", self.ui.anim.speed))
+                        .width(44.0)
+                        .show_ui(ui, |ui| {
+                            for s in SPEEDS {
+                                if ui
+                                    .selectable_label((self.ui.anim.speed - s).abs() < 0.01, format!("{s}x"))
+                                    .clicked()
+                                {
+                                    self.ui.anim.speed = s;
+                                }
+                            }
+                        });
+                    let len_dv = ui
+                        .add(
+                            egui::DragValue::new(&mut self.ui.anim.timeline_length)
+                                .range(0.1..=120.0)
+                                .speed(0.05)
+                                .suffix("s")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text("Clip duration (seconds)");
+                    if len_dv.changed() {
+                        self.ui.anim.timeline_length = self.ui.anim.timeline_length.clamp(0.1, 120.0);
+                        if self.ui.anim.time > self.ui.anim.timeline_length {
+                            self.ui.anim.time = self.ui.anim.timeline_length;
+                        }
+                    }
+
+                    let cur_f = time_to_frame(self.ui.anim.time, self.ui.anim.fps);
+                    let tot_f = time_to_frame(duration, self.ui.anim.fps);
+                    let readout = if self.ui.anim.ruler_in_frames {
+                        format!("F{cur_f}/{tot_f} ({:.2}s)", self.ui.anim.time)
+                    } else {
+                        format!("{:.2}s/{:.2}s", self.ui.anim.time, duration)
+                    };
                     if ui
-                        .add(egui::Button::new("+Key").min_size(Vec2::new(40.0, btn_h)))
-                        .on_hover_text("Insert keyframe at playhead")
+                        .add(
+                            egui::Button::new(
+                                RichText::new(readout)
+                                    .monospace()
+                                    .small()
+                                    .color(Color32::from_rgb(220, 205, 255)),
+                            )
+                            .fill(ECLIPSE_BG)
+                            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                            .min_size(Vec2::new(0.0, btn_h)),
+                        )
+                        .on_hover_text("Click to toggle ruler between Frames and Seconds")
+                        .clicked()
+                    {
+                        self.ui.anim.ruler_in_frames = !self.ui.anim.ruler_in_frames;
+                    }
+
+                    ui.separator();
+
+                    // Keyframe & Pose Icon Actions: +Key / Copy / Paste / Mirror / Reverse / Del
+                    if icon_btn(ui, "keyframe-filled", "Insert keyframe at playhead", false, ECLIPSE_ACCENT, true, sq)
                         .clicked()
                     {
                         let t = snap_time_to_fps(
@@ -3728,12 +3980,82 @@ impl Editor {
                         self.ensure_keyframe_at(clip_r, t);
                         self.ui.anim.selected_kf_time = Some(t);
                     }
-                    if ui
-                        .add_enabled(
-                            near_kf_ref.is_some(),
-                            egui::Button::new("Del Key").min_size(Vec2::new(48.0, btn_h)),
-                        )
-                        .clicked()
+                    if icon_btn(
+                        ui,
+                        "copy",
+                        "Copy keyframe & pose at playhead",
+                        false,
+                        ECLIPSE_ACCENT,
+                        true,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        if near_kf_ref.is_some() {
+                            self.copy_current_keyframe(&kfs);
+                        }
+                        self.copy_current_pose(&kfs);
+                    }
+                    let can_paste = self.ui.anim.kf_clipboard.is_some() || self.ui.anim.pose_clipboard.is_some();
+                    if icon_btn(
+                        ui,
+                        "clipboard",
+                        "Paste copied keyframe / pose at playhead",
+                        false,
+                        ECLIPSE_ACCENT,
+                        can_paste,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        if self.ui.anim.kf_clipboard.is_some() {
+                            let t = self.ui.anim.time;
+                            self.paste_keyframe_at_time(rig_r, clip_r, t);
+                        } else {
+                            self.paste_pose_at_playhead(rig_r, clip_r, false);
+                        }
+                    }
+                    if icon_btn(
+                        ui,
+                        "flip-horizontal",
+                        "Mirror pose Left/Right at playhead",
+                        false,
+                        ECLIPSE_ACCENT,
+                        true,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        if self.ui.anim.pose_clipboard.is_none() {
+                            self.copy_current_pose(&kfs);
+                        }
+                        self.paste_pose_at_playhead(rig_r, clip_r, true);
+                    }
+                    if icon_btn(
+                        ui,
+                        "arrows-left-right",
+                        "Reverse all keyframe timestamps in clip",
+                        false,
+                        ECLIPSE_ACCENT,
+                        kfs.len() >= 2,
+                        sq,
+                    )
+                    .clicked()
+                    {
+                        if reverse_clip_in_doc(&mut self.game.doc, clip_r) {
+                            self.apply_live_pose(rig_r, clip_r);
+                        }
+                    }
+                    if icon_btn(
+                        ui,
+                        "trash",
+                        "Delete keyframe at playhead",
+                        false,
+                        ECLIPSE_MUTE_COL,
+                        near_kf_ref.is_some(),
+                        sq,
+                    )
+                    .clicked()
                     {
                         if let Some(kr) = near_kf_ref {
                             self.game.doc.remove(&[kr]);
@@ -3744,83 +4066,11 @@ impl Editor {
                             }
                         }
                     }
-                    if ui
-                        .add_enabled(
-                            near_kf_ref.is_some(),
-                            egui::Button::new("Copy Key").min_size(Vec2::new(56.0, btn_h)),
-                        )
-                        .clicked()
-                    {
-                        self.copy_current_keyframe(&kfs);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.ui.anim.kf_clipboard.is_some(),
-                            egui::Button::new("Paste Key").min_size(Vec2::new(58.0, btn_h)),
-                        )
-                        .clicked()
-                    {
-                        let t = self.ui.anim.time;
-                        self.paste_keyframe_at_time(rig_r, clip_r, t);
-                    }
-                    if ui
-                        .add_enabled(
-                            near_kf_ref.is_some(),
-                            egui::Button::new("Dup Key").min_size(Vec2::new(52.0, btn_h)),
-                        )
-                        .on_hover_text("Duplicate keyframe 3 frames forward")
-                        .clicked()
-                    {
-                        self.duplicate_current_keyframe(rig_r, clip_r, &kfs, duration);
-                    }
-                    if ui
-                        .add_enabled(
-                            kfs.len() >= 2,
-                            egui::Button::new("Reverse").min_size(Vec2::new(52.0, btn_h)),
-                        )
-                        .on_hover_text("Reverse all keyframe timestamps in this clip")
-                        .clicked()
-                    {
-                        if reverse_clip_in_doc(&mut self.game.doc, clip_r) {
-                            self.apply_live_pose(rig_r, clip_r);
-                        }
-                    }
 
-                    ui.separator();
-
-                    // Pose Copy / Paste / Paste Mirrored (L<->R)
-                    if ui
-                        .add(egui::Button::new("Copy Pose").min_size(Vec2::new(62.0, btn_h)))
-                        .clicked()
-                    {
-                        self.copy_current_pose(&kfs);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.ui.anim.pose_clipboard.is_some(),
-                            egui::Button::new("Paste").min_size(Vec2::new(42.0, btn_h)),
-                        )
-                        .clicked()
-                    {
-                        self.paste_pose_at_playhead(rig_r, clip_r, false);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.ui.anim.pose_clipboard.is_some(),
-                            egui::Button::new("Mirror L↔R").min_size(Vec2::new(70.0, btn_h)),
-                        )
-                        .on_hover_text("Paste mirrored pose (swaps Left/Right limbs & mirrors X pos / Y,Z rot)")
-                        .clicked()
-                    {
-                        self.paste_pose_at_playhead(rig_r, clip_r, true);
-                    }
-
-                    ui.separator();
-
-                    // Per-keyframe Easing Style & Direction
+                    // Easing Style & Direction
                     egui::ComboBox::from_id_salt("anim_bar_easing_style")
                         .selected_text(RichText::new(cur_style.label()).color(cur_style.color()))
-                        .width(78.0)
+                        .width(68.0)
                         .show_ui(ui, |ui| {
                             for s in PoseEasingStyle::ALL {
                                 if ui
@@ -3836,7 +4086,7 @@ impl Editor {
                         });
                     egui::ComboBox::from_id_salt("anim_bar_easing_dir")
                         .selected_text(cur_dir.label())
-                        .width(56.0)
+                        .width(48.0)
                         .show_ui(ui, |ui| {
                             for d in PoseEasingDirection::ALL {
                                 if ui.selectable_label(cur_dir == d, d.label()).clicked() {
@@ -3847,42 +4097,18 @@ impl Editor {
 
                     ui.separator();
 
-                    // Timeline Zoom & Ruler unit toggle
-                    if ui
-                        .add(egui::Button::new("-").min_size(Vec2::new(22.0, btn_h)))
-                        .on_hover_text("Zoom out timeline")
-                        .clicked()
-                    {
+                    // Timeline Zoom: - / + / Fit
+                    if icon_btn(ui, "zoom-out", "Zoom out timeline", false, ECLIPSE_ACCENT, true, sq).clicked() {
                         self.ui.anim.timeline_zoom = (self.ui.anim.timeline_zoom * 0.75).clamp(0.5, 16.0);
                     }
-                    ui.label(
-                        RichText::new(format!("{:.0}%", self.ui.anim.timeline_zoom * 100.0))
-                            .small()
-                            .monospace()
-                            .color(theme::TEXT_DIM),
-                    );
-                    if ui
-                        .add(egui::Button::new("+").min_size(Vec2::new(22.0, btn_h)))
-                        .on_hover_text("Zoom in timeline")
-                        .clicked()
-                    {
+                    if icon_btn(ui, "zoom-in", "Zoom in timeline", false, ECLIPSE_ACCENT, true, sq).clicked() {
                         self.ui.anim.timeline_zoom = (self.ui.anim.timeline_zoom * 1.35).clamp(0.5, 16.0);
                     }
-                    if ui
-                        .add(egui::Button::new("Fit").min_size(Vec2::new(28.0, btn_h)))
-                        .on_hover_text("Fit entire clip in view")
+                    if icon_btn(ui, "arrows-maximize", "Fit entire clip in view", false, ECLIPSE_ACCENT, true, sq)
                         .clicked()
                     {
                         self.ui.anim.timeline_zoom = 1.0;
                         self.ui.anim.timeline_pan = 0.0;
-                    }
-                    let unit_lbl = if self.ui.anim.ruler_in_frames { "Frames" } else { "Sec" };
-                    if ui
-                        .add(egui::Button::new(unit_lbl).min_size(Vec2::new(46.0, btn_h)))
-                        .on_hover_text("Toggle ruler between Frames and Seconds")
-                        .clicked()
-                    {
-                        self.ui.anim.ruler_in_frames = !self.ui.anim.ruler_in_frames;
                     }
                 });
             });
@@ -3895,7 +4121,7 @@ impl Editor {
             self.apply_live_pose(rig_r, clip_r);
         }
 
-        ui.add_space(4.0);
+        ui.add_space(3.0);
 
         // -------------------------------------------------------------------
         // Main Content Area (Responsive Mobile & Desktop Layout)
@@ -4126,7 +4352,9 @@ impl Editor {
                                 Stroke::new(1.0, ECLIPSE_BORDER),
                             );
                             ui.add_space(6.0);
-                            ui.label(RichText::new("⚑ Events").small().strong().color(ECLIPSE_EVENT_COL));
+                            let (ev_icon_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                            ti::paint(ui.painter(), ev_icon_r, "flag", ECLIPSE_EVENT_COL);
+                            ui.label(RichText::new("Events").small().strong().color(ECLIPSE_EVENT_COL));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(4.0);
                                 if ui
@@ -4245,7 +4473,7 @@ impl Editor {
                                 if ui.add_enabled(ok, egui::Button::new("Add")).clicked() {
                                     do_add = true;
                                 }
-                                if ui.small_button("×").clicked() {
+                                if inline_icon_btn(ui, "x", "Close", theme::TEXT_DIM, Vec2::splat(18.0)).clicked() {
                                     self.ui.anim.adding_marker_inline = false;
                                 }
                             });
@@ -4289,7 +4517,7 @@ impl Editor {
                                 if ui.button("Delete").clicked() {
                                     do_del = true;
                                 }
-                                if ui.small_button("×").clicked() {
+                                if inline_icon_btn(ui, "x", "Close", theme::TEXT_DIM, Vec2::splat(18.0)).clicked() {
                                     do_close = true;
                                 }
                             });
@@ -4331,10 +4559,16 @@ impl Editor {
                         [Pos2::new(m_lbl.max.x, m_lbl.min.y), Pos2::new(m_lbl.max.x, m_lbl.max.y)],
                         Stroke::new(1.0, ECLIPSE_BORDER),
                     );
+                    ti::paint(
+                        &mp,
+                        Rect::from_center_size(Pos2::new(m_lbl.min.x + 13.0, m_lbl.center().y), Vec2::splat(12.0)),
+                        "diamond-filled",
+                        ECLIPSE_ACCENT,
+                    );
                     mp.text(
-                        Pos2::new(m_lbl.min.x + 8.0, m_lbl.center().y),
+                        Pos2::new(m_lbl.min.x + 23.0, m_lbl.center().y),
                         egui::Align2::LEFT_CENTER,
-                        "◆ Summary (All Keys)",
+                        "Summary (All Keys)",
                         FontId::proportional(10.5),
                         Color32::from_rgb(225, 208, 255),
                     );
@@ -4526,19 +4760,20 @@ impl Editor {
                                         ui.add_space(4.0 + indent);
 
                                         if row.has_children {
-                                            let chev = if is_collapsed { "▸" } else { "▾" };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(RichText::new(chev).small())
-                                                        .frame(false)
-                                                        .min_size(Vec2::new(14.0, row_h - 4.0)),
-                                                )
-                                                .clicked()
+                                            let chev_icon = if is_collapsed { "chevron-right" } else { "chevron-down" };
+                                            if inline_icon_btn(
+                                                ui,
+                                                chev_icon,
+                                                "Expand / collapse child joints",
+                                                theme::TEXT_DIM,
+                                                Vec2::new(15.0, row_h - 4.0),
+                                            )
+                                            .clicked()
                                             {
                                                 toggle_collapse = Some(j.part1_name.clone());
                                             }
                                         } else {
-                                            ui.add_space(10.0);
+                                            ui.add_space(12.0);
                                         }
 
                                         // Joint name button
@@ -4562,7 +4797,7 @@ impl Editor {
                                                 egui::Button::new(lbl_rt).frame(false).truncate(),
                                             )
                                             .on_hover_text(format!(
-                                                "{} ({} → {})",
+                                                "{} ({} -> {})",
                                                 j.motor_name, j.part0_name, j.part1_name
                                             ))
                                             .clicked()
@@ -4570,59 +4805,39 @@ impl Editor {
                                             select_joint_row = Some((j.part1_name.clone(), j.part1));
                                         }
 
-                                        // Right-aligned Lock / Mute / +Key buttons
+                                        // Right-aligned Lock / Mute / +Key vector icon buttons
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             ui.add_space(3.0);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("◆")
-                                                            .small()
-                                                            .color(ECLIPSE_ACCENT),
-                                                    )
-                                                    .frame(false)
-                                                    .min_size(Vec2::new(16.0, row_h - 4.0)),
-                                                )
-                                                .on_hover_text("Add keyframe for this joint at playhead")
-                                                .clicked()
+                                            if inline_icon_btn(
+                                                ui,
+                                                "keyframe-filled",
+                                                "Add keyframe for this joint at playhead",
+                                                ECLIPSE_ACCENT,
+                                                Vec2::new(17.0, row_h - 4.0),
+                                            )
+                                            .clicked()
                                             {
                                                 quick_key_joint = Some(j.part1_name.clone());
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("M")
-                                                            .small()
-                                                            .color(if is_muted {
-                                                                ECLIPSE_MUTE_COL
-                                                            } else {
-                                                                Color32::from_gray(115)
-                                                            }),
-                                                    )
-                                                    .frame(false)
-                                                    .min_size(Vec2::new(15.0, row_h - 4.0)),
-                                                )
-                                                .on_hover_text("Mute / hide joint animation")
-                                                .clicked()
+                                            if inline_icon_btn(
+                                                ui,
+                                                if is_muted { "eye-off" } else { "eye" },
+                                                if is_muted { "Unmute joint animation" } else { "Mute / hide joint animation" },
+                                                if is_muted { ECLIPSE_MUTE_COL } else { Color32::from_gray(125) },
+                                                Vec2::new(17.0, row_h - 4.0),
+                                            )
+                                            .clicked()
                                             {
                                                 toggle_mute = Some(j.part1_name.clone());
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("L")
-                                                            .small()
-                                                            .color(if is_locked {
-                                                                ECLIPSE_LOCK_COL
-                                                            } else {
-                                                                Color32::from_gray(115)
-                                                            }),
-                                                    )
-                                                    .frame(false)
-                                                    .min_size(Vec2::new(14.0, row_h - 4.0)),
-                                                )
-                                                .on_hover_text("Lock joint against edits")
-                                                .clicked()
+                                            if inline_icon_btn(
+                                                ui,
+                                                if is_locked { "lock" } else { "lock-open" },
+                                                if is_locked { "Unlock joint" } else { "Lock joint against edits" },
+                                                if is_locked { ECLIPSE_LOCK_COL } else { Color32::from_gray(125) },
+                                                Vec2::new(17.0, row_h - 4.0),
+                                            )
+                                            .clicked()
                                             {
                                                 toggle_lock = Some(j.part1_name.clone());
                                             }
@@ -5090,7 +5305,7 @@ impl Editor {
                             format!("{} = \"{}\"", m.name, m.value)
                         };
                         ui.label(RichText::new(txt).small().color(ECLIPSE_EVENT_COL));
-                        if ui.small_button("×").clicked() {
+                        if inline_icon_btn(ui, "x", "Delete event", ECLIPSE_MUTE_COL, Vec2::splat(16.0)).clicked() {
                             del_m = Some(m.marker_ref);
                         }
                     });
@@ -5202,17 +5417,9 @@ impl Editor {
             let norm = (deg.clamp(-180.0, 180.0) + 180.0) / 360.0;
             plot.max.y - norm * plot.height().max(1.0)
         };
-        let y_to_deg = |y: f32| {
-            let norm = ((plot.max.y - y) / plot.height().max(1.0)).clamp(0.0, 1.0);
-            norm * 360.0 - 180.0
-        };
         let pos_to_y = |v: f32| {
             let norm = (v.clamp(-5.0, 5.0) + 5.0) / 10.0;
             plot.max.y - norm * plot.height().max(1.0)
-        };
-        let y_to_pos = |y: f32| {
-            let norm = ((plot.max.y - y) / plot.height().max(1.0)).clamp(0.0, 1.0);
-            norm * 10.0 - 5.0
         };
 
         // Horizontal grid lines
@@ -5286,6 +5493,7 @@ impl Editor {
 
         struct GraphSample {
             kf_ref: Ref,
+            pose_ref: Ref,
             time: f32,
             xf: Xform,
             vals: [f32; 6],
@@ -5300,6 +5508,7 @@ impl Editor {
                     let deg = p.xform.orientation_deg();
                     samples.push(GraphSample {
                         kf_ref: kf.kf_ref,
+                        pose_ref: p.pose_ref,
                         time: kf.time,
                         xf: p.xform,
                         vals: [deg.x, deg.y, deg.z, p.xform.pos.x, p.xform.pos.y, p.xform.pos.z],
@@ -5311,7 +5520,7 @@ impl Editor {
         }
 
         // Render exact easing interpolation curves & keyframe points per visible channel
-        let mut hit_points: Vec<(Pos2, usize, Ref, f32, Xform, f32)> = Vec::new();
+        let mut hit_points: Vec<(Pos2, usize, Ref, Ref, f32, Xform, f32)> = Vec::new();
         for ch in 0..6 {
             if !self.ui.anim.graph_channels[ch] {
                 continue;
@@ -5330,11 +5539,10 @@ impl Editor {
                         let u = s as f32 / steps as f32;
                         let t = a.time + (b.time - a.time) * u;
                         let eased = evaluate_easing(u, a.easing_style, a.easing_dir);
-                        let interp_xf = slerp_xform(a.xf, b.xf, eased);
                         let v = if is_rot {
-                            let d = interp_xf.orientation_deg();
-                            [d.x, d.y, d.z][ch]
+                            a.vals[ch] + (b.vals[ch] - a.vals[ch]) * eased
                         } else {
+                            let interp_xf = slerp_xform(a.xf, b.xf, eased);
                             [interp_xf.pos.x, interp_xf.pos.y, interp_xf.pos.z][ch - 3]
                         };
                         curve_pts.push(Pos2::new(t_to_x(t), val_to_y(v)));
@@ -5347,13 +5555,18 @@ impl Editor {
 
             // Keyframe dots
             for s in &samples {
-                let pt = Pos2::new(t_to_x(s.time), val_to_y(s.vals[ch]));
                 let is_dragged = self
                     .ui
                     .anim
                     .graph_drag
                     .as_ref()
                     .is_some_and(|d| d.kf_ref == s.kf_ref && d.channel == ch);
+                let display_val = if is_dragged {
+                    self.ui.anim.graph_drag.as_ref().map(|d| d.cur_val).unwrap_or(s.vals[ch])
+                } else {
+                    s.vals[ch]
+                };
+                let pt = Pos2::new(t_to_x(s.time), val_to_y(display_val));
                 let r = if is_dragged { 6.0 } else { 4.5 };
                 painter.circle_filled(pt, r, col);
                 painter.circle_stroke(
@@ -5361,7 +5574,7 @@ impl Editor {
                     r,
                     Stroke::new(if is_dragged { 1.8 } else { 1.0 }, if is_dragged { Color32::WHITE } else { Color32::BLACK }),
                 );
-                hit_points.push((pt, ch, s.kf_ref, s.time, s.xf, s.vals[ch]));
+                hit_points.push((pt, ch, s.kf_ref, s.pose_ref, s.time, s.xf, s.vals[ch]));
             }
         }
 
@@ -5372,8 +5585,8 @@ impl Editor {
             Stroke::new(1.8, ECLIPSE_PLAYHEAD),
         );
 
-        // Interactive point drag (value + time) & scrubbing
-        let hit_r = if cfg!(target_os = "android") { 15.0 } else { 10.0 };
+        // Interactive point drag (smooth relative value + optional horizontal time) & scrubbing
+        let hit_r = if cfg!(target_os = "android") { 16.0 } else { 10.0 };
         let is_locked = self.ui.anim.locked_joints.contains(&joint_name);
 
         if resp.drag_started() {
@@ -5383,20 +5596,25 @@ impl Editor {
             {
                 let hit = hit_points
                     .iter()
-                    .filter_map(|&(pt, ch, kr, kt, xf, val)| {
+                    .filter_map(|&(pt, ch, kr, pr, kt, xf, val)| {
                         let d = pt.distance(pos);
-                        (d <= hit_r && kr.is_some()).then_some((ch, kr, kt, xf, val, d))
+                        (d <= hit_r && kr.is_some()).then_some((ch, kr, pr, kt, xf, val, d))
                     })
-                    .min_by(|a, b| a.5.partial_cmp(&b.5).unwrap_or(std::cmp::Ordering::Equal));
-                if let Some((ch, kr, kt, xf, val, _)) = hit {
+                    .min_by(|a, b| a.6.partial_cmp(&b.6).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some((ch, kr, pr, kt, xf, val, _)) = hit {
                     if !is_locked {
                         self.ui.anim.graph_drag = Some(GraphDragState {
                             kf_ref: kr,
+                            pose_ref: pr,
                             joint_name: joint_name.clone(),
                             channel: ch,
                             orig_time: kt,
                             cur_time: kt,
                             orig_xf: xf,
+                            orig_deg: xf.orientation_deg(),
+                            start_val: val,
+                            start_pointer_x: pos.x,
+                            start_pointer_y: pos.y,
                             cur_val: val,
                         });
                     }
@@ -5405,6 +5623,7 @@ impl Editor {
                     self.ui.anim.playing = false;
                     self.ui.anim.last_tick = None;
                     self.apply_live_pose(rig_r, clip_r);
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -5413,45 +5632,50 @@ impl Editor {
             if let Some(pointer) = resp.interact_pointer_pos() {
                 if let Some(mut drag) = self.ui.anim.graph_drag.clone() {
                     let is_rot = drag.channel < 3;
-                    let new_val = if is_rot {
-                        y_to_deg(pointer.y)
-                    } else {
-                        y_to_pos(pointer.y)
-                    };
-                    let new_t = snap_time_to_fps(
-                        x_to_t(pointer.x),
-                        self.ui.anim.fps,
-                        self.ui.anim.snap_frames,
+                    let new_val = graph_drag_value(
+                        drag.start_val,
+                        drag.start_pointer_y,
+                        pointer.y,
+                        plot.height(),
+                        is_rot,
                     );
+                    let new_t = if (pointer.x - drag.start_pointer_x).abs() > 6.0 {
+                        snap_time_to_fps(
+                            x_to_t(pointer.x),
+                            self.ui.anim.fps,
+                            self.ui.anim.snap_frames,
+                        )
+                    } else {
+                        drag.orig_time
+                    };
                     drag.cur_val = new_val;
                     drag.cur_time = new_t;
                     self.game
                         .doc
                         .set_prop_live(drag.kf_ref, ustr("Time"), Variant::Float32(new_t));
 
-                    let mut deg = drag.orig_xf.orientation_deg();
-                    let mut p = drag.orig_xf.pos;
-                    match drag.channel {
-                        0 => deg.x = new_val,
-                        1 => deg.y = new_val,
-                        2 => deg.z = new_val,
-                        3 => p.x = new_val,
-                        4 => p.y = new_val,
-                        _ => p.z = new_val,
-                    }
-                    let new_xf = Xform::from_orientation_deg(p, deg);
-                    if let Some(pr) = self
-                        .game
-                        .doc
-                        .dom
-                        .descendants_of(drag.kf_ref)
-                        .find(|i| {
-                            i.class == "Pose"
-                                && (i.name == drag.joint_name
-                                    || motor_alias.as_deref() == Some(i.name.as_str()))
-                        })
-                        .map(|i| i.referent())
-                    {
+                    let new_xf = apply_graph_channel_value(
+                        drag.orig_xf.pos,
+                        drag.orig_deg,
+                        drag.channel,
+                        new_val,
+                    );
+                    let target_pose_ref = if drag.pose_ref.is_some() && self.game.doc.exists(drag.pose_ref) {
+                        Some(drag.pose_ref)
+                    } else {
+                        self.game
+                            .doc
+                            .dom
+                            .descendants_of(drag.kf_ref)
+                            .find(|i| {
+                                i.class == "Pose"
+                                    && read_f32_prop(&self.game.doc, i.referent(), "Weight", 1.0) > 0.0
+                                    && (i.name == drag.joint_name
+                                        || motor_alias.as_deref() == Some(i.name.as_str()))
+                            })
+                            .map(|i| i.referent())
+                    };
+                    if let Some(pr) = target_pose_ref {
                         self.game.doc.set_prop_live(
                             pr,
                             ustr("CFrame"),
@@ -5462,11 +5686,13 @@ impl Editor {
                     self.ui.anim.selected_kf_time = Some(new_t);
                     self.ui.anim.graph_drag = Some(drag);
                     self.apply_live_pose(rig_r, clip_r);
+                    ui.ctx().request_repaint();
                 } else {
                     self.ui.anim.time = x_to_t(pointer.x);
                     self.ui.anim.playing = false;
                     self.ui.anim.last_tick = None;
                     self.apply_live_pose(rig_r, clip_r);
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -5475,17 +5701,12 @@ impl Editor {
             && self.ui.anim.graph_drag.is_some()
         {
             if let Some(drag) = self.ui.anim.graph_drag.take() {
-                let mut deg = drag.orig_xf.orientation_deg();
-                let mut p = drag.orig_xf.pos;
-                match drag.channel {
-                    0 => deg.x = drag.cur_val,
-                    1 => deg.y = drag.cur_val,
-                    2 => deg.z = drag.cur_val,
-                    3 => p.x = drag.cur_val,
-                    4 => p.y = drag.cur_val,
-                    _ => p.z = drag.cur_val,
-                }
-                let new_xf = Xform::from_orientation_deg(p, deg);
+                let new_xf = apply_graph_channel_value(
+                    drag.orig_xf.pos,
+                    drag.orig_deg,
+                    drag.channel,
+                    drag.cur_val,
+                );
                 let mut records = Vec::new();
                 if (drag.cur_time - drag.orig_time).abs() > 1e-4 {
                     records.push((
@@ -5495,18 +5716,22 @@ impl Editor {
                         Variant::Float32(drag.cur_time),
                     ));
                 }
-                if let Some(pr) = self
-                    .game
-                    .doc
-                    .dom
-                    .descendants_of(drag.kf_ref)
-                    .find(|i| {
-                        i.class == "Pose"
-                            && (i.name == drag.joint_name
-                                || motor_alias.as_deref() == Some(i.name.as_str()))
-                    })
-                    .map(|i| i.referent())
-                {
+                let target_pose_ref = if drag.pose_ref.is_some() && self.game.doc.exists(drag.pose_ref) {
+                    Some(drag.pose_ref)
+                } else {
+                    self.game
+                        .doc
+                        .dom
+                        .descendants_of(drag.kf_ref)
+                        .find(|i| {
+                            i.class == "Pose"
+                                && read_f32_prop(&self.game.doc, i.referent(), "Weight", 1.0) > 0.0
+                                && (i.name == drag.joint_name
+                                    || motor_alias.as_deref() == Some(i.name.as_str()))
+                        })
+                        .map(|i| i.referent())
+                };
+                if let Some(pr) = target_pose_ref {
                     records.push((
                         pr,
                         ustr("CFrame"),
@@ -5518,6 +5743,7 @@ impl Editor {
                     self.game.doc.record_props("Edit Graph Curve Key", records);
                 }
                 self.apply_live_pose(rig_r, clip_r);
+                ui.ctx().request_repaint();
             }
         }
 
@@ -5525,14 +5751,15 @@ impl Editor {
             if let Some(pointer) = resp.interact_pointer_pos() {
                 let snapped = hit_points
                     .iter()
-                    .find(|(pt, _, _, _, _, _)| pt.distance(pointer) <= hit_r)
-                    .map(|(_, _, _, kt, _, _)| *kt);
+                    .find(|(pt, _, _, _, _, _, _)| pt.distance(pointer) <= hit_r)
+                    .map(|(_, _, _, _, kt, _, _)| *kt);
                 let new_t = snapped.unwrap_or_else(|| x_to_t(pointer.x));
                 self.ui.anim.time = new_t;
                 self.ui.anim.selected_kf_time = snapped;
                 self.ui.anim.playing = false;
                 self.ui.anim.last_tick = None;
                 self.apply_live_pose(rig_r, clip_r);
+                ui.ctx().request_repaint();
             }
         }
 
@@ -6895,5 +7122,189 @@ mod tests {
         assert!((tr_after.position.x - 0.1).abs() < 1e-4);
         assert!((tr_after.position.y - 0.2).abs() < 1e-4);
         assert!((tr_after.position.z - 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn playback_apply_pose_updates_r6_part1_cframes_across_frames() {
+        let (mut doc, ws) = test_doc();
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Rig R6"));
+        doc.dom.insert(rig, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+
+        let hrp = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let torso = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let head = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 4.5, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let r_arm = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Right Arm")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(1.5, 3.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let l_arm = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Left Arm")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(-1.5, 3.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let r_leg = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Right Leg")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.5, 1.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+        let l_leg = doc.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Left Leg")
+                .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(-0.5, 1.0, 0.0), Vec3::ZERO).to_cframe())),
+        );
+
+        let add_motor = |doc: &mut Document, parent: Ref, name: &str, p0: Ref, p1: Ref, c0: Vec3, c1: Vec3| {
+            doc.dom.insert(
+                parent,
+                InstanceBuilder::new("Motor6D")
+                    .with_name(name)
+                    .with_property("Part0", Variant::Ref(p0))
+                    .with_property("Part1", Variant::Ref(p1))
+                    .with_property("C0", Variant::CFrame(Xform::from_orientation_deg(c0, Vec3::ZERO).to_cframe()))
+                    .with_property("C1", Variant::CFrame(Xform::from_orientation_deg(c1, Vec3::ZERO).to_cframe())),
+            )
+        };
+        add_motor(&mut doc, hrp, "RootJoint", hrp, torso, Vec3::ZERO, Vec3::ZERO);
+        add_motor(&mut doc, torso, "Neck", torso, head, Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -0.5, 0.0));
+        add_motor(&mut doc, torso, "Right Shoulder", torso, r_arm, Vec3::new(1.5, 0.5, 0.0), Vec3::new(0.0, 0.5, 0.0));
+        add_motor(&mut doc, torso, "Left Shoulder", torso, l_arm, Vec3::new(-1.5, 0.5, 0.0), Vec3::new(0.0, 0.5, 0.0));
+        add_motor(&mut doc, torso, "Right Hip", torso, r_leg, Vec3::new(0.5, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        add_motor(&mut doc, torso, "Left Hip", torso, l_leg, Vec3::new(-0.5, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+
+        // 2-keyframe walk cycle
+        let kfs = doc.dom.insert(rig, InstanceBuilder::new("KeyframeSequence").with_name("WalkTest"));
+        let kf0 = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.0)));
+        let kf1 = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.5)));
+        for (kf, sign) in [(kf0, 1.0f32), (kf1, -1.0f32)] {
+            for (limb, deg) in [
+                ("Torso", Vec3::new(0.0, 10.0 * sign, 0.0)),
+                ("Head", Vec3::new(12.0 * sign, 0.0, 0.0)),
+                ("Right Arm", Vec3::new(45.0 * sign, 0.0, 0.0)),
+                ("Left Arm", Vec3::new(-45.0 * sign, 0.0, 0.0)),
+                ("Right Leg", Vec3::new(-35.0 * sign, 0.0, 0.0)),
+                ("Left Leg", Vec3::new(35.0 * sign, 0.0, 0.0)),
+            ] {
+                doc.dom.insert(
+                    kf,
+                    InstanceBuilder::new("Pose")
+                        .with_name(limb)
+                        .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::ZERO, deg).to_cframe()))
+                        .with_property("Weight", Variant::Float32(1.0)),
+                );
+            }
+        }
+
+        let frames = read_keyframes(&doc, kfs);
+        let muted = HashSet::new();
+        let rest_root = Some(part_cframe(&doc, hrp));
+
+        let eval0 = evaluate_clip(&frames, 0.0);
+        let count0 = apply_pose_to_rig(&mut doc, rig, &eval0, &muted, rest_root);
+        assert!(count0 >= 7, "all R6 parts should be posed");
+
+        let limbs = [("Torso", torso), ("Head", head), ("Right Arm", r_arm), ("Left Arm", l_arm), ("Right Leg", r_leg), ("Left Leg", l_leg)];
+        let cframes_t0: Vec<Xform> = limbs.iter().map(|&(_, r)| part_cframe(&doc, r)).collect();
+
+        // Advance cursor to t = 0.5s
+        let eval1 = evaluate_clip(&frames, 0.5);
+        apply_pose_to_rig(&mut doc, rig, &eval1, &muted, rest_root);
+        let cframes_t1: Vec<Xform> = limbs.iter().map(|&(_, r)| part_cframe(&doc, r)).collect();
+
+        for (i, &(name, _)) in limbs.iter().enumerate() {
+            let rot_diff = (cframes_t0[i].orientation_deg() - cframes_t1[i].orientation_deg()).length();
+            let pos_diff = (cframes_t0[i].pos - cframes_t1[i].pos).length();
+            assert!(
+                rot_diff > 5.0 || pos_diff > 0.05,
+                "Limb {name} Part1.CFrame did not move between t=0 and t=0.5 (rot_diff={rot_diff}, pos_diff={pos_diff})"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_editor_drag_math_smooth_no_180_snap() {
+        let plot_h = 180.0;
+        let start_y = 100.0;
+        // Small upward drag of 15px on a 180px plot (360 deg span) -> +30.0 deg, never snapping to 180!
+        let v_up = graph_drag_value(0.0, start_y, start_y - 15.0, plot_h, true);
+        assert!((v_up - 30.0).abs() < 1e-3, "expected +30 deg, got {v_up}");
+        // Small downward drag of 10px from 25 deg -> +5.0 deg
+        let v_down = graph_drag_value(25.0, start_y, start_y + 10.0, plot_h, true);
+        assert!((v_down - 5.0).abs() < 1e-3, "expected +5 deg, got {v_down}");
+        // Zero movement stays exact (no initial snap jump)
+        let v_same = graph_drag_value(-42.5, start_y, start_y, plot_h, true);
+        assert!((v_same - (-42.5)).abs() < 1e-4);
+
+        // Apply RX, RY, RZ smoothly without corrupting other axes
+        let orig_deg = Vec3::new(10.0, -20.0, 15.0);
+        let xf_rx = apply_graph_channel_value(Vec3::ZERO, orig_deg, 0, v_up);
+        let out_rx = xf_rx.orientation_deg();
+        assert!((out_rx.x - 30.0).abs() < 0.2);
+        assert!((out_rx.y - (-20.0)).abs() < 0.2);
+        assert!((out_rx.z - 15.0).abs() < 0.2);
+
+        let xf_ry = apply_graph_channel_value(Vec3::ZERO, orig_deg, 1, 45.0);
+        assert!((xf_ry.orientation_deg().y - 45.0).abs() < 0.2);
+
+        let xf_rz = apply_graph_channel_value(Vec3::ZERO, orig_deg, 2, -60.0);
+        assert!((xf_rz.orientation_deg().z - (-60.0)).abs() < 0.2);
+    }
+
+    #[test]
+    fn no_tofu_unicode_glyphs_in_anim_editor_ui() {
+        let source = include_str!("anim_editor.rs");
+        // Only inspect production code before `#[cfg(test)]`
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let forbidden = ['\u{25B6}', '\u{275A}', '\u{25A0}', '\u{25C6}', '\u{21C4}', '\u{25CF}', '\u{2691}', '\u{25B8}', '\u{25BE}'];
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for ch in forbidden {
+                assert!(
+                    !line.contains(ch),
+                    "Forbidden tofu Unicode glyph {:?} found in anim_editor.rs line {}: {}",
+                    ch,
+                    idx + 1,
+                    trimmed
+                );
+            }
+        }
+        // Verify all Tabler vector icons used in RuANIMATOR exist in the bundled font
+        for icon in [
+            "plus", "copy", "download", "device-floppy", "cloud-upload",
+            "timeline", "chart-line", "adjustments",
+            "rotate-360", "arrows-move", "axis-x", "world",
+            "player-skip-back-filled", "player-track-prev-filled",
+            "player-play-filled", "player-pause-filled", "player-stop-filled",
+            "player-track-next-filled", "player-skip-forward-filled",
+            "repeat", "arrows-exchange", "player-record-filled", "magnet",
+            "keyframe-filled", "clipboard", "flip-horizontal", "arrows-left-right",
+            "trash", "zoom-out", "zoom-in", "arrows-maximize",
+            "flag", "diamond-filled", "chevron-right", "chevron-down",
+            "eye", "eye-off", "lock", "lock-open", "x",
+        ] {
+            assert!(ti::has(icon), "Missing Tabler vector icon: {icon}");
+        }
     }
 }
