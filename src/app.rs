@@ -4615,6 +4615,10 @@ impl eframe::App for RustudioApp {
             // is open.
             let start_page = (self.ed.start.visible && self.ed.game.doc.id == self.ed.start.doc_id)
                 || self.bootstrapper.is_active();
+            // Coalesce 90Hz/120Hz Android touch-move storms per TouchId before
+            // hit-testing, virtual mouse, or game touch dispatch so a slow frame
+            // never stalls on dozens of queued intermediate Move events.
+            coalesce_touch_moves(&mut raw.events);
             let kb_open = self.keyboard.height(ctx) > 0.0;
             self.ed.virtual_mouse.process_touches(ctx, raw, &self.ed.game.touch.zones, kb_open);
             self.ed.game.touch.set_enabled(!start_page, raw);
@@ -6537,13 +6541,30 @@ impl Editor {
         let y = rect.min.y + TOP_MARGIN.max(st) + (BAR_H - TOP_MARGIN - BUTTON) * 0.5;
         let x = rect.max.x - SIDE.max(sr) - BUTTON - slot as f32 * (BUTTON + GAP);
         let r = Rect::from_min_size(Pos2::new(x, y), egui::vec2(BUTTON, BUTTON));
-        self.game.touch.zones.ui.push(r);
+        // Register an expanded hit rect in BOTH `ui` and `direct_drag` so the
+        // touch layer starts `Mode::Press` immediately on TouchPhase::Start
+        // instead of waiting in `Mode::Pending` (where a slow frame > LONG_PRESS
+        // turns a Stop tap into a right-click, or slight finger drift turns it
+        // into a scroll and leaves the user stuck in playtest).
+        let touch_rect = r.expand(6.0);
+        self.game.touch.zones.ui.push(touch_rect);
+        self.game.touch.zones.direct_drag.push(touch_rect);
         let resp = ui.interact(r, ui.id().with(id), egui::Sense::click()).on_hover_text(tip);
         let painter = ui.painter_at(rect);
         const RADIUS: f32 = BUTTON * 0.5;
         painter.rect_filled(r, RADIUS, Color32::from_black_alpha(128));
         glyph(&painter, r);
         // IconButton's StateOverlay: black at 0.3 while pressed, white at 0.1 while hovered.
+        let hit_rect = r.expand(8.0);
+        let (released, at, any_down, touch_end_on) = ui.input(|i| {
+            let touch_end = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Touch { phase: egui::TouchPhase::End, pos, .. } if hit_rect.contains(*pos)
+                )
+            });
+            (i.pointer.any_released(), i.pointer.interact_pos(), i.pointer.any_down(), touch_end)
+        });
         let down_on = resp.is_pointer_button_down_on();
         if down_on {
             painter.rect_filled(r, RADIUS, Color32::from_black_alpha(77));
@@ -6555,9 +6576,8 @@ impl Editor {
         // frame (a phone loading one) or a finger that rests on the button
         // breaks that — the buttons that leave the game have to work
         // regardless (the harness's `--ui-click` lost Stop that way at 1 fps).
-        let (released, at) = ui.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
-        let let_go = released && *pressed && at.is_some_and(|p| r.contains(p));
-        *pressed = down_on || (*pressed && !released && ui.input(|i| i.pointer.any_down()));
+        let let_go = *pressed && ((released && at.is_some_and(|p| hit_rect.contains(p))) || touch_end_on);
+        *pressed = down_on || (*pressed && !released && !touch_end_on && any_down);
         if resp.clicked() || let_go {
             *pressed = false;
             return true;
@@ -6752,4 +6772,113 @@ pub struct SelectionInfo {
     all_true: Vec<(&'static str, bool)>,
     /// Some(shared material, if any) once asked.
     material: Option<Option<u32>>,
+}
+
+
+/// Coalesces consecutive `egui::Event::Touch { phase: TouchPhase::Move, .. }`
+/// events per `TouchId` within a frame while preserving exact ordering around
+/// `Start` / `End` / `Cancel` events for each finger.
+pub(crate) fn coalesce_touch_moves(events: &mut Vec<egui::Event>) {
+    if events.len() <= 1 {
+        return;
+    }
+    let mut out: Vec<egui::Event> = Vec::with_capacity(events.len());
+    let mut last_move: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    for ev in events.drain(..) {
+        match ev {
+            egui::Event::Touch { id, phase: egui::TouchPhase::Move, .. } => {
+                if let Some(&idx) = last_move.get(&id.0) {
+                    out[idx] = ev;
+                } else {
+                    last_move.insert(id.0, out.len());
+                    out.push(ev);
+                }
+            }
+            egui::Event::Touch { id, .. } => {
+                last_move.remove(&id.0);
+                out.push(ev);
+            }
+            other => out.push(other),
+        }
+    }
+    *events = out;
+}
+
+#[cfg(test)]
+mod playtest_touch_tests {
+    use super::coalesce_touch_moves;
+    use egui::{Event, Pos2, TouchDeviceId, TouchId, TouchPhase};
+
+    fn touch(id: u64, phase: TouchPhase, x: f32, y: f32) -> Event {
+        Event::Touch {
+            device_id: TouchDeviceId(0),
+            id: TouchId(id),
+            phase,
+            pos: Pos2::new(x, y),
+            force: None,
+        }
+    }
+
+    #[test]
+    fn coalesces_90hz_touch_move_storms_per_touch_id() {
+        let mut events = vec![
+            touch(1, TouchPhase::Start, 10.0, 10.0),
+            touch(1, TouchPhase::Move, 12.0, 10.0),
+            touch(2, TouchPhase::Start, 500.0, 200.0),
+            touch(1, TouchPhase::Move, 15.0, 10.0),
+            touch(2, TouchPhase::Move, 510.0, 200.0),
+            touch(1, TouchPhase::Move, 20.0, 10.0),
+            touch(2, TouchPhase::Move, 530.0, 200.0),
+            touch(2, TouchPhase::Move, 560.0, 200.0),
+            touch(1, TouchPhase::End, 20.0, 10.0),
+        ];
+        coalesce_touch_moves(&mut events);
+        let summary: Vec<(u64, TouchPhase, f32)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Touch { id, phase, pos, .. } => Some((id.0, *phase, pos.x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, TouchPhase::Start, 10.0),
+                (1, TouchPhase::Move, 20.0),
+                (2, TouchPhase::Start, 500.0),
+                (2, TouchPhase::Move, 560.0),
+                (1, TouchPhase::End, 20.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_reorder_moves_across_end_and_start() {
+        let mut events = vec![
+            touch(1, TouchPhase::Move, 10.0, 0.0),
+            touch(1, TouchPhase::Move, 20.0, 0.0),
+            touch(1, TouchPhase::End, 20.0, 0.0),
+            touch(1, TouchPhase::Start, 30.0, 0.0),
+            touch(1, TouchPhase::Move, 40.0, 0.0),
+            touch(1, TouchPhase::Move, 50.0, 0.0),
+        ];
+        coalesce_touch_moves(&mut events);
+        let summary: Vec<(TouchPhase, f32)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Touch { phase, pos, .. } => Some((*phase, pos.x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (TouchPhase::Move, 20.0),
+                (TouchPhase::End, 20.0),
+                (TouchPhase::Start, 30.0),
+                (TouchPhase::Move, 50.0),
+            ]
+        );
+    }
 }

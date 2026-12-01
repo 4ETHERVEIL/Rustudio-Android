@@ -3551,6 +3551,81 @@ fn use_incremental_pipelines(caps: &crate::gpu_caps::GpuCaps) -> bool {
     false
 }
 
+/// Reusable per-frame scratch buffers owned by `Renderer` so camera orbit
+/// and character movement avoid repeated heap allocations on mobile CPUs.
+#[derive(Default)]
+struct FrameScratch {
+    lightgrid_sub: Vec<u8>,
+    dyn_occluders: Vec<crate::occlusion::OccluderBox>,
+    static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)>,
+    dyn_opaque: Vec<((usize, usize), InstanceRaw)>,
+    dyn_cutout: Vec<((usize, usize), InstanceRaw)>,
+    dyn_decal: Vec<((usize, usize), InstanceRaw)>,
+    blended: Vec<(f32, (usize, usize), InstanceRaw)>,
+    surface_decals: Vec<(f32, (usize, usize), InstanceRaw)>,
+    water: Vec<((usize, usize), InstanceRaw)>,
+    overlay: Vec<((usize, usize), InstanceRaw)>,
+    raw: Vec<InstanceRaw>,
+    opaque_runs: Vec<((usize, usize), u32, u32)>,
+    cutout_runs: Vec<((usize, usize), u32, u32)>,
+    decal_runs: Vec<((usize, usize), u32, u32)>,
+    surface_decal_runs: Vec<((usize, usize), u32, u32)>,
+    blend_runs: Vec<((usize, usize), u32, u32)>,
+    overlay_runs: Vec<((usize, usize), u32, u32)>,
+    water_runs: Vec<((usize, usize), u32, u32)>,
+    shadow_ranges: Vec<((usize, usize), u32, u32)>,
+    shadow_cutout_ranges: Vec<((usize, usize), u32, u32)>,
+}
+
+impl FrameScratch {
+    fn clear_for_frame(&mut self) {
+        self.dyn_occluders.clear();
+        self.static_ranges.clear();
+        self.dyn_opaque.clear();
+        self.dyn_cutout.clear();
+        self.dyn_decal.clear();
+        self.blended.clear();
+        self.surface_decals.clear();
+        self.water.clear();
+        self.overlay.clear();
+        self.raw.clear();
+        self.opaque_runs.clear();
+        self.cutout_runs.clear();
+        self.decal_runs.clear();
+        self.surface_decal_runs.clear();
+        self.blend_runs.clear();
+        self.overlay_runs.clear();
+        self.water_runs.clear();
+        self.shadow_ranges.clear();
+        self.shadow_cutout_ranges.clear();
+    }
+
+    fn shrink(&mut self) {
+        self.clear_for_frame();
+        self.lightgrid_sub.clear();
+        self.lightgrid_sub.shrink_to_fit();
+        self.dyn_occluders.shrink_to_fit();
+        self.static_ranges.shrink_to_fit();
+        self.dyn_opaque.shrink_to_fit();
+        self.dyn_cutout.shrink_to_fit();
+        self.dyn_decal.shrink_to_fit();
+        self.blended.shrink_to_fit();
+        self.surface_decals.shrink_to_fit();
+        self.water.shrink_to_fit();
+        self.overlay.shrink_to_fit();
+        self.raw.shrink_to_fit();
+        self.opaque_runs.shrink_to_fit();
+        self.cutout_runs.shrink_to_fit();
+        self.decal_runs.shrink_to_fit();
+        self.surface_decal_runs.shrink_to_fit();
+        self.blend_runs.shrink_to_fit();
+        self.overlay_runs.shrink_to_fit();
+        self.water_runs.shrink_to_fit();
+        self.shadow_ranges.shrink_to_fit();
+        self.shadow_cutout_ranges.shrink_to_fit();
+    }
+}
+
 pub struct Renderer {
     /// The viewport's passes per sample count (`sample_slot`), each built
     /// on first use (`ensure_pipelines`): a frame needs the set for its
@@ -3744,6 +3819,7 @@ pub struct Renderer {
     line_cap: usize,
     target: Option<Target>,
     pub texture_id: Option<egui::TextureId>,
+    scratch: FrameScratch,
 }
 
 impl Drop for Renderer {
@@ -4063,10 +4139,16 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            // Also the material maps' sampler: 2x on mobile tile GPUs (Mali-G52
-            // has only 2 texture units, where 8x stalls grazing surfaces) and
-            // Studio's default 8x on desktop.
-            anisotropy_clamp: if cfg!(target_os = "android") { 2 } else { rustudio_core::mech::TEXTURE_ANISOTROPY },
+            // Also the material maps' sampler: 1x on PowerVR Rogue (single TMU
+            // pipeline stalls on grazing angles), 2x on mid-range mobile tile GPUs
+            // (Mali-G52), and Studio's default 8x on desktop.
+            anisotropy_clamp: if caps.is_powervr() {
+                1
+            } else if cfg!(target_os = "android") {
+                2
+            } else {
+                rustudio_core::mech::TEXTURE_ANISOTROPY
+            },
             ..Default::default()
         });
         let low_material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -4656,6 +4738,7 @@ impl Renderer {
             line_cap,
             target: None,
             texture_id: None,
+            scratch: FrameScratch::default(),
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
         let one_sample_likely = rustudio_core::rustudio_settings::weak_gpu()
@@ -5638,24 +5721,53 @@ impl Renderer {
 
     /// Uploads the voxels `lo..=hi` of the light grid from the whole grid's
     /// bytes `data` (as `set_lightgrid` takes them).
+    ///
+    /// Tightly packs sub-boxes before `queue.write_texture` so small character
+    /// updates upload a few KB instead of staging multi-MB strided slices
+    /// (which also avoids slow GLES `GL_UNPACK_ROW_LENGTH` CPU repacking on PowerVR).
     pub fn set_lightgrid_region(&mut self, queue: &wgpu::Queue, data: &[u8], lo: [usize; 3], hi: [usize; 3]) {
         let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
         if data.len() != (2 * nx * ny * nz) as usize || (0..3).any(|k| lo[k] > hi[k]) {
             return;
         }
         let size = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1) as u32);
-        // (the texture is X, Z, Y: rows of X along Z, layers along Y)
-        let offset = 2 * ((lo[1] as u64 * nz as u64 + lo[2] as u64) * nx as u64 + lo[0] as u64);
+        let dst = wgpu::TexelCopyTextureInfo {
+            texture: &self.lightgrid_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        let extent = wgpu::Extent3d { width: size[0], height: size[2], depth_or_array_layers: size[1] };
+        // Full-layer slice: already contiguous in `data`, zero copy needed.
+        if size[0] == nx && size[2] == nz {
+            let start = 2 * lo[1] * nz as usize * nx as usize;
+            let len = 2 * size[1] as usize * nz as usize * nx as usize;
+            queue.write_texture(
+                dst,
+                &data[start..start + len],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * nx), rows_per_image: Some(nz) },
+                extent,
+            );
+            return;
+        }
+        let row_bytes = 2 * size[0] as usize;
+        let total_bytes = row_bytes * size[2] as usize * size[1] as usize;
+        let buf = &mut self.scratch.lightgrid_sub;
+        buf.clear();
+        buf.reserve(total_bytes);
+        let nx_u = nx as usize;
+        let nz_u = nz as usize;
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                let row_start = 2 * ((y * nz_u + z) * nx_u + lo[0]);
+                buf.extend_from_slice(&data[row_start..row_start + row_bytes]);
+            }
+        }
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.lightgrid_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(2 * nx), rows_per_image: Some(nz) },
-            wgpu::Extent3d { width: size[0], height: size[2], depth_or_array_layers: size[1] },
+            dst,
+            buf,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * size[0]), rows_per_image: Some(size[2]) },
+            extent,
         );
     }
 
@@ -5959,8 +6071,12 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
             ],
         });
-        // SSAO half-resolution target dimensions.
-        let half = [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)];
+        // SSAO half-resolution target dimensions (1x1 dummy on PowerVR where SSAO is permanently skipped).
+        let half = if self.caps.is_powervr() {
+            [1, 1]
+        } else {
+            [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)]
+        };
         let half_float = |label: &str, format: wgpu::TextureFormat| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -6342,11 +6458,13 @@ impl Renderer {
         let lod_k = lod_px / focal;
         let draw_distance = frame.quality.map_or(f32::INFINITY, |p| p.distance());
 
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear_for_frame();
         static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
         if occlusion_enabled {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
-            let mut dyn_occluders: Vec<crate::occlusion::OccluderBox> = Vec::new();
+            let dyn_occluders = &mut scratch.dyn_occluders;
             for r in &self.dyn_occluders {
                 let Some(item) = self.items.get(r) else { continue };
                 for d in &item.draws {
@@ -6385,7 +6503,7 @@ impl Renderer {
                 &self.st.occluders,
                 &self.st.occluder_cells,
                 |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
-                &dyn_occluders,
+                dyn_occluders,
             );
         } else {
             self.occlusion.build(frame.cull_view_proj, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
@@ -6393,7 +6511,8 @@ impl Renderer {
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
         // Static batches: frustum + occlusion test per cell, then trim the smallest parts.
-        let mut static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)> = Vec::with_capacity(self.st.batches.len());
+        let static_ranges = &mut scratch.static_ranges;
+        static_ranges.reserve(self.st.batches.len().saturating_sub(static_ranges.capacity()));
         let mut push_range = |pass, key, start, end| {
             let lod = scene_lod(key, &self.st.raw[start as usize..end as usize]);
             match static_ranges.last_mut() {
@@ -6479,17 +6598,19 @@ impl Renderer {
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
         // Per-frame items: moving, new and see-through parts.
         let dyn_hint = self.per_frame.len();
-        let mut dyn_opaque: Vec<((usize, usize), InstanceRaw)> = Vec::with_capacity(dyn_hint);
-        let mut dyn_cutout: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut dyn_decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut blended: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::with_capacity(dyn_hint / 4);
+        let dyn_opaque = &mut scratch.dyn_opaque;
+        dyn_opaque.reserve(dyn_hint.saturating_sub(dyn_opaque.capacity()));
+        let dyn_cutout = &mut scratch.dyn_cutout;
+        let dyn_decal = &mut scratch.dyn_decal;
+        let blended = &mut scratch.blended;
+        blended.reserve((dyn_hint / 4).saturating_sub(blended.capacity()));
         // Decals / Textures on a solid (or invisible) host: part of the
         // surface, so drawn with the opaque scene, before terrain water and
         // glass read it. Studio's water covers a hull's Textures below the
         // waterline (Pirate Island's Cutter); after the water they showed
         // through it. Decals on see-through hosts stay sorted with them.
-        let mut surface_decals: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        let mut water: Vec<((usize, usize), InstanceRaw)> = Vec::new();
+        let surface_decals = &mut scratch.surface_decals;
+        let water = &mut scratch.water;
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
@@ -6587,14 +6708,14 @@ impl Renderer {
         let r_scope = rustudio_core::bench::scope("r_sort_upload");
         // (stable sorts of indices: the same order as sorting the 144-byte
         // instances in place, without moving them around)
-        sort_stable_by(&mut dyn_opaque, |a, b| a.0.cmp(&b.0));
-        sort_stable_by(&mut dyn_cutout, |a, b| a.0.cmp(&b.0));
-        sort_stable_by(&mut dyn_decal, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_opaque, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_cutout, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_decal, |a, b| a.0.cmp(&b.0));
         // Glass samples the opaque scene and must precede other transparents.
         // Preserve the existing back-to-front distance order within each group.
-        sort_stable_by(&mut blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
+        sort_stable_by(blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
         // Back to front; equal distances keep source order (stable sort).
-        sort_stable_by(&mut surface_decals, |a, b| b.0.total_cmp(&a.0));
+        sort_stable_by(surface_decals, |a, b| b.0.total_cmp(&a.0));
         for d in frame.overlay.iter().filter(|d| shows(d)) {
             if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
                 see_bounds.set_full();
@@ -6602,12 +6723,14 @@ impl Renderer {
             see_bounds.add_sphere(d.xf.pos, radius_of(d));
         }
         let see_rects = see_bounds.rects();
-        let overlay: Vec<((usize, usize), InstanceRaw)> = frame
-            .overlay
-            .iter()
-            .filter(|d| shows(d))
-            .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0)))
-            .collect();
+        let overlay = &mut scratch.overlay;
+        overlay.extend(
+            frame
+                .overlay
+                .iter()
+                .filter(|d| shows(d))
+                .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0))),
+        );
         let raw_total = dyn_opaque.len()
             + dyn_cutout.len()
             + dyn_decal.len()
@@ -6615,7 +6738,8 @@ impl Renderer {
             + blended.len()
             + overlay.len()
             + water.len();
-        let mut raw: Vec<InstanceRaw> = Vec::with_capacity(raw_total);
+        let raw = &mut scratch.raw;
+        raw.reserve(raw_total.saturating_sub(raw.capacity()));
         raw.extend(dyn_opaque.iter().map(|e| e.1));
         raw.extend(dyn_cutout.iter().map(|e| e.1));
         raw.extend(dyn_decal.iter().map(|e| e.1));
@@ -6632,13 +6756,12 @@ impl Renderer {
             );
         }
         if !raw.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&raw));
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(raw));
         }
         // Runs of equal keys in a per-frame list → (key, start, end) in `raw`.
-        let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>,
-                    base: u32|
-         -> Vec<((usize, usize), u32, u32)> {
-            let mut out: Vec<((usize, usize), u32, u32)> = Vec::new();
+        let fill_runs = |out: &mut Vec<((usize, usize), u32, u32)>,
+                         keys: &mut dyn Iterator<Item = (usize, usize)>,
+                         base: u32| {
             for (i, k) in keys.enumerate() {
                 let at = base + i as u32;
                 match out.last_mut() {
@@ -6646,25 +6769,31 @@ impl Renderer {
                     _ => out.push((k, at, at + 1)),
                 }
             }
-            out
         };
         let mut base = 0u32;
-        let opaque_runs = runs(&mut dyn_opaque.iter().map(|e| e.0), base);
+        fill_runs(&mut scratch.opaque_runs, &mut dyn_opaque.iter().map(|e| e.0), base);
         base += dyn_opaque.len() as u32;
-        let cutout_runs = runs(&mut dyn_cutout.iter().map(|e| e.0), base);
+        fill_runs(&mut scratch.cutout_runs, &mut dyn_cutout.iter().map(|e| e.0), base);
         base += dyn_cutout.len() as u32;
-        let decal_runs = runs(&mut dyn_decal.iter().map(|e| e.0), base);
+        fill_runs(&mut scratch.decal_runs, &mut dyn_decal.iter().map(|e| e.0), base);
         base += dyn_decal.len() as u32;
-        let surface_decal_runs = runs(&mut surface_decals.iter().map(|e| e.1), base);
+        fill_runs(&mut scratch.surface_decal_runs, &mut surface_decals.iter().map(|e| e.1), base);
         base += surface_decals.len() as u32;
         let glass_count = blended.iter().take_while(|e| (e.2.extra[0] as u32 & 7) == 3).count();
         let glass_end = base + glass_count as u32;
-        let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
-        blend_runs.extend(runs(&mut blended[glass_count..].iter().map(|e| e.1), glass_end));
+        fill_runs(&mut scratch.blend_runs, &mut blended[..glass_count].iter().map(|e| e.1), base);
+        fill_runs(&mut scratch.blend_runs, &mut blended[glass_count..].iter().map(|e| e.1), glass_end);
         base += blended.len() as u32;
-        let overlay_runs = runs(&mut overlay.iter().map(|e| e.0), base);
+        fill_runs(&mut scratch.overlay_runs, &mut overlay.iter().map(|e| e.0), base);
         base += overlay.len() as u32;
-        let water_runs = runs(&mut water.iter().map(|e| e.0), base);
+        fill_runs(&mut scratch.water_runs, &mut water.iter().map(|e| e.0), base);
+        let opaque_runs = scratch.opaque_runs.as_slice();
+        let cutout_runs = scratch.cutout_runs.as_slice();
+        let decal_runs = scratch.decal_runs.as_slice();
+        let surface_decal_runs = scratch.surface_decal_runs.as_slice();
+        let blend_runs = scratch.blend_runs.as_slice();
+        let overlay_runs = scratch.overlay_runs.as_slice();
+        let water_runs = scratch.water_runs.as_slice();
         stats.items = self.items.len();
         stats.static_instances = self.st.raw.len() - self.st.hidden;
         stats.batches = self.st.batches.len();
@@ -6728,8 +6857,14 @@ impl Renderer {
             [false; crate::sun_shadow::CASCADES]
         };
 
-        let target = self.target.as_ref()?;
-        let viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let Some(target) = self.target.as_ref() else {
+            self.scratch = scratch;
+            return None;
+        };
+        let Some(viewport) = self.pipelines[sample_slot(samples)].as_ref() else {
+            self.scratch = scratch;
+            return None;
+        };
         // (the probe's faces draw with the probe_samples set: below)
         let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
         let cloud_slot = sample_slot(samples);
@@ -6766,8 +6901,10 @@ impl Renderer {
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
             let sp = frustum(cascade.caster_view_proj());
-            let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
-            let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
+            let shadow_ranges = &mut scratch.shadow_ranges;
+            shadow_ranges.clear();
+            let shadow_cutout_ranges = &mut scratch.shadow_cutout_ranges;
+            shadow_cutout_ranges.clear();
             // Small casters are trimmed by their distance from the camera. At
             // Shading detail Low, cascades 1..3 measure it from their own
             // (snapped) centre instead, so their static casters stay the same
@@ -6784,7 +6921,7 @@ impl Renderer {
                 if n == 0 {
                     continue;
                 }
-                let dst = if b.pass == Pass::Cutout { &mut shadow_cutout_ranges } else { &mut shadow_ranges };
+                let dst = if b.pass == Pass::Cutout { &mut *shadow_cutout_ranges } else { &mut *shadow_ranges };
                 match dst.last_mut() {
                     Some(last) if last.0 == b.key && last.2 == b.start => last.2 = b.start + n,
                     _ => dst.push((b.key, b.start, b.start + n)),
@@ -7012,7 +7149,7 @@ impl Renderer {
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &opaque_runs {
+                for r in opaque_runs {
                     cast(pass, r.0, r.1..r.2);
                 }
                 if ci > 0 && SunCache::on() && !shadow_cutout_ranges.is_empty() {
@@ -7343,11 +7480,11 @@ impl Renderer {
                             draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
                         }
                         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                        for r in &opaque_runs {
+                        for r in opaque_runs {
                             pass.set_pipeline(if self.culls_back(r.0.0) { &pv.opaque } else { &pv.opaque_two_sided });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
-                        for r in &cutout_runs {
+                        for r in cutout_runs {
                             pass.set_pipeline(if self.culls_back(r.0.0) { &pv.cutout } else { &pv.cutout_two_sided });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
@@ -7407,7 +7544,7 @@ impl Renderer {
                 unbind();
                 pass.set_pipeline(&pipes.transparent);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &surface_decal_runs {
+                for r in surface_decal_runs {
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                 }
                 pass.set_bind_group(1, &self.textures[0], &[]);
@@ -7430,7 +7567,7 @@ impl Renderer {
                     draw(pass, r.1, r.2..r.3, r.4, calls);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &cutout_runs {
+                for r in cutout_runs {
                     pass.set_pipeline(if self.culls_back(r.0 .0) {
                         &pipes.transparent_culled
                     } else {
@@ -7451,10 +7588,10 @@ impl Renderer {
                 draw(pass, r.1, r.2..r.3, r.4, calls);
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-            for r in &decal_runs {
+            for r in decal_runs {
                 draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
             }
-            for r in &blend_runs {
+            for r in blend_runs {
                 pass.set_pipeline(if r.1 < glass_end {
                     if self.culls_back(r.0 .0) { &pipes.glass_culled } else { &pipes.glass }
                 } else if self.culls_back(r.0 .0) {
@@ -7466,7 +7603,7 @@ impl Renderer {
             }
             if !overlay_runs.is_empty() {
                 pass.set_pipeline(&pipes.overlay);
-                for r in &overlay_runs {
+                for r in overlay_runs {
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                 }
             }
@@ -7634,7 +7771,7 @@ impl Renderer {
                 draw(&mut pass, r.1, r.2..r.3, r.4, &mut calls);
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-            for r in &opaque_runs {
+            for r in opaque_runs {
                 pass.set_pipeline(opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]));
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
@@ -7798,7 +7935,7 @@ impl Renderer {
                     draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &cutout_runs {
+                for r in cutout_runs {
                     pass.set_pipeline(if self.culls_back(r.0 .0) {
                         &viewport.decal_depth_culled
                     } else {
@@ -7813,10 +7950,10 @@ impl Renderer {
             if !surface_decal_runs.is_empty() || has_blend_decals {
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 pass.set_pipeline(&viewport.decal_depth);
-                for r in &surface_decal_runs {
+                for r in surface_decal_runs {
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
-                for r in &blend_runs {
+                for r in blend_runs {
                     if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
                         pass.set_pipeline(if self.culls_back(r.0.0) {
                             &viewport.decal_depth_culled
@@ -7890,7 +8027,7 @@ impl Renderer {
                 pass.set_bind_group(2, &target.water_bg, &[]);
                 unbind();
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &water_runs {
+                for r in water_runs {
                     draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
                 }
             }
@@ -8006,6 +8143,7 @@ impl Renderer {
             c.after_submit();
         }
         self.stats = stats;
+        self.scratch = scratch;
         rustudio_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
         draw_top::end_frame();
         self.texture_id
@@ -8840,6 +8978,7 @@ impl Renderer {
         self.vf = vf::Layers::default();
         self.world_gui = [None, None, None];
         self.pool.evict_empty_trailing();
+        self.scratch.shrink();
         let _ = rs.device.poll(wgpu::PollType::Poll);
     }
 
@@ -8888,6 +9027,7 @@ impl Renderer {
         self.world_gui = [None, None, None];
         self.sun_cache.slots = [None, None, None, None];
         self.mesh_gen = self.mesh_gen.wrapping_add(1);
+        self.scratch.shrink();
         crate::skin::clear_caches();
         crate::hsr::clear_caches();
         crate::wrap::clear_caches();

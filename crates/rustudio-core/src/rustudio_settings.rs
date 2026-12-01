@@ -853,6 +853,7 @@ pub fn classic_death_sound_use() -> bool {
 pub fn update_check() -> bool {
     env("RUSTUDIO_UI_SHOTS").is_none()
         && resolve_off_switch(env("RUSTUDIO_NO_UPDATE_CHECK").is_some(), saved("update_check").as_ref(), true)
+        && studio_flag("Studio", "AutoUpdateEnabled", true)
 }
 
 pub fn local_assets() -> Option<PathBuf> {
@@ -1066,7 +1067,7 @@ pub fn overridden_by(o: &Opt) -> Option<&'static str> {
 
 /// Options read once at startup (or when a place opens): changing one shows
 /// "Restart" beside its label until the app restarts.
-const RESTART_KEYS: &[&str] = &["present", "builtin_plugins"];
+const RESTART_KEYS: &[&str] = &["graphics_api", "present", "builtin_plugins"];
 
 static FIRST_SHOWN: std::sync::Mutex<Option<std::collections::HashMap<&'static str, String>>> =
     std::sync::Mutex::new(None);

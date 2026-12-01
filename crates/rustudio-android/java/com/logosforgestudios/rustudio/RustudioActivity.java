@@ -87,7 +87,9 @@ public class RustudioActivity extends NativeActivity {
     private final java.util.HashSet<Integer> activeShortcutKeys = new java.util.HashSet<Integer>();
     private View captureView = null;
     private boolean pointerCaptureListenerInstalled = false;
+    private boolean pointerCaptured = false;
     private boolean hardwareMouseActive = false;
+    private ColorDrawable darkBgDrawable = null;
     private InputManager inputManager = null;
     private InputManager.InputDeviceListener inputDeviceListener = null;
     private boolean imeOpen = false;
@@ -136,7 +138,10 @@ public class RustudioActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT >= 30) {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         }
-        w.setBackgroundDrawable(new ColorDrawable(darkBg));
+        if (darkBgDrawable == null) {
+            darkBgDrawable = new ColorDrawable(darkBg);
+        }
+        w.setBackgroundDrawable(darkBgDrawable);
         w.setStatusBarColor(Color.TRANSPARENT);
         w.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -423,6 +428,7 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onPointerCaptureChanged(boolean hasCapture) {
         super.onPointerCaptureChanged(hasCapture);
+        pointerCaptured = hasCapture;
         lastUncapturedMouseX = Float.NaN;
         lastUncapturedMouseY = Float.NaN;
         lastTouchpadX = Float.NaN;
@@ -677,8 +683,16 @@ public class RustudioActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         installJvmCrashHandler();
-        harvestHistoricalExitReasons();
-        applyDarkFullscreenWindow();
+        // Run ApplicationExitInfo + MediaStore crash harvesting on a low-priority
+        // background thread so cold startup never blocks the UI thread on eMMC/IPC I/O.
+        Thread exitHarvester = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                harvestHistoricalExitReasons();
+            }
+        }, "rustudio-exit-harvester");
+        exitHarvester.setPriority(Thread.MIN_PRIORITY);
+        exitHarvester.start();
         super.onCreate(savedInstanceState);
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
@@ -854,7 +868,7 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
             nativeOnTrimMemory(level);
         }
     }
@@ -1349,7 +1363,7 @@ public class RustudioActivity extends NativeActivity {
                 forwardUncapturedMouseEvent(ev);
             }
             return true;
-        } else if (isRealFingerTouchEvent(ev)) {
+        } else if ((hardwareMouseActive || pointerCaptured) && isRealFingerTouchEvent(ev)) {
             releaseHardwareMouseCapture(true);
         }
         return super.dispatchTouchEvent(ev);

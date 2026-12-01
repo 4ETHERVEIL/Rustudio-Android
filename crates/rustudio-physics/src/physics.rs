@@ -3960,7 +3960,12 @@ impl Physics {
         // than four steps for the next. The worker and inline paths use
         // the same frame budget, including the opening fractional tick.
         let max_steps = self.throttle.max_world_steps();
-        let wanted = self.accum + dt.max(0.0);
+        let clamped_dt = if self.realtime {
+            dt.clamp(0.0, mech::MAX_FRAME_DT)
+        } else {
+            dt.max(0.0)
+        };
+        let wanted = self.accum + clamped_dt;
         self.accum = wanted.min(h * (max_steps as f32 + mech::PHYSICS_CARRY_MAX_STEPS));
         let owed = ((wanted - self.accum) * 60.0) as u32;
         let jsc = rustudio_core::bench::scope("ph_joints");
@@ -4160,11 +4165,21 @@ impl Physics {
             sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
         }
         let mut hurried_frames = 0u64;
+        // Wall-clock budget for real-time adaptive frames: always execute at least
+        // one 240 Hz tick so simulation never stalls, then yield and drop excess
+        // accumulator backlog if a low-end CPU exceeds the per-frame physics budget.
+        let batch_start = std::time::Instant::now();
+        let wall_budget = std::time::Duration::from_millis(if cfg!(target_os = "android") { 28 } else { 40 });
         // The environmental throttle decides per 60 Hz frame (a group of
         // maxLevel ticks); an unthrottled frame's wall time feeds its level
         // (its ticks may span two batches).
-        for _ in 0..max_steps {
+        for step_idx in 0..max_steps {
             if self.accum <= due {
+                break;
+            }
+            if frame.adaptive && step_idx >= 1 && batch_start.elapsed() >= wall_budget {
+                self.accum = self.accum.min(h * mech::PHYSICS_CARRY_MAX_STEPS);
+                rustudio_core::bench::add("physics_wall_budget_cut", 0.0, 1);
                 break;
             }
             let tick_start = std::time::Instant::now();
@@ -4256,7 +4271,7 @@ impl Physics {
             if hurried_frames > 0 {
                 rustudio_core::bench::add("physics_hurried_frames", 0.0, hurried_frames);
             }
-            self.catch_up_environment(doc, doc_id, h);
+            self.catch_up_environment(doc, doc_id, h, frame.adaptive, batch_start, wall_budget);
         }
     }
 
@@ -4264,7 +4279,15 @@ impl Physics {
     /// a frame wants the world (`PhysicsJob::hurry`). Each runs at the phase the
     /// environment left off at, with the Humanoid assemblies and the client's stand-ins
     /// held still: they are already at the newer time.
-    fn catch_up_environment(&mut self, doc: Option<&Document>, doc_id: u64, h: f32) {
+    fn catch_up_environment(
+        &mut self,
+        doc: Option<&Document>,
+        doc_id: u64,
+        h: f32,
+        adaptive: bool,
+        batch_start: std::time::Instant,
+        wall_budget: std::time::Duration,
+    ) {
         if self.env_owed == 0 {
             return;
         }
@@ -4273,16 +4296,28 @@ impl Physics {
             self.env_owed = 0;
             return;
         }
+        if adaptive && batch_start.elapsed() >= wall_budget {
+            return;
+        }
         let Some(sv) = self.studio.as_mut() else { return };
         let saved = std::mem::take(&mut sv.throttle_exempt);
         let was_throttled = std::mem::replace(&mut sv.throttled, false);
         sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
         sv.throttle_exempt.extend(self.link.proxy_bodies());
         let mut ticks = 0u64;
+        // Cap per-frame environment catch-up so a slow frame cannot cascade into
+        // 16 extra world steps on top of the main physics batch.
+        const MAX_CATCHUP_TICKS_PER_FRAME: u64 = 4;
         // The floor: after ENV_STARVE_MAX frames without a tick the environment takes one
         // frame's worth even when hurried.
         let floor = if self.env_starved >= ENV_STARVE_MAX { 4 } else { 0 };
-        while self.env_owed > 0 && (ticks < floor || !self.hurry.load(std::sync::atomic::Ordering::Relaxed)) {
+        while self.env_owed > 0
+            && ticks < MAX_CATCHUP_TICKS_PER_FRAME
+            && (ticks < floor || !self.hurry.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            if adaptive && ticks > 0 && batch_start.elapsed() >= wall_budget {
+                break;
+            }
             let phase = ((4 - self.env_owed % 4) % 4) as u8;
             if let Some(sv) = self.studio.as_mut() {
                 sv.env_phase = Some(phase);
@@ -7182,4 +7217,34 @@ fn same_bits(a: &rbx_dom_weak::types::CFrame, b: &rbx_dom_weak::types::CFrame) -
         [p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z].map(f32::to_bits)
     };
     f(a) == f(b)
+}
+
+
+#[cfg(test)]
+mod spiral_of_death_tests {
+    use super::*;
+
+    #[test]
+    fn realtime_step_clamps_huge_frame_spike_to_prevent_spiral_of_death() {
+        let mut doc = Document::new_place();
+        let mut physics = Physics::new(&mut doc);
+        physics.set_realtime(true);
+        // Simulate a 3-second stall frame on a low-end phone.
+        let _ = physics.step(&mut doc, 3.0);
+        // At 240 Hz, MAX_PHYSICS_STEPS is 12; a 3.0 s spike must never run
+        // 720 steps or leave seconds of backlog in `accum`.
+        assert!(
+            physics.steps <= mech::MAX_PHYSICS_STEPS as u64,
+            "ran {} steps on a single 3s spike (max {})",
+            physics.steps,
+            mech::MAX_PHYSICS_STEPS
+        );
+        let max_carry_s = (mech::PHYSICS_CARRY_MAX_STEPS + 1.0) / mech::PHYSICS_HZ;
+        assert!(
+            physics.accum <= max_carry_s,
+            "excess backlog left in accumulator: {} s > {} s",
+            physics.accum,
+            max_carry_s
+        );
+    }
 }

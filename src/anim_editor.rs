@@ -722,18 +722,31 @@ fn strip_rig_prefix_key(s: &str) -> String {
     if let Some((_, tail)) = t.rsplit_once('|') {
         t = tail;
     }
-    for prefix in [
-        "DEF-",
-        "ORG-",
-        "MCH-",
-        "mixamorig_",
-        "mixamorig",
-        "ValveBiped.Bip01_",
-        "Bip01_",
-    ] {
-        if let Some(rest) = t.strip_prefix(prefix) {
-            t = rest;
-            break;
+    if let Some((_, tail)) = t.rsplit_once('/') {
+        t = tail;
+    }
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mixamorig") {
+        let skip = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'_' || *b == b'-')
+            .count();
+        let offset = "mixamorig".len() + skip;
+        if offset < t.len() {
+            t = &t[offset..];
+        }
+    } else {
+        for prefix in [
+            "def-",
+            "org-",
+            "mch-",
+            "valvebiped.bip01_",
+            "bip01_",
+        ] {
+            if lower.starts_with(prefix) && prefix.len() < t.len() {
+                t = &t[prefix.len()..];
+                break;
+            }
         }
     }
     normalize_joint_key(t)
@@ -1915,10 +1928,27 @@ impl Editor {
             return;
         }
         self.ensure_pose_snapshot(rig_r);
+        let safe_xf = Xform {
+            pos: if xf.pos.is_finite() { xf.pos } else { Vec3::ZERO },
+            rot: Mat3::from_quat(safe_quat_from_mat3(&xf.rot)),
+        };
+        let safe_cf = safe_xf.to_cframe();
         self.game
             .doc
-            .set_prop_live(motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+            .set_prop_live(motor, ustr("Transform"), Variant::CFrame(safe_cf));
         if self.game.doc.class_of(motor).as_deref() == Some("Bone") {
+            if let Some(bname) = self.game.doc.dom.get_by_ref(motor).map(|i| i.name.clone()) {
+                let siblings: Vec<Ref> = rig_joints(&self.game.doc, rig_r)
+                    .into_iter()
+                    .filter(|j| j.is_bone && j.motor != motor && j.part1_name == bname)
+                    .map(|j| j.motor)
+                    .collect();
+                for sb in siblings {
+                    self.game
+                        .doc
+                        .set_prop_live(sb, ustr("Transform"), Variant::CFrame(safe_cf));
+                }
+            }
             return;
         }
         let rig = Rig::read(&self.game.doc, rig_r);
@@ -2121,9 +2151,13 @@ impl Editor {
                         rot: Mat3::IDENTITY,
                     })
             };
+            let safe_xf = Xform {
+                pos: if xf.pos.is_finite() { xf.pos } else { Vec3::ZERO },
+                rot: Mat3::from_quat(safe_quat_from_mat3(&xf.rot)),
+            };
             self.game
                 .doc
-                .set_prop_live(bone_r, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+                .set_prop_live(bone_r, ustr("Transform"), Variant::CFrame(safe_xf.to_cframe()));
         }
     }
 
@@ -6800,5 +6834,66 @@ mod tests {
         // Ping-pong without loop stops cleanly at 0.0
         let (t, rev, playing) = advance_playback_time(0.1, 0.25, 1.0, 1.0, false, true, true);
         assert!((t - 0.0).abs() < 1e-4 && !rev && !playing);
+    }
+
+    #[test]
+    fn bone_alias_lookup_and_evaluation_preserves_rest_cframe() {
+        let mut evaluated: HashMap<String, Xform> = HashMap::new();
+        let rot45 = Xform::from_orientation_deg(Vec3::new(0.1, 0.2, 0.3), Vec3::new(0.0, 45.0, 0.0));
+        evaluated.insert("mixamorig1:Hips".to_string(), rot45);
+        evaluated.insert("Armature|Spine".to_string(), rot45);
+        evaluated.insert("Armature/Head".to_string(), rot45);
+        evaluated.insert("DEF-thigh.L".to_string(), rot45);
+
+        assert!(lookup_joint_value(&evaluated, "Hips", None).is_some());
+        assert!(lookup_joint_value(&evaluated, "MixamoRig_Hips", None).is_some());
+        assert!(lookup_joint_value(&evaluated, "Spine", None).is_some());
+        assert!(lookup_joint_value(&evaluated, "Head", None).is_some());
+        assert!(lookup_joint_value(&evaluated, "thigh.L", None).is_some());
+
+        // Verify Bone rig discovery + KeyframeSequence evaluation writes only Bone.Transform
+        // and leaves Bone.CFrame rest pose completely intact.
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.dom.insert(root, InstanceBuilder::new("Workspace"));
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("GrannyMesh"));
+        let mp = doc.dom.insert(rig, InstanceBuilder::new("MeshPart").with_name("GrannyBody"));
+        let rest_cf = Xform::from_orientation_deg(Vec3::new(0.0, 1.5, 0.0), Vec3::new(90.0, 0.0, 0.0)).to_cframe();
+        let bone = doc.dom.insert(
+            mp,
+            InstanceBuilder::new("Bone")
+                .with_name("Hips")
+                .with_property("CFrame", Variant::CFrame(rest_cf)),
+        );
+        let kfs = doc.dom.insert(rig, InstanceBuilder::new("KeyframeSequence").with_name("Walk"));
+        let kf0 = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.0)));
+        let pose_cf = rot45.to_cframe();
+        doc.dom.insert(
+            kf0,
+            InstanceBuilder::new("Pose")
+                .with_name("mixamorig:Hips")
+                .with_property("CFrame", Variant::CFrame(pose_cf))
+                .with_property("Weight", Variant::Float32(1.0)),
+        );
+
+        let joints = rig_joints(&doc, rig);
+        assert_eq!(joints.len(), 1);
+        assert!(joints[0].is_bone && joints[0].motor == bone);
+        let kfs_data = read_keyframes(&doc, kfs);
+        let eval = evaluate_clip(&kfs_data, 0.0);
+        let resolved = lookup_joint_value(&eval, &joints[0].part1_name, None).copied().unwrap();
+        doc.set_prop_live(bone, ustr("Transform"), Variant::CFrame(resolved.to_cframe()));
+
+        // Bone.CFrame must be untouched; Bone.Transform must equal resolved pose.
+        let Some(Variant::CFrame(cf_after)) = doc.prop(bone, "CFrame") else {
+            panic!("missing Bone.CFrame");
+        };
+        let Some(Variant::CFrame(tr_after)) = doc.prop(bone, "Transform") else {
+            panic!("missing Bone.Transform");
+        };
+        assert!((cf_after.position.y - 1.5).abs() < 1e-4);
+        assert!((tr_after.position.x - 0.1).abs() < 1e-4);
+        assert!((tr_after.position.y - 0.2).abs() < 1e-4);
+        assert!((tr_after.position.z - 0.3).abs() < 1e-4);
     }
 }

@@ -747,8 +747,10 @@ impl Editor {
         let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::TEXT).size().x);
         let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - 10.0);
         let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+        let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
         let touch_mode = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
-        let row_hot = (ui.rect_contains_pointer(rect) || (touch_mode && selected))
+        let row_hot = show_plus
+            && (ui.rect_contains_pointer(rect) || (touch_mode && selected))
             && !egui::DragAndDrop::has_any_payload(ui.ctx());
         let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
         if let Some(p) = &plus {
@@ -873,7 +875,30 @@ impl Editor {
                 actions.push(RowAction::Action("paste_into"));
                 ui.close();
             }
-            ui.add_enabled_ui(false, |ui| ui.menu_button("Copy As", |_| {}));
+            ui.menu_button("Copy As", |ui| {
+                if item(ui, "Copy Name", true) {
+                    ui.ctx().copy_text(name.clone());
+                    actions.push(RowAction::Notify(format!("Copied Name: {name}")));
+                    ui.close();
+                }
+                if item(ui, "Copy Full Name", true) {
+                    let full = format_full_name(&self.game.doc, r);
+                    ui.ctx().copy_text(full.clone());
+                    actions.push(RowAction::Notify(format!("Copied Full Name: {full}")));
+                    ui.close();
+                }
+                if item(ui, "Copy Luau Path", true) {
+                    let luau = format_luau_path(&self.game.doc, r);
+                    ui.ctx().copy_text(luau.clone());
+                    actions.push(RowAction::Notify(format!("Copied Luau Path: {luau}")));
+                    ui.close();
+                }
+                if item(ui, "Copy ClassName", true) {
+                    ui.ctx().copy_text(class.clone());
+                    actions.push(RowAction::Notify(format!("Copied ClassName: {class}")));
+                    ui.close();
+                }
+            });
             ui.separator();
             if item(ui, "Duplicate", true) {
                 actions.push(RowAction::Action("duplicate"));
@@ -900,7 +925,27 @@ impl Editor {
                 actions.push(RowAction::Action("ungroup"));
                 ui.close();
             }
-            ui.add_enabled_ui(false, |ui| ui.menu_button("Solid Modeling", |_| {}));
+            let can_union = self.can_csg_combine();
+            let can_negate = self.can_csg_negate();
+            let can_separate = self.can_csg_separate();
+            ui.menu_button("Solid Modeling", |ui| {
+                if item(ui, "Union", can_union) {
+                    actions.push(RowAction::CsgUnion);
+                    ui.close();
+                }
+                if item(ui, "Intersect", can_union) {
+                    actions.push(RowAction::CsgIntersect);
+                    ui.close();
+                }
+                if item(ui, "Negate", can_negate) {
+                    actions.push(RowAction::CsgNegate);
+                    ui.close();
+                }
+                if item(ui, "Separate", can_separate) {
+                    actions.push(RowAction::CsgSeparate);
+                    ui.close();
+                }
+            });
             ui.menu_button("Insert", |ui| {
                 if item(ui, "Insert Part", true) {
                     actions.push(RowAction::Insert("Part", r));
@@ -924,15 +969,21 @@ impl Editor {
                     actions.push(RowAction::SelectChildren(r));
                     ui.close();
                 }
+                if item(ui, "Expand All", has_children) {
+                    actions.push(RowAction::ExpandAll(r));
+                    ui.close();
+                }
+                if item(ui, "Collapse All", has_children) {
+                    actions.push(RowAction::CollapseAll(r));
+                    ui.close();
+                }
             });
             ui.separator();
             if item(ui, "Zoom to", true) {
                 actions.push(RowAction::Action("focus"));
                 ui.close();
             }
-            item(ui, "Show Orientation Indicator", false);
             ui.separator();
-            item(ui, "Convert to Package", false);
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
@@ -1060,8 +1111,105 @@ impl Editor {
             RowAction::OpenScript(r) => {
                 self.open_script.push(r);
             }
+            RowAction::Notify(msg) => {
+                self.info(msg);
+            }
+            RowAction::ExpandAll(r) => {
+                let mut stack = vec![r];
+                while let Some(cur) = stack.pop() {
+                    if let Some(inst) = self.game.doc.dom.get_by_ref(cur) {
+                        if !inst.children().is_empty() {
+                            self.explorer.expanded.insert(cur);
+                            stack.extend_from_slice(inst.children());
+                        }
+                    }
+                }
+            }
+            RowAction::CollapseAll(r) => {
+                let mut stack = vec![r];
+                while let Some(cur) = stack.pop() {
+                    self.explorer.expanded.remove(&cur);
+                    if let Some(inst) = self.game.doc.dom.get_by_ref(cur) {
+                        stack.extend_from_slice(inst.children());
+                    }
+                }
+            }
+            RowAction::CsgUnion => self.csg_combine(false),
+            RowAction::CsgIntersect => self.csg_combine(true),
+            RowAction::CsgNegate => self.csg_negate(),
+            RowAction::CsgSeparate => self.csg_separate(),
         }
     }
+}
+
+/// Formats an instance's full dot-separated path (e.g. `game.Workspace.Model.Part`).
+pub fn format_full_name(doc: &Document, r: Ref) -> String {
+    let root = doc.dom.root_ref();
+    if r == root {
+        return "game".to_string();
+    }
+    let mut chain = Vec::new();
+    let mut cur = r;
+    let mut guard = 0;
+    while cur.is_some() && cur != root && guard < 256 {
+        let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+        chain.push(inst.name.as_str());
+        cur = inst.parent();
+        guard += 1;
+    }
+    chain.reverse();
+    if chain.is_empty() {
+        "game".to_string()
+    } else {
+        format!("game.{}", chain.join("."))
+    }
+}
+
+fn escape_luau_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats a valid Luau path expression to `r`
+/// (e.g. `game:GetService("Workspace"):WaitForChild("Model"):WaitForChild("Part")`).
+pub fn format_luau_path(doc: &Document, r: Ref) -> String {
+    let root = doc.dom.root_ref();
+    if r == root {
+        return "game".to_string();
+    }
+    let mut chain: Vec<(&str, &str)> = Vec::new();
+    let mut cur = r;
+    let mut guard = 0;
+    while cur.is_some() && cur != root && guard < 256 {
+        let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+        chain.push((inst.name.as_str(), inst.class.as_str()));
+        cur = inst.parent();
+        guard += 1;
+    }
+    chain.reverse();
+    if chain.is_empty() {
+        return "game".to_string();
+    }
+    let (first_name, first_class) = chain[0];
+    let mut out = if rustudio_core::doc::is_service(first_class) {
+        format!("game:GetService(\"{}\")", escape_luau_str(first_class))
+    } else {
+        format!("game:WaitForChild(\"{}\")", escape_luau_str(first_name))
+    };
+    for &(seg_name, _) in &chain[1..] {
+        out.push_str(&format!(":WaitForChild(\"{}\")", escape_luau_str(seg_name)));
+    }
+    out
 }
 
 enum RowAction {
@@ -1080,6 +1228,13 @@ enum RowAction {
     Action(&'static str),
     SelectChildren(Ref),
     OpenScript(Ref),
+    Notify(String),
+    ExpandAll(Ref),
+    CollapseAll(Ref),
+    CsgUnion,
+    CsgIntersect,
+    CsgNegate,
+    CsgSeparate,
 }
 
 #[cfg(test)]
@@ -1156,5 +1311,24 @@ mod tests {
         assert!(combined.contains(&enemy));
         assert!(!combined.contains(&wedge));
         assert!(!combined.contains(&folder));
+    }
+
+    #[test]
+    fn copy_as_full_name_and_luau_path() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("My Model"));
+        let part = doc.insert(model, InstanceBuilder::new("Part").with_name("Door \"A\""));
+
+        assert_eq!(format_full_name(&doc, doc.dom.root_ref()), "game");
+        assert_eq!(format_full_name(&doc, ws), "game.Workspace");
+        assert_eq!(format_full_name(&doc, part), r#"game.Workspace.My Model.Door "A""#);
+
+        assert_eq!(format_luau_path(&doc, doc.dom.root_ref()), "game");
+        assert_eq!(format_luau_path(&doc, ws), r#"game:GetService("Workspace")"#);
+        assert_eq!(
+            format_luau_path(&doc, part),
+            r#"game:GetService("Workspace"):WaitForChild("My Model"):WaitForChild("Door \"A\"")"#
+        );
     }
 }

@@ -331,7 +331,20 @@ impl Editor {
                     _ => "Open a Team Create place to see its live collaborators".into(),
                 };
                 if top_icon(ui, "users-group", theme::TEXT, true).on_hover_text(tc).clicked() {self.cloud.live_collaborators_open=true;}
-                top_icon(ui, "share", theme::TEXT, false).on_hover_text("Share: not in rustudio yet");
+                let share_tip = if self.game.doc.cloud.is_some() {
+                    "Copy Roblox Experience link"
+                } else {
+                    "Share / Collaborate"
+                };
+                if top_icon(ui, "share", theme::TEXT, true).on_hover_text(share_tip).clicked() {
+                    if let Some(cloud) = &self.game.doc.cloud {
+                        let url = format!("https://www.roblox.com/games/{}", cloud.place_id);
+                        ui.ctx().copy_text(url.clone());
+                        self.info(format!("Copied place link: {url}"));
+                    } else {
+                        self.cloud.live_collaborators_open = true;
+                    }
+                }
                 if ui.button("Collaborate").clicked() {self.cloud.live_collaborators_open=true;}
                 // (right to left: the MCP button sits left of Collaborate)
                 self.mcp_top_button(ui);
@@ -429,7 +442,8 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
-                    self.rb(ui, "photo", "Texture", "texture_tool", false, a);
+                    let tex = ["Texture", "Decal", "SurfaceAppearance"];
+                    self.class_menu_button(ui, "photo", "Texture", "texture_tool", &tex, a);
                     self.rb(ui, "box-multiple", "Group", "group", false, a);
                     let lock = self.action_state("lock").1 == Some(true);
                     self.rb(ui, "lock", "Lock", "lock", lock, a);
@@ -754,9 +768,46 @@ impl Editor {
     /// mechanical & mover constraints with their Studio PNG icons.
     fn constraint_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
         let (enabled, active) = self.action_state("constraint");
-        if !self.builtin_tools.plugins_enabled || !enabled {
-            let r = self.rb(ui, "link", "Constraint", "constraint", false, act);
-            self.ui_rects.insert("model.constraint", r);
+        let use_builtin = self.builtin_tools.plugins_enabled
+            && self.builtin_plugin_button("ConstraintTool", None, None).is_some();
+        if !use_builtin {
+            let resp = self.rb_icon(ui, "link", None, "Constraint", false, enabled);
+            self.ui_rects.insert("model.constraint", resp.rect);
+            let arrow = Rect::from_min_size(resp.rect.right_top() + Vec2::new(-13.0, 18.0), Vec2::splat(12.0));
+            rustudio_engine::ti::paint(ui.painter(), arrow, "chevron-down", theme::TEXT_DIM);
+            if !enabled {
+                resp.on_hover_text("Constraint: select one or more parts first");
+                return;
+            }
+            const NATIVE_CONSTRAINTS: &[(&str, &str)] = &[
+                ("WeldConstraint", "Weld"),
+                ("HingeConstraint", "Hinge"),
+                ("SpringConstraint", "Spring"),
+                ("RopeConstraint", "Rope"),
+                ("RodConstraint", "Rod"),
+                ("BallSocketConstraint", "Ball in Socket"),
+                ("PrismaticConstraint", "Prismatic"),
+                ("CylindricalConstraint", "Cylindrical"),
+                ("RigidConstraint", "Rigid"),
+                ("AlignPosition", "Align Position"),
+                ("AlignOrientation", "Align Orientation"),
+                ("LinearVelocity", "Linear Velocity"),
+                ("AngularVelocity", "Angular Velocity"),
+                ("VectorForce", "Vector Force"),
+                ("NoCollisionConstraint", "No Collision"),
+            ];
+            egui::Popup::menu(&resp)
+                .id(egui::Id::new(CONSTRAINT_MENU_ID))
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(168.0);
+                    for &(cls, label) in NATIVE_CONSTRAINTS {
+                        if ui.selectable_label(false, label).clicked() {
+                            *act = Some(format!("constraint:{cls}"));
+                            ui.close();
+                        }
+                    }
+                });
             return;
         }
         let active_icon = crate::plugin_host::builtin_lazy::CONSTRAINT_MENU_ITEMS

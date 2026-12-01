@@ -142,6 +142,7 @@ fn cframe_from_pos_quat(pos: Vec3, q: Quat) -> CFrame {
 pub(crate) struct GltfBone {
     pub(crate) name: String,
     pub(crate) parent: Option<usize>,
+    pub(crate) rest_local_pos: Vec3,
 }
 
 pub(crate) struct SimpleKeyframe {
@@ -290,7 +291,7 @@ impl QuatTrack {
     }
 }
 
-fn gltf_node_rest_tr(node: &serde_json::Value) -> (Vec3, Quat) {
+fn gltf_node_rest_trs(node: &serde_json::Value) -> (Vec3, Quat, Vec3) {
     if let Some(m) = node.get("matrix").and_then(|v| v.as_array()) {
         if m.len() == 16 {
             let mut arr = [0.0f32; 16];
@@ -305,14 +306,15 @@ fn gltf_node_rest_tr(node: &serde_json::Value) -> (Vec3, Quat) {
             }
             if ok {
                 let mat = Mat4::from_cols_array(&arr);
-                let (_, r, t) = mat.to_scale_rotation_translation();
+                let (s, r, t) = mat.to_scale_rotation_translation();
                 let t = if t.is_finite() { t } else { Vec3::ZERO };
                 let r = if r.is_finite() && r.length_squared() > 1e-12 {
                     r.normalize()
                 } else {
                     Quat::IDENTITY
                 };
-                return (t, r);
+                let s = if s.is_finite() { s } else { Vec3::ONE };
+                return (t, r, s);
             }
         }
     }
@@ -338,7 +340,111 @@ fn gltf_node_rest_tr(node: &serde_json::Value) -> (Vec3, Quat) {
         .filter(|q| q.is_finite() && q.length_squared() > 1e-12)
         .map(|q| q.normalize())
         .unwrap_or(Quat::IDENTITY);
-    (t, q)
+    let s = node
+        .get("scale")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 3)
+        .and_then(|a| Some(Vec3::new(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32)))
+        .filter(|v| v.is_finite())
+        .unwrap_or(Vec3::ONE);
+    (t, q, s)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RigidTr {
+    pos: Vec3,
+    rot: Quat,
+}
+
+impl RigidTr {
+    const IDENTITY: Self = Self { pos: Vec3::ZERO, rot: Quat::IDENTITY };
+
+    fn from_mat4(m: Mat4) -> Self {
+        let raw_pos = m.w_axis.truncate();
+        let pos = if raw_pos.is_finite() { raw_pos } else { Vec3::ZERO };
+        let x = m.x_axis.truncate().normalize_or_zero();
+        let y_raw = m.y_axis.truncate();
+        let y = (y_raw - x * y_raw.dot(x)).normalize_or_zero();
+        let rot = if x.length_squared() > 1e-6 && y.length_squared() > 1e-6 {
+            let z = x.cross(y);
+            let q = Quat::from_mat3(&Mat3::from_cols(x, y, z));
+            if q.is_finite() && q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        } else {
+            Quat::IDENTITY
+        };
+        Self { pos, rot }
+    }
+
+    fn inverse(self) -> Self {
+        let inv_r = self.rot.conjugate();
+        Self {
+            pos: -(inv_r * self.pos),
+            rot: inv_r,
+        }
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            pos: self.pos + self.rot * rhs.pos,
+            rot: (self.rot * rhs.rot).normalize(),
+        }
+    }
+}
+
+/// Computes the median scale ratio `rig_bone_len / anim_bone_len` across matching
+/// parent-child bones in `rig_ref`, so animations imported onto a scaled `Bone`
+/// rig (e.g. cm→studs or custom Import 3D scale) automatically match translation units.
+pub(crate) fn compute_rig_scale_ratio(
+    doc: &rustudio_core::doc::Document,
+    rig_ref: Ref,
+    anim_child_bones: &[(&str, Vec3)],
+) -> f32 {
+    let mut rig_bone_len: HashMap<String, f32> = HashMap::new();
+    for desc in doc.dom.descendants_of(rig_ref) {
+        if desc.class != "Bone" {
+            continue;
+        }
+        // Only measure child bones (parent is also a Bone) so root MeshPart center offsets don't skew the ratio.
+        let parent_is_bone = doc
+            .dom
+            .get_by_ref(desc.parent())
+            .is_some_and(|p| p.class == "Bone");
+        if !parent_is_bone {
+            continue;
+        }
+        if let Some(Variant::CFrame(cf)) = doc.prop(desc.referent(), "CFrame") {
+            let len = Vec3::new(cf.position.x, cf.position.y, cf.position.z).length();
+            if len.is_finite() && len > 1e-4 {
+                rig_bone_len.entry(desc.name.clone()).or_insert(len);
+            }
+        }
+    }
+    if rig_bone_len.is_empty() {
+        return 1.0;
+    }
+    let mut ratios: Vec<f32> = Vec::new();
+    for &(bname, rest_local_pos) in anim_child_bones {
+        let anim_len = rest_local_pos.length();
+        if !anim_len.is_finite() || anim_len <= 1e-4 {
+            continue;
+        }
+        if let Some(&rig_len) = rig_bone_len.get(bname) {
+            let r = rig_len / anim_len;
+            if r.is_finite() && r > 1e-4 && r < 1e4 {
+                ratios.push(r);
+            }
+        }
+    }
+    if ratios.is_empty() {
+        return 1.0;
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = ratios[ratios.len() / 2];
+    if (med - 1.0).abs() > 0.01 { med } else { 1.0 }
 }
 
 fn percent_decode_gltf(input: &str) -> String {
@@ -514,6 +620,7 @@ pub(crate) fn parse_gltf_animations(
             "SCALAR" => 1usize,
             "VEC3" => 3usize,
             "VEC4" => 4usize,
+            "MAT4" => 16usize,
             _ => return None,
         };
         let bv_idx = acc.get("bufferView")?.as_u64()? as usize;
@@ -569,18 +676,77 @@ pub(crate) fn parse_gltf_animations(
         Some(out)
     };
 
-    // Build parent map & rest local transforms across glTF nodes to preserve bone hierarchy
-    // and compute exact Roblox rest-pose deltas (rest_inv * animated_local).
+    // Build parent map, topological node order, & rest local TRS across glTF nodes
+    // so ancestor scales (e.g. Blender Armature 0.01x), non-bone animated parents,
+    // and skin inverseBindMatrices are all accounted for accurately.
     let mut node_parent: Vec<Option<usize>> = vec![None; nodes.len()];
-    let mut node_rest: Vec<(Vec3, Quat)> = Vec::with_capacity(nodes.len());
+    let mut node_rest: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(nodes.len());
     for (pi, node) in nodes.iter().enumerate() {
-        node_rest.push(gltf_node_rest_tr(node));
+        node_rest.push(gltf_node_rest_trs(node));
         if let Some(kids) = node.get("children").and_then(|c| c.as_array()) {
             for k in kids {
                 if let Some(ci) = k.as_u64().map(|v| v as usize) {
                     if ci < node_parent.len() && ci != pi && node_parent[ci].is_none() {
                         node_parent[ci] = Some(pi);
                     }
+                }
+            }
+        }
+    }
+
+    // Topological order of all glTF nodes (parents before children) for fast world-matrix evaluation.
+    let mut node_topo: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut node_vis: Vec<u8> = vec![0; nodes.len()];
+    fn visit_node_topo(ni: usize, parent: &[Option<usize>], vis: &mut [u8], out: &mut Vec<usize>) {
+        if vis[ni] != 0 {
+            return;
+        }
+        vis[ni] = 1;
+        if let Some(p) = parent[ni] {
+            if vis[p] == 0 {
+                visit_node_topo(p, parent, vis, out);
+            }
+        }
+        vis[ni] = 2;
+        out.push(ni);
+    }
+    for ni in 0..nodes.len() {
+        visit_node_topo(ni, &node_parent, &mut node_vis, &mut node_topo);
+    }
+
+    let mut world_rest: Vec<Mat4> = vec![Mat4::IDENTITY; nodes.len()];
+    for &ni in &node_topo {
+        let (t, r, s) = node_rest[ni];
+        let local = Mat4::from_scale_rotation_translation(s, r, t);
+        world_rest[ni] = match node_parent[ni] {
+            Some(p) => world_rest[p] * local,
+            None => local,
+        };
+    }
+
+    // Parse skins[*].inverseBindMatrices so bone rest frames match export_3d.rs's Bone.CFrame
+    // even when a GLB's default node pose differs from its skin bind pose.
+    let mut node_bind_world: HashMap<usize, Mat4> = HashMap::new();
+    if let Some(skins) = json.get("skins").and_then(|v| v.as_array()) {
+        for skin in skins {
+            let Some(joints) = skin.get("joints").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let Some(ibm_acc) = skin.get("inverseBindMatrices").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+                continue;
+            };
+            let Some(raw) = read_f32s(ibm_acc) else { continue };
+            for (ji, jv) in joints.iter().enumerate() {
+                let Some(ni) = jv.as_u64().map(|v| v as usize) else { continue };
+                let off = ji * 16;
+                if off + 16 > raw.len() {
+                    break;
+                }
+                let mut cols = [0.0f32; 16];
+                cols.copy_from_slice(&raw[off..off + 16]);
+                let ibm = Mat4::from_cols_array(&cols);
+                if ibm.is_finite() && ibm.determinant().abs() > 1e-12 {
+                    node_bind_world.entry(ni).or_insert_with(|| ibm.inverse());
                 }
             }
         }
@@ -624,8 +790,9 @@ pub(crate) fn parse_gltf_animations(
 
         let mut bone_name_to_raw: HashMap<String, usize> = HashMap::new();
         let mut raw_bones: Vec<(String, usize)> = Vec::new(); // (bone_name, glTF node_idx)
-        let mut trans_tracks: HashMap<usize, Vec3Track> = HashMap::new();
-        let mut rot_tracks: HashMap<usize, QuatTrack> = HashMap::new();
+        let mut trans_tracks: HashMap<usize, Vec3Track> = HashMap::new(); // keyed by glTF node_idx
+        let mut rot_tracks: HashMap<usize, QuatTrack> = HashMap::new();   // keyed by glTF node_idx
+        let mut scale_tracks: HashMap<usize, Vec3Track> = HashMap::new(); // keyed by glTF node_idx
         let mut time_buckets: std::collections::BTreeMap<i64, f32> = std::collections::BTreeMap::new();
 
         for ch in channels {
@@ -636,7 +803,7 @@ pub(crate) fn parse_gltf_animations(
                 continue;
             }
             let Some(path) = target.get("path").and_then(|v| v.as_str()) else { continue };
-            if path != "translation" && path != "rotation" {
+            if path != "translation" && path != "rotation" && path != "scale" {
                 continue;
             }
             let Some(sampler) = samplers.get(sampler_idx) else { continue };
@@ -652,15 +819,17 @@ pub(crate) fn parse_gltf_animations(
                 continue;
             }
 
-            let bone_name = node_bone_name(node_idx);
-            let raw_bone_idx = *bone_name_to_raw.entry(bone_name.clone()).or_insert_with(|| {
-                let idx = raw_bones.len();
-                raw_bones.push((bone_name.clone(), node_idx));
-                idx
-            });
+            if path == "translation" || path == "rotation" {
+                let bone_name = node_bone_name(node_idx);
+                bone_name_to_raw.entry(bone_name.clone()).or_insert_with(|| {
+                    let idx = raw_bones.len();
+                    raw_bones.push((bone_name, node_idx));
+                    idx
+                });
+            }
 
             let tuple_mult = if interp == GltfInterp::CubicSpline { 3usize } else { 1usize };
-            if path == "translation" {
+            if path == "translation" || path == "scale" {
                 let mut track_times = Vec::with_capacity(times.len());
                 let mut track_vals = Vec::with_capacity(times.len() * tuple_mult);
                 for (i, &t) in times.iter().enumerate() {
@@ -680,10 +849,12 @@ pub(crate) fn parse_gltf_animations(
                     }
                 }
                 if !track_times.is_empty() {
-                    trans_tracks.insert(
-                        raw_bone_idx,
-                        Vec3Track { interp, times: track_times, values: track_vals },
-                    );
+                    let tr = Vec3Track { interp, times: track_times, values: track_vals };
+                    if path == "translation" {
+                        trans_tracks.insert(node_idx, tr);
+                    } else {
+                        scale_tracks.insert(node_idx, tr);
+                    }
                 }
             } else if path == "rotation" {
                 let mut track_times = Vec::with_capacity(times.len());
@@ -706,7 +877,7 @@ pub(crate) fn parse_gltf_animations(
                 }
                 if !track_times.is_empty() {
                     rot_tracks.insert(
-                        raw_bone_idx,
+                        node_idx,
                         QuatTrack { interp, times: track_times, values: track_vals },
                     );
                 }
@@ -767,38 +938,67 @@ pub(crate) fn parse_gltf_animations(
         for (new_idx, &old_idx) in order.iter().enumerate() {
             old_to_new[old_idx] = new_idx;
         }
-        let bones: Vec<GltfBone> = order
+
+        let ordered_node_indices: Vec<usize> = order.iter().map(|&old_idx| raw_bones[old_idx].1).collect();
+        let rest_world_bones: Vec<RigidTr> = ordered_node_indices
             .iter()
-            .map(|&old_idx| {
-                let parent = raw_parent[old_idx]
-                    .map(|p| old_to_new[p])
-                    .filter(|&p_new| p_new < old_to_new[old_idx]);
-                GltfBone {
-                    name: raw_bones[old_idx].0.clone(),
-                    parent,
-                }
+            .map(|&ni| {
+                let m = node_bind_world
+                    .get(&ni)
+                    .copied()
+                    .unwrap_or_else(|| world_rest.get(ni).copied().unwrap_or(Mat4::IDENTITY));
+                RigidTr::from_mat4(m)
             })
             .collect();
 
-        // Sample every animated bone at the union of all keyframe timestamps, converting
-        // absolute glTF local TRS into Roblox rest-pose deltas: delta = rest_inv * anim.
+        let mut rest_local_bones: Vec<RigidTr> = Vec::with_capacity(order.len());
+        let mut bones: Vec<GltfBone> = Vec::with_capacity(order.len());
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            let parent = raw_parent[old_idx]
+                .map(|p| old_to_new[p])
+                .filter(|&p_new| p_new < new_idx);
+            let rest_local = match parent {
+                Some(p) => rest_world_bones[p].inverse().mul(rest_world_bones[new_idx]),
+                None => rest_world_bones[new_idx],
+            };
+            rest_local_bones.push(rest_local);
+            bones.push(GltfBone {
+                name: raw_bones[old_idx].0.clone(),
+                parent,
+                rest_local_pos: rest_local.pos,
+            });
+        }
+
+        // Sample every node in topological order at the union of all keyframe timestamps,
+        // folding ancestor scales & non-bone parent transforms into world space, then
+        // extracting exact Roblox rest-pose deltas: delta = rest_local⁻¹ * anim_local.
         let mut frames = Vec::with_capacity(time_buckets.len());
+        let mut world_anim: Vec<Mat4> = vec![Mat4::IDENTITY; nodes.len()];
         for (_, t) in time_buckets {
-            let mut poses = HashMap::with_capacity(raw_bones.len());
-            for (old_bi, &(_, node_idx)) in raw_bones.iter().enumerate() {
-                let (t_rest, q_rest) = node_rest.get(node_idx).copied().unwrap_or((Vec3::ZERO, Quat::IDENTITY));
-                let t_anim = trans_tracks
-                    .get(&old_bi)
-                    .and_then(|tr| tr.eval(t))
-                    .unwrap_or(t_rest);
-                let q_anim = rot_tracks
-                    .get(&old_bi)
-                    .and_then(|tr| tr.eval(t))
-                    .unwrap_or(q_rest);
-                let inv_rest_q = q_rest.conjugate();
-                let delta_pos = inv_rest_q * (t_anim - t_rest);
-                let delta_rot = (inv_rest_q * q_anim).normalize();
-                poses.insert(old_to_new[old_bi], cframe_from_pos_quat(delta_pos, delta_rot));
+            for &ni in &node_topo {
+                let (t_rest, q_rest, s_rest) = node_rest[ni];
+                let t_a = trans_tracks.get(&ni).and_then(|tr| tr.eval(t)).unwrap_or(t_rest);
+                let q_a = rot_tracks.get(&ni).and_then(|tr| tr.eval(t)).unwrap_or(q_rest);
+                let s_a = scale_tracks.get(&ni).and_then(|tr| tr.eval(t)).unwrap_or(s_rest);
+                let local = Mat4::from_scale_rotation_translation(s_a, q_a, t_a);
+                world_anim[ni] = match node_parent[ni] {
+                    Some(p) => world_anim[p] * local,
+                    None => local,
+                };
+            }
+            let anim_world_bones: Vec<RigidTr> = ordered_node_indices
+                .iter()
+                .map(|&ni| RigidTr::from_mat4(world_anim[ni]))
+                .collect();
+
+            let mut poses = HashMap::with_capacity(bones.len());
+            for bi in 0..bones.len() {
+                let anim_local = match bones[bi].parent {
+                    Some(p) => anim_world_bones[p].inverse().mul(anim_world_bones[bi]),
+                    None => anim_world_bones[bi],
+                };
+                let delta = rest_local_bones[bi].inverse().mul(anim_local);
+                poses.insert(bi, cframe_from_pos_quat(delta.pos, delta.rot));
             }
             frames.push(SimpleKeyframe { time: t, poses });
         }
@@ -1038,6 +1238,76 @@ impl Editor {
             .to_string();
 
         if ext == "fbx" || rustudio_core::fbx::is_fbx(&bytes) {
+            if remap_rig.is_none() {
+                match rustudio_core::fbx_anim::read_skinned_bones(&bytes) {
+                    Ok(clip) => {
+                        let scale_ratio = selected_rig.map_or(1.0, |rr| {
+                            let child_bones: Vec<(&str, Vec3)> = clip
+                                .bones
+                                .iter()
+                                .filter(|b| b.parent.is_some())
+                                .map(|b| (b.name.as_str(), b.rest_local.pos.as_vec3()))
+                                .collect();
+                            compute_rig_scale_ratio(&self.game.doc, rr, &child_bones)
+                        });
+                        let kfs = self.game.doc.insert(
+                            parent,
+                            InstanceBuilder::new("KeyframeSequence")
+                                .with_name(if clip.name.is_empty() { stem } else { clip.name.clone() })
+                                .with_property("Loop", true)
+                                .with_property("Priority", Variant::Enum(Enum::from_u32(2))),
+                        );
+                        for (fi, &time) in clip.times.iter().enumerate() {
+                            let kf_ref = self.game.doc.insert(
+                                kfs,
+                                InstanceBuilder::new("Keyframe")
+                                    .with_name(if fi + 1 == clip.times.len() { "End" } else { "Keyframe" })
+                                    .with_property("Time", time as f32),
+                            );
+                            let mut made_poses: Vec<Ref> = Vec::with_capacity(clip.bones.len());
+                            for bone in &clip.bones {
+                                let parent_ref = bone
+                                    .parent
+                                    .and_then(|pi| made_poses.get(pi).copied())
+                                    .unwrap_or(kf_ref);
+                                let cf = bone.poses.get(fi).map_or_else(
+                                    || CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
+                                    |xf| {
+                                        let pos = xf.pos.as_vec3() * scale_ratio;
+                                        let rot = xf.rot.as_mat3();
+                                        let safe_pos = if pos.is_finite() { pos } else { Vec3::ZERO };
+                                        let safe_rot = if rot.is_finite() { rot } else { Mat3::IDENTITY };
+                                        rustudio_core::math::Xform {
+                                            pos: safe_pos,
+                                            rot: safe_rot,
+                                        }
+                                        .to_cframe()
+                                    },
+                                );
+                                let pose_ref = self.game.doc.insert(
+                                    parent_ref,
+                                    InstanceBuilder::new("Pose")
+                                        .with_name(bone.name.as_str())
+                                        .with_property("CFrame", cf)
+                                        .with_property("Weight", 1.0f32),
+                                );
+                                made_poses.push(pose_ref);
+                            }
+                        }
+                        self.explorer.expanded.insert(parent);
+                        self.explorer.expanded.insert(kfs);
+                        self.select(vec![kfs]);
+                        self.select_imported_clip(kfs);
+                        self.info(format!(
+                            "Imported skinned FBX animation ({} keyframes) from {}",
+                            clip.times.len(),
+                            path.display()
+                        ));
+                    }
+                    Err(e) => self.error(format!("Could not import FBX animation {}: {e}", path.display())),
+                }
+                return;
+            }
             let fbx_res = rustudio_core::fbx_anim::read(&bytes, r15).and_then(|clip| {
                 if clip.bones.is_empty() && r15 {
                     rustudio_core::fbx_anim::read(&bytes, false).or(Ok(clip))
@@ -1116,6 +1386,19 @@ impl Editor {
                     let mut total_kfs = 0usize;
                     for clip in clips {
                         total_kfs += clip.frames.len();
+                        let scale_ratio = if remap_rig.is_none() {
+                            selected_rig.map_or(1.0, |rr| {
+                                let child_bones: Vec<(&str, Vec3)> = clip
+                                    .bones
+                                    .iter()
+                                    .filter(|b| b.parent.is_some())
+                                    .map(|b| (b.name.as_str(), b.rest_local_pos))
+                                    .collect();
+                                compute_rig_scale_ratio(&self.game.doc, rr, &child_bones)
+                            })
+                        } else {
+                            1.0
+                        };
                         let clip_name = if clip.name.is_empty() { stem.clone() } else { clip.name };
                         let kfs = self.game.doc.insert(
                             parent,
@@ -1152,9 +1435,16 @@ impl Editor {
                                     .parent
                                     .and_then(|pi| made_poses.get(pi).copied())
                                     .unwrap_or(default_parent);
-                                let cf = kf.poses.get(&bi).copied().unwrap_or_else(|| {
+                                let mut cf = kf.poses.get(&bi).copied().unwrap_or_else(|| {
                                     CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())
                                 });
+                                if (scale_ratio - 1.0).abs() > 1e-4 {
+                                    cf.position = Vector3::new(
+                                        cf.position.x * scale_ratio,
+                                        cf.position.y * scale_ratio,
+                                        cf.position.z * scale_ratio,
+                                    );
+                                }
                                 let pose_ref = self.game.doc.insert(
                                     parent_ref,
                                     InstanceBuilder::new("Pose")
@@ -1681,5 +1971,232 @@ mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.extend_from_slice(&[0u8; 8]);
         assert!(validate_audio_bytes(&wav).is_ok());
+    }
+
+    #[test]
+    fn gltf_armature_scale_and_rotated_parent_child_chain_reconstructs_exact_world_pose() {
+        // Simulates a Blender/Mixamo/Unity GLB export (like GrannyMesh):
+        //   Node 0: Armature (scale = 0.01 cm->m, rotation = +90° X)
+        //   Node 1: Hips (translation = [0, 100, 0] cm, rotation = +45° Y)
+        //     - Animated translation: [0, 100, 0] -> [50, 150, 0] cm
+        //     - Animated rotation: +45° Y -> +90° Y
+        //   Node 2: Spine (translation = [0, 40, 0] cm, rotation = +30° Z)
+        //     - Partial TRS: ROTATION ONLY (+30° Z -> -15° Z); translation stays at rest [0, 40, 0] cm!
+        let mut bin = Vec::new();
+        let push_f32s = |bin: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            let off = bin.len();
+            for &x in xs {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        let q_arm = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let q_hips_rest = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let q_hips_anim = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let q_spine_rest = Quat::from_rotation_z(30.0f32.to_radians());
+        let q_spine_anim = Quat::from_rotation_z((-15.0f32).to_radians());
+
+        let (off_t, len_t) = push_f32s(&mut bin, &[0.0, 1.0]);
+        let (off_ht, len_ht) = push_f32s(&mut bin, &[0.0, 100.0, 0.0, 50.0, 150.0, 0.0]);
+        let (off_hr, len_hr) = push_f32s(
+            &mut bin,
+            &[
+                q_hips_rest.x, q_hips_rest.y, q_hips_rest.z, q_hips_rest.w,
+                q_hips_anim.x, q_hips_anim.y, q_hips_anim.z, q_hips_anim.w,
+            ],
+        );
+        let (off_sr, len_sr) = push_f32s(
+            &mut bin,
+            &[
+                q_spine_rest.x, q_spine_rest.y, q_spine_rest.z, q_spine_rest.w,
+                q_spine_anim.x, q_spine_anim.y, q_spine_anim.z, q_spine_anim.w,
+            ],
+        );
+
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": off_t, "byteLength": len_t },
+                { "buffer": 0, "byteOffset": off_ht, "byteLength": len_ht },
+                { "buffer": 0, "byteOffset": off_hr, "byteLength": len_hr },
+                { "buffer": 0, "byteOffset": off_sr, "byteLength": len_sr }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ],
+            "nodes": [
+                {
+                    "name": "Armature",
+                    "scale": [0.01, 0.01, 0.01],
+                    "rotation": [q_arm.x, q_arm.y, q_arm.z, q_arm.w],
+                    "children": [1]
+                },
+                {
+                    "name": "Hips",
+                    "translation": [0.0, 100.0, 0.0],
+                    "rotation": [q_hips_rest.x, q_hips_rest.y, q_hips_rest.z, q_hips_rest.w],
+                    "children": [2]
+                },
+                {
+                    "name": "Spine",
+                    "translation": [0.0, 40.0, 0.0],
+                    "rotation": [q_spine_rest.x, q_spine_rest.y, q_spine_rest.z, q_spine_rest.w]
+                }
+            ],
+            "animations": [{
+                "name": "Walk",
+                "samplers": [
+                    { "input": 0, "output": 1, "interpolation": "LINEAR" },
+                    { "input": 0, "output": 2, "interpolation": "LINEAR" },
+                    { "input": 0, "output": 3, "interpolation": "LINEAR" }
+                ],
+                "channels": [
+                    { "sampler": 0, "target": { "node": 1, "path": "translation" } },
+                    { "sampler": 1, "target": { "node": 1, "path": "rotation" } },
+                    { "sampler": 2, "target": { "node": 2, "path": "rotation" } }
+                ]
+            }]
+        });
+
+        let glb = build_test_glb(&json, &bin);
+        let clips = parse_gltf_animations(&glb, None, None).expect("parse glb");
+        assert_eq!(clips.len(), 1);
+        let clip = &clips[0];
+        let hips_idx = clip.bones.iter().position(|b| b.name == "Hips").unwrap();
+        let spine_idx = clip.bones.iter().position(|b| b.name == "Spine").unwrap();
+        assert_eq!(clip.bones[spine_idx].parent, Some(hips_idx));
+
+        // Ground-truth world transforms at rest and at t = 1.0:
+        let m_arm = Mat4::from_scale_rotation_translation(Vec3::splat(0.01), q_arm, Vec3::ZERO);
+        let m_hips_rest = m_arm * Mat4::from_rotation_translation(q_hips_rest, Vec3::new(0.0, 100.0, 0.0));
+        let m_spine_rest = m_hips_rest * Mat4::from_rotation_translation(q_spine_rest, Vec3::new(0.0, 40.0, 0.0));
+        let m_hips_anim = m_arm * Mat4::from_rotation_translation(q_hips_anim, Vec3::new(50.0, 150.0, 0.0));
+        let m_spine_anim = m_hips_anim * Mat4::from_rotation_translation(q_spine_anim, Vec3::new(0.0, 40.0, 0.0));
+
+        // Simulate Roblox skin.rs: Bone.World = Parent.World * Bone.CFrame * Bone.Transform
+        let r_hips_rest = RigidTr::from_mat4(m_hips_rest);
+        let r_spine_rest = RigidTr::from_mat4(m_spine_rest);
+        let bone_hips_cf = r_hips_rest;
+        let bone_spine_cf = r_hips_rest.inverse().mul(r_spine_rest);
+
+        let f1 = &clip.frames[1];
+        let xf_from_cf = |cf: CFrame| -> RigidTr {
+            let x = rustudio_core::math::Xform::from_cframe(&cf);
+            RigidTr { pos: x.pos, rot: Quat::from_mat3(&x.rot).normalize() }
+        };
+        let t_hips = xf_from_cf(f1.poses[&hips_idx]);
+        let t_spine = xf_from_cf(f1.poses[&spine_idx]);
+
+        // Spine was rotation-only, so its translation delta must be zero!
+        assert!(t_spine.pos.length() < 1e-4, "expected zero pos delta for rotation-only track, got {:?}", t_spine.pos);
+        // Hips translation delta magnitude must be ~0.707m (sqrt(0.5^2 + 0.5^2)), NOT 70.7m!
+        assert!((t_hips.pos.length() - 0.70710678).abs() < 1e-3, "Armature 0.01 scale not applied: {:?}", t_hips.pos);
+
+        let sim_hips_world = bone_hips_cf.mul(t_hips);
+        let sim_spine_world = sim_hips_world.mul(bone_spine_cf).mul(t_spine);
+        let want_hips = RigidTr::from_mat4(m_hips_anim);
+        let want_spine = RigidTr::from_mat4(m_spine_anim);
+
+        assert!((sim_hips_world.pos - want_hips.pos).length() < 1e-4, "Hips world pos mismatch");
+        assert!(sim_hips_world.rot.dot(want_hips.rot).abs() > 0.9999, "Hips world rot mismatch");
+        assert!((sim_spine_world.pos - want_spine.pos).length() < 1e-4, "Spine world pos mismatch");
+        assert!(sim_spine_world.rot.dot(want_spine.rot).abs() > 0.9999, "Spine world rot mismatch");
+    }
+
+    #[test]
+    fn gltf_skin_ibm_differs_from_node_rest_uses_bind_pose() {
+        // Node 0 ("Arm") has bind pose = identity (via skin.inverseBindMatrices),
+        // but its default glTF node rotation is +90° Z (e.g. exported in a posed stance).
+        // Animation rotates Arm to +45° Z.
+        // Bone.CFrame (created by export_3d.rs from IBM^-1) is identity, so Pose.CFrame MUST be +45° Z (NOT -45° Z!).
+        let mut bin = Vec::new();
+        let push_f32s = |bin: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            let off = bin.len();
+            for &x in xs {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        let ibm_ident = Mat4::IDENTITY.to_cols_array();
+        let q_node_rest = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let q_anim = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let (off_ibm, len_ibm) = push_f32s(&mut bin, &ibm_ident);
+        let (off_t, len_t) = push_f32s(&mut bin, &[0.0]);
+        let (off_r, len_r) = push_f32s(&mut bin, &[q_anim.x, q_anim.y, q_anim.z, q_anim.w]);
+
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": off_ibm, "byteLength": len_ibm },
+                { "buffer": 0, "byteOffset": off_t, "byteLength": len_t },
+                { "buffer": 0, "byteOffset": off_r, "byteLength": len_r }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 1, "type": "MAT4" },
+                { "bufferView": 1, "componentType": 5126, "count": 1, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 1, "type": "VEC4" }
+            ],
+            "nodes": [{
+                "name": "Arm",
+                "rotation": [q_node_rest.x, q_node_rest.y, q_node_rest.z, q_node_rest.w]
+            }],
+            "skins": [{
+                "joints": [0],
+                "inverseBindMatrices": 0
+            }],
+            "animations": [{
+                "name": "Pose",
+                "samplers": [{ "input": 1, "output": 2, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "rotation" } }]
+            }]
+        });
+
+        let glb = build_test_glb(&json, &bin);
+        let clips = parse_gltf_animations(&glb, None, None).expect("parse glb");
+        let xf = rustudio_core::math::Xform::from_cframe(&clips[0].frames[0].poses[&0]);
+        let q_out = Quat::from_mat3(&xf.rot).normalize();
+        assert!(
+            q_out.dot(q_anim).abs() > 0.9999,
+            "expected +45° Z relative to IBM bind pose, got {:?}",
+            q_out
+        );
+    }
+
+    #[test]
+    fn rig_scale_ratio_reconciles_scaled_bone_rig() {
+        let mut doc = rustudio_core::doc::Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.insert(root, InstanceBuilder::new("Workspace"));
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("GrannyMesh"));
+        let part = doc.insert(model, InstanceBuilder::new("MeshPart").with_name("Body"));
+        let hips = doc.insert(
+            part,
+            InstanceBuilder::new("Bone")
+                .with_name("Hips")
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity())),
+        );
+        let _spine = doc.insert(
+            hips,
+            InstanceBuilder::new("Bone")
+                .with_name("Spine")
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 3.5714, 0.0), Matrix3::identity())),
+        );
+        let _head = doc.insert(
+            hips,
+            InstanceBuilder::new("Bone")
+                .with_name("Head")
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 7.1428, 0.0), Matrix3::identity())),
+        );
+        let ratio = compute_rig_scale_ratio(
+            &doc,
+            model,
+            &[("Spine", Vec3::new(0.0, 1.0, 0.0)), ("Head", Vec3::new(0.0, 2.0, 0.0))],
+        );
+        assert!((ratio - 3.5714).abs() < 1e-3, "expected 3.5714, got {ratio}");
     }
 }

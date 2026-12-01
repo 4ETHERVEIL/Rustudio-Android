@@ -99,8 +99,18 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Comment Color"),
     ("Studio", "Operator Color"),
     ("Studio", "Auto-Recovery Enabled"),
+    ("Studio", "Auto-Recovery Interval (Minutes)"),
+    ("Studio", "DefaultInstancesDir"),
+    ("Studio", "Show Diagnostics Bar"),
+    ("Studio", "Show plus button on hover in Explorer"),
+    ("Studio", "AutoUpdateEnabled"),
+    ("Studio", "Tab Width"),
+    ("Studio", "Indent Using Spaces"),
+    ("Studio", "Script Editor Color Preset"),
     ("PhysicsSettings", "AllowSleep"),
     ("RenderSettings", "EditQualityLevel"),
+    ("RenderSettings", "GraphicsMode"),
+    ("RenderSettings", "FrameRateManager"),
 ];
 
 pub fn has_effect(d: &Def) -> bool {
@@ -331,7 +341,7 @@ pub fn set(class: &str, prop: &str, v: Val) -> bool {
         s.vals[i] = v;
         s.dirty = Some(Instant::now());
     }
-    apply(i);
+    apply(i, true);
     true
 }
 
@@ -345,21 +355,123 @@ pub fn reset_all() {
     apply_all();
 }
 
-/// Pushes a value into the engine parts that keep their own copy.
-fn apply(i: usize) {
-    let d = &DEFS[i];
-    if (d.class, d.prop) == ("Studio", "Main Volume") {
-        rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
-    } else if (d.class, d.prop) == ("RenderSettings", "EditQualityLevel") {
-        if let Some(Val::Enum(v)) = get("RenderSettings", "EditQualityLevel") {
-            rustudio_core::rustudio_settings::set_edit_quality_level(Some((v.min(21)) as u8));
+const SCRIPT_COLOR_PROPS: &[&str] = &[
+    "Text Color",
+    "Background Color",
+    "Keyword Color",
+    "Built-in Function Color",
+    "String Color",
+    "Number Color",
+    "Comment Color",
+    "Operator Color",
+];
+
+fn apply_script_color_preset(preset: u32) {
+    // 0 = Roblox Default (Dark), 1 = Extra 1 (Light), 2 = Extra 2 (High-Contrast Dark)
+    let palette: Option<[(&str, [f32; 3]); 8]> = match preset {
+        0 => Some([
+            ("Text Color", [0.80, 0.80, 0.80]),
+            ("Background Color", [0.145, 0.145, 0.145]),
+            ("Keyword Color", [0.973, 0.427, 0.486]),
+            ("Built-in Function Color", [0.518, 0.839, 0.969]),
+            ("String Color", [0.678, 0.945, 0.584]),
+            ("Number Color", [1.0, 0.776, 0.0]),
+            ("Comment Color", [0.40, 0.40, 0.40]),
+            ("Operator Color", [0.80, 0.80, 0.80]),
+        ]),
+        1 => Some([
+            ("Text Color", [0.12, 0.13, 0.16]),
+            ("Background Color", [0.97, 0.97, 0.98]),
+            ("Keyword Color", [0.0, 0.25, 0.72]),
+            ("Built-in Function Color", [0.0, 0.46, 0.48]),
+            ("String Color", [0.64, 0.10, 0.10]),
+            ("Number Color", [0.04, 0.48, 0.20]),
+            ("Comment Color", [0.42, 0.47, 0.52]),
+            ("Operator Color", [0.22, 0.24, 0.28]),
+        ]),
+        2 => Some([
+            ("Text Color", [0.94, 0.95, 0.98]),
+            ("Background Color", [0.08, 0.09, 0.11]),
+            ("Keyword Color", [1.0, 0.48, 0.62]),
+            ("Built-in Function Color", [0.45, 0.88, 1.0]),
+            ("String Color", [0.62, 0.96, 0.68]),
+            ("Number Color", [1.0, 0.82, 0.30]),
+            ("Comment Color", [0.54, 0.58, 0.66]),
+            ("Operator Color", [0.88, 0.90, 0.96]),
+        ]),
+        _ => None,
+    };
+    let Some(entries) = palette else { return };
+    let mut s = store().write().unwrap();
+    for (prop, rgb) in entries {
+        if let Some(idx) = index("Studio", prop) {
+            s.vals[idx] = Val::Color(rgb);
         }
+    }
+    s.dirty = Some(Instant::now());
+}
+
+/// Pushes a value into the engine parts that keep their own copy.
+fn apply(i: usize, user_edit: bool) {
+    let d = &DEFS[i];
+    match (d.class, d.prop) {
+        ("Studio", "Main Volume") => {
+            rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
+        }
+        ("RenderSettings", "EditQualityLevel") => {
+            if let Some(Val::Enum(v)) = get("RenderSettings", "EditQualityLevel") {
+                rustudio_core::rustudio_settings::set_edit_quality_level(Some((v.min(21)) as u8));
+            }
+        }
+        ("Studio", "Auto-Recovery Interval (Minutes)") if user_edit => {
+            let mins = num("Studio", "Auto-Recovery Interval (Minutes)", 5.0).max(1.0);
+            let secs = (mins * 60.0).round() as u64;
+            rustudio_core::rustudio_settings::set_autosave_interval_secs(secs);
+        }
+        ("Studio", "Show Diagnostics Bar") if user_edit => {
+            let on = flag("Studio", "Show Diagnostics Bar", false);
+            rustudio_core::rustudio_settings::set_perf_overlay_enabled(on);
+        }
+        ("RenderSettings", "GraphicsMode") if user_edit => {
+            if let Some(Val::Enum(v)) = get("RenderSettings", "GraphicsMode") {
+                let api = match v {
+                    6 => "vulkan",
+                    4 => "gl",
+                    _ => "auto",
+                };
+                rustudio_core::rustudio_settings::set_choice("graphics_api", api, "auto");
+            }
+        }
+        ("RenderSettings", "FrameRateManager") if user_edit => {
+            if let Some(Val::Enum(v)) = get("RenderSettings", "FrameRateManager") {
+                let preset = match v {
+                    2 => "high",
+                    _ => "automatic",
+                };
+                rustudio_core::rustudio_settings::set_quality_preset(preset);
+            }
+        }
+        ("Studio", "Script Editor Color Preset") if user_edit => {
+            if let Some(Val::Enum(v)) = get("Studio", "Script Editor Color Preset") {
+                apply_script_color_preset(v);
+            }
+        }
+        ("Studio", prop) if user_edit && SCRIPT_COLOR_PROPS.contains(&prop) => {
+            if let Some(pidx) = index("Studio", "Script Editor Color Preset") {
+                let mut s = store().write().unwrap();
+                if s.vals[pidx] != Val::Enum(3) {
+                    s.vals[pidx] = Val::Enum(3);
+                    s.dirty = Some(Instant::now());
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 fn apply_all() {
     for i in 0..DEFS.len() {
-        apply(i);
+        apply(i, false);
     }
 }
 
@@ -611,6 +723,8 @@ pub struct Dialog {
     /// Scroll this row (DEFS index) into view once, as a person scrolls to
     /// it (the self-test, when the window is too short for the page).
     pub reveal: Option<usize>,
+    /// Show Roblox-only Luau `settings()` rows that don't affect rustudio directly.
+    pub show_inactive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -649,7 +763,11 @@ impl Dialog {
 
     fn matches(&self, d: &Def) -> bool {
         let q = self.search.trim().to_lowercase();
-        q.is_empty() || d.label.to_lowercase().contains(&q)
+        if q.is_empty() {
+            self.show_inactive || has_effect(d)
+        } else {
+            d.label.to_lowercase().contains(&q)
+        }
     }
 
     fn matches_opt(&self, o: &rustudio_core::rustudio_settings::Opt) -> bool {
@@ -793,6 +911,21 @@ impl Dialog {
         let rw = ui.fonts_mut(|f| f.layout_no_wrap("Reset all settings".into(), font.clone(), c::TEXT).size().x) + 10.0;
         if button(ui, Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0)), "studio_settings_reset", "Reset all settings") {
             self.confirm_reset = true;
+        }
+        let toggle_x = full.min.x + 12.0 + rw;
+        let toggle_max_x = full.max.x - 86.0;
+        if toggle_max_x - toggle_x > 120.0 {
+            let toggle_r = Rect::from_min_max(
+                Pos2::new(toggle_x, by - 11.0),
+                Pos2::new(toggle_max_x, by + 11.0),
+            );
+            ui.put(
+                toggle_r,
+                egui::Checkbox::new(
+                    &mut self.show_inactive,
+                    egui::RichText::new("Show all (Luau settings())").size(DESC_FONT).color(c::TEXT_DIM),
+                ),
+            );
         }
         let close_r = Rect::from_center_size(Pos2::new(full.max.x - 4.0 - 37.0, by), Vec2::new(74.0, 24.0));
         self.hits.push((Hit::Close, close_r));
@@ -2037,5 +2170,40 @@ mod tests {
         push_discord_ui_action(DiscordUiAction::Disconnect);
         assert_eq!(take_discord_ui_action(), Some(DiscordUiAction::Disconnect));
         assert_eq!(take_discord_ui_action(), None);
+    }
+
+    #[test]
+    fn script_color_preset_and_custom_transition() {
+        // Apply Light preset (1)
+        set("Studio", "Script Editor Color Preset", Val::Enum(1));
+        let light_bg = script_colors().background;
+        assert!(light_bg.r() > 230 && light_bg.g() > 230 && light_bg.b() > 230);
+
+        // Manually editing a color switches preset back to Custom (3)
+        set("Studio", "Background Color", Val::Color([0.1, 0.1, 0.1]));
+        assert_eq!(get("Studio", "Script Editor Color Preset"), Some(Val::Enum(3)));
+
+        // Restore defaults
+        reset_all();
+    }
+
+    #[test]
+    fn newly_wired_settings_sync_to_rustudio_settings() {
+        set("Studio", "Show Diagnostics Bar", Val::Bool(true));
+        assert!(rustudio_core::rustudio_settings::perf_overlay_enabled());
+        set("Studio", "Show Diagnostics Bar", Val::Bool(false));
+        assert!(!rustudio_core::rustudio_settings::perf_overlay_enabled());
+
+        set("RenderSettings", "GraphicsMode", Val::Enum(6)); // Vulkan
+        assert_eq!(rustudio_core::rustudio_settings::graphics_api_choice(), "vulkan");
+        set("RenderSettings", "GraphicsMode", Val::Enum(1)); // Automatic
+        assert_eq!(rustudio_core::rustudio_settings::graphics_api_choice(), "auto");
+
+        set("Studio", "Auto-Recovery Interval (Minutes)", Val::Num(2.0));
+        assert_eq!(rustudio_core::rustudio_settings::autosave_interval_secs(), 120);
+        rustudio_core::rustudio_settings::set_autosave_interval_secs(
+            rustudio_core::rustudio_settings::AUTOSAVE_INTERVAL_DEFAULT_SECS,
+        );
+        reset_all();
     }
 }
